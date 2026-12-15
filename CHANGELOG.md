@@ -151,6 +151,19 @@ MSRV 1.89, edition 2024.
   (`SseParser::finish_event`). OpenAI Chat parallel tool calls that share an index are kept
   apart by id, and OpenResponses function calls keep arguments that arrive only on
   `output_item.done`.
+- **Stream and credential hardening**: a stream cut off before its final usage chunk now ends
+  with an error whose `provenance.usage` holds the usage already seen (Anthropic `message_start`,
+  Gemini and OpenAI Chat chunks), so budgets and receipts count it; because a call with usage
+  on its error is not retried when attempt accounting is off, a stream that drops after that
+  usage and before any content is no longer retried then. Frames parsed before an oversized
+  SSE event or a corrupt Bedrock EventStream frame in the same chunk are delivered before the
+  error (`SseParser::push_bytes_partial`). `TransportConfig::max_stream_bytes` (default 256 MiB)
+  fails a runaway stream with a `Transient` error. `DefaultAwsCredentials` no longer holds its
+  cache lock during a refresh, so callers with a valid cached entry never wait for it. A
+  `GOOGLE_OAUTH_ACCESS_TOKEN` that Google rejected is set aside, so the ADC file or metadata
+  server serve later fetches, and the error says so when none is configured.
+  `with_ollama`, `with_lmstudio` and `with_llamacpp` refuse a LAN address with an error that
+  names the `_trusted` builder and `TrustedHostPolicy::for_local_runtime`.
 - **Local runtimes on the LAN**: `TrustedHostPolicy::for_local_runtime` allows plain `http` to
   one configured private IPv4 (RFC 1918) or unique-local IPv6 address at an exact port.
   Requests to `localhost`, loopback and private-network literal IPs skip a proxy named by
