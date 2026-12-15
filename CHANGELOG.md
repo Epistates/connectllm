@@ -5,6 +5,15 @@ All notable changes to ConnectLLM are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+
+### Fixed
+
+- Streams are no longer cut off after `request_timeout` (120 seconds by default). The timeout
+  is now an idle limit on each read, so a stream lives as long as chunks keep arriving.
+  Unary requests keep an overall deadline.
+
 ## [0.1.0] - 2026-12-14
 
 First release. All five crates share one version and depend on each other's exact version.

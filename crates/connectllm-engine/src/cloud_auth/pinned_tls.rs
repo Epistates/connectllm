@@ -138,6 +138,7 @@ pub(crate) fn thumbprint_pinned_transport(
         .no_proxy()
         .connect_timeout(config.connect_timeout)
         .timeout(config.request_timeout)
+        .read_timeout(config.request_timeout)
         .tls_backend_preconfigured(tls)
         .build()
         .map_err(|err| {

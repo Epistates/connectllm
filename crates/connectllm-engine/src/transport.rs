@@ -45,8 +45,9 @@ use std::time::Duration;
 pub struct TransportConfig {
     /// Time allowed to open the TCP and TLS connection. Default 10 seconds.
     pub connect_timeout: Duration,
-    /// Time allowed for a whole request, from sending until the response body (or, for a
-    /// stream, the last chunk) is read. Default 120 seconds.
+    /// Longest wait for any single read: the response headers or the next body chunk. A
+    /// unary request must also finish within this time overall. A stream may run for as long
+    /// as chunks keep arriving, so a long generation is not cut off. Default 120 seconds.
     pub request_timeout: Duration,
     /// Largest unary response body read, in bytes; a larger body fails with
     /// [`LlmError::Transient`]. Streams are not capped. Default 32 MiB.
@@ -95,6 +96,8 @@ pub struct HttpTransport {
     client: reqwest::Client,
     default_headers: Vec<(HeaderName, HeaderValue)>,
     max_response_bytes: usize,
+    /// Overall deadline for a unary request; `None` for a caller-built client.
+    unary_timeout: Option<Duration>,
 }
 
 impl HttpTransport {
@@ -130,6 +133,7 @@ impl HttpTransport {
             client,
             default_headers: Vec::new(),
             max_response_bytes: TransportConfig::default().max_response_bytes,
+            unary_timeout: None,
         }
     }
 
@@ -139,7 +143,9 @@ impl HttpTransport {
         let mut builder = reqwest::Client::builder()
             .redirect(redirect::Policy::none())
             .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout);
+            // An idle limit rather than a total one: `.timeout()` would also cover the body
+            // and kill any stream that runs longer than `request_timeout`.
+            .read_timeout(config.request_timeout);
 
         if !allow_proxy {
             builder = builder.no_proxy();
@@ -182,6 +188,7 @@ impl HttpTransport {
             client,
             default_headers,
             max_response_bytes: config.max_response_bytes,
+            unary_timeout: Some(config.request_timeout),
         })
     }
 
@@ -416,6 +423,39 @@ impl HttpTransport {
     /// status, the error the status and body map to, with the body redacted.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_json(
+        &self,
+        ctx: &CallContext,
+        signer: &dyn AuthSigner,
+        endpoint: &str,
+        model: Option<&str>,
+        url: &str,
+        method: Method,
+        extra_headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+    ) -> Result<(StatusCode, HeaderMap, Bytes), LlmError> {
+        let call = self.send_json_untimed(
+            ctx,
+            signer,
+            endpoint,
+            model,
+            url,
+            method,
+            extra_headers,
+            body,
+        );
+        match self.unary_timeout {
+            Some(limit) => tokio::time::timeout(limit, call).await.map_err(|_| {
+                LlmError::transient(format!(
+                    "HTTP request to {endpoint} did not finish within {}s",
+                    limit.as_secs()
+                ))
+            })?,
+            None => call.await,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_json_untimed(
         &self,
         ctx: &CallContext,
         signer: &dyn AuthSigner,
@@ -1503,6 +1543,78 @@ mod tests {
                 "{url}: {err:?}"
             );
         }
+    }
+
+    /// Serves one chunked response that sends `chunks` pieces `gap` apart.
+    async fn slow_chunked_server(chunks: usize, gap: Duration) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            for _ in 0..chunks {
+                tokio::time::sleep(gap).await;
+                if sock.write_all(b"6\r\ndata:\n\r\n").await.is_err() {
+                    return;
+                }
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn streams_may_outlive_the_request_timeout_while_chunks_arrive() {
+        let addr = slow_chunked_server(6, Duration::from_millis(200)).await;
+        let transport = HttpTransport::new(TransportConfig {
+            request_timeout: Duration::from_millis(500),
+            ..Default::default()
+        })
+        .unwrap();
+        let signer = crate::auth::NoAuthSigner::localhost();
+        let ctx = CallContext::pinned("local", "m");
+        let url = format!("http://{addr}/v1/stream");
+        let (_, _, mut body) = transport
+            .send_stream(
+                &ctx,
+                &signer,
+                "local",
+                None,
+                &url,
+                Method::POST,
+                &[],
+                Some(b"{}".to_vec()),
+            )
+            .await
+            .unwrap();
+        let mut received = 0usize;
+        while let Some(chunk) = body.next().await {
+            received += chunk.expect("an active stream must not time out").len();
+        }
+        // 1.2s of streaming against a 0.5s limit: every chunk arrives.
+        assert_eq!(received, 6 * 6);
+    }
+
+    #[tokio::test]
+    async fn unary_requests_still_have_an_overall_deadline() {
+        let addr = slow_chunked_server(6, Duration::from_millis(200)).await;
+        let transport = HttpTransport::new(TransportConfig {
+            request_timeout: Duration::from_millis(500),
+            ..Default::default()
+        })
+        .unwrap();
+        let signer = crate::auth::NoAuthSigner::localhost();
+        let ctx = CallContext::pinned("local", "m");
+        let url = format!("http://{addr}/v1/unary");
+        let err = transport
+            .send_json(&ctx, &signer, "local", None, &url, Method::GET, &[], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Transient { .. }), "{err:?}");
     }
 
     #[test]
