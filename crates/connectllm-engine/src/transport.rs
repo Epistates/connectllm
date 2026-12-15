@@ -94,6 +94,8 @@ impl Default for TransportConfig {
 #[derive(Clone)]
 pub struct HttpTransport {
     client: reqwest::Client,
+    /// A proxy-free client for loopback and private-network hosts; see [`Self::client_for`].
+    direct: Option<reqwest::Client>,
     default_headers: Vec<(HeaderName, HeaderValue)>,
     max_response_bytes: usize,
     /// Overall deadline for a unary request; `None` for a caller-built client.
@@ -131,47 +133,81 @@ impl HttpTransport {
     pub fn from_reqwest(client: reqwest::Client) -> Self {
         Self {
             client,
+            direct: None,
             default_headers: Vec::new(),
             max_response_bytes: TransportConfig::default().max_response_bytes,
             unary_timeout: None,
         }
     }
 
+    /// The client for a request to `url`: the proxy-free one for a loopback or private-network
+    /// literal IP (and `localhost`), otherwise the main one.
+    fn client_for(&self, url: &str) -> &reqwest::Client {
+        match &self.direct {
+            Some(direct) if is_local_network_url(url) => direct,
+            _ => &self.client,
+        }
+    }
+
     fn build(config: TransportConfig, allow_proxy: bool) -> Result<Self, LlmError> {
-        // Redirects are disabled unconditionally so auth headers can never be
-        // forwarded to an untrusted redirect target.
-        let mut builder = reqwest::Client::builder()
-            .redirect(redirect::Policy::none())
-            .connect_timeout(config.connect_timeout)
-            // An idle limit rather than a total one: `.timeout()` would also cover the body
-            // and kill any stream that runs longer than `request_timeout`.
-            .read_timeout(config.request_timeout);
+        Self::build_with(config, allow_proxy, None)
+    }
 
-        if !allow_proxy {
-            builder = builder.no_proxy();
-        } else if let Some(proxy_url) = &config.proxy_url {
-            let proxy = Proxy::all(proxy_url).map_err(|err| {
-                LlmError::invalid_request(format!("invalid proxy URL: {}", err.without_url()))
-            })?;
-            builder = builder.proxy(proxy);
-        }
+    /// `system_proxy` stands in for the proxy environment variables in tests.
+    fn build_with(
+        config: TransportConfig,
+        allow_proxy: bool,
+        system_proxy: Option<&str>,
+    ) -> Result<Self, LlmError> {
+        let new_builder = |proxy: bool| -> Result<reqwest::ClientBuilder, LlmError> {
+            // Redirects are disabled unconditionally so auth headers can never be
+            // forwarded to an untrusted redirect target.
+            let mut builder = reqwest::Client::builder()
+                .redirect(redirect::Policy::none())
+                .connect_timeout(config.connect_timeout)
+                // An idle limit rather than a total one: `.timeout()` would also cover the
+                // body and kill any stream that runs longer than `request_timeout`.
+                .read_timeout(config.request_timeout);
 
-        if let Some(ca_pem) = &config.root_ca_pem {
-            let cert = Certificate::from_pem(ca_pem)
-                .map_err(|err| LlmError::invalid_request(format!("invalid root CA PEM: {err}")))?;
-            builder = builder.add_root_certificate(cert);
-        }
+            if !proxy {
+                builder = builder.no_proxy();
+            } else if let Some(proxy_url) = config.proxy_url.as_deref().or(system_proxy) {
+                let proxy = Proxy::all(proxy_url).map_err(|err| {
+                    LlmError::invalid_request(format!("invalid proxy URL: {}", err.without_url()))
+                })?;
+                builder = builder.proxy(proxy);
+            }
 
-        if let Some(id_pem) = &config.client_identity_pem {
-            let identity = Identity::from_pem(id_pem).map_err(|err| {
-                LlmError::invalid_request(format!("invalid mTLS identity PEM: {err}"))
-            })?;
-            builder = builder.identity(identity);
-        }
+            if let Some(ca_pem) = &config.root_ca_pem {
+                let cert = Certificate::from_pem(ca_pem).map_err(|err| {
+                    LlmError::invalid_request(format!("invalid root CA PEM: {err}"))
+                })?;
+                builder = builder.add_root_certificate(cert);
+            }
 
-        let client = builder.build().map_err(|err| {
-            LlmError::transient(format!("failed to build rustls HTTP client: {err}"))
-        })?;
+            if let Some(id_pem) = &config.client_identity_pem {
+                let identity = Identity::from_pem(id_pem).map_err(|err| {
+                    LlmError::invalid_request(format!("invalid mTLS identity PEM: {err}"))
+                })?;
+                builder = builder.identity(identity);
+            }
+            Ok(builder)
+        };
+        let build_client = |builder: reqwest::ClientBuilder| {
+            builder.build().map_err(|err| {
+                LlmError::transient(format!("failed to build rustls HTTP client: {err}"))
+            })
+        };
+
+        let client = build_client(new_builder(allow_proxy)?)?;
+        // Local runtimes are reached directly even when the environment names a proxy, so a
+        // prompt for `http://127.0.0.1:1234` is not sent to a corporate proxy. An explicit
+        // `proxy_url` is the caller's choice and applies to every host.
+        let direct = if allow_proxy && config.proxy_url.is_none() {
+            Some(build_client(new_builder(false)?)?)
+        } else {
+            None
+        };
 
         let mut default_headers = Vec::with_capacity(config.default_headers.len());
         for (k, v) in config.default_headers {
@@ -186,6 +222,7 @@ impl HttpTransport {
 
         Ok(Self {
             client,
+            direct,
             default_headers,
             max_response_bytes: config.max_response_bytes,
             unary_timeout: Some(config.request_timeout),
@@ -319,6 +356,21 @@ where
     Ok(Bytes::from(buf))
 }
 
+/// Whether `url` names `localhost`, a loopback address, a private IPv4 (RFC 1918) or a
+/// unique-local IPv6 address written as a literal. Other host names are not resolved here.
+fn is_local_network_url(url: &str) -> bool {
+    use std::net::IpAddr;
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+        Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip).is_loopback() || ip.is_unique_local(),
+        None => false,
+    }
+}
+
 impl HttpTransport {
     #[allow(clippy::too_many_arguments)]
     async fn execute_once(
@@ -387,7 +439,9 @@ impl HttpTransport {
         let final_url = parts.uri.to_string();
         signer.host_policy().validate_url(&final_url)?;
         reject_dot_segments_in_url(&final_url, endpoint, model)?;
-        let mut reqwest_builder = self.client.request(parts.method, &final_url);
+        let mut reqwest_builder = self
+            .client_for(&final_url)
+            .request(parts.method, &final_url);
         for (name, value) in &parts.headers {
             reqwest_builder = reqwest_builder.header(name, value);
         }
@@ -1615,6 +1669,64 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, LlmError::Transient { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn local_network_hosts_are_recognised() {
+        for url in [
+            "http://127.0.0.1:1234/v1",
+            "http://localhost:11434/api",
+            "http://192.168.1.20:1234/v1",
+            "http://10.0.0.5/x",
+            "http://172.16.3.4/x",
+            "http://[::1]:8080/x",
+            "http://[fd12:3456::1]/x",
+        ] {
+            assert!(is_local_network_url(url), "{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "http://8.8.8.8/x",
+            "http://172.32.0.1/x",
+            "http://169.254.169.254/x",
+            "http://lmstudio.local:1234/x",
+            "not a url",
+        ] {
+            assert!(!is_local_network_url(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_requests_bypass_the_environment_proxy_but_others_use_it() {
+        // 127.0.0.1:1 refuses connections: a request sent through it fails.
+        let transport = HttpTransport::build_with(
+            TransportConfig {
+                request_timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+            true,
+            Some("http://127.0.0.1:1"),
+        )
+        .unwrap();
+        let addr = slow_chunked_server(1, Duration::from_millis(1)).await;
+        let signer = crate::auth::NoAuthSigner::localhost();
+        let ctx = CallContext::pinned("local", "m");
+        let url = format!("http://{addr}/v1/stream");
+        let direct = transport
+            .send_stream(&ctx, &signer, "local", None, &url, Method::POST, &[], None)
+            .await;
+        assert!(
+            direct.is_ok(),
+            "a loopback request must not go through the proxy"
+        );
+
+        // A client that has no direct route proves the proxy would have been used.
+        let mut proxied = transport.clone();
+        proxied.direct = None;
+        let err = proxied
+            .send_stream(&ctx, &signer, "local", None, &url, Method::POST, &[], None)
+            .await;
+        assert!(err.is_err(), "the same request through the proxy must fail");
     }
 
     #[test]

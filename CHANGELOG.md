@@ -34,6 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SseParser::finish_event`, which ends the stream and dispatches a pending event that has
   `data`. `SseParser::finish` still discards it.
 
+### Changed
+
+- Requests to `localhost`, loopback addresses and private-network literal IPs (RFC 1918,
+  unique-local IPv6) no longer go through a proxy named by `HTTP_PROXY`, `HTTPS_PROXY` or
+  `ALL_PROXY`, so prompts for a local runtime stay on the machine or LAN. A `proxy_url` set in
+  `TransportConfig` still applies to every host, and so does a client passed to
+  `HttpTransport::from_reqwest`.
+
 ## [0.1.0] - 2026-12-14
 
 First release. All five crates share one version and depend on each other's exact version.
