@@ -1309,12 +1309,11 @@ impl OpenAiChatStreamDecoder {
 
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Vec<Result<StreamEvent, LlmError>> {
         let mut out = Vec::new();
-        match self.parser.push_bytes(bytes) {
-            Ok(frames) => self.decode_frames(frames, &mut out),
-            Err(err) => {
-                let err = self.meta.malformed("OpenAI Chat SSE stream", err);
-                self.meta.fail(err, &mut out);
-            }
+        let (frames, parse_err) = self.parser.push_bytes_partial(bytes);
+        self.decode_frames(frames, &mut out);
+        if let Some(err) = parse_err {
+            let err = self.meta.malformed("OpenAI Chat SSE stream", err);
+            self.meta.fail(err, &mut out);
         }
         out
     }

@@ -1626,3 +1626,63 @@ fn a_gemini_stream_cut_off_reports_the_usage_of_its_last_chunk() {
     let usage = seen_usage(err).expect("usage from the chunk");
     assert_eq!((usage.input_tokens, usage.output_tokens), (40, 2));
 }
+
+fn text_of(events: &Events) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Ok(StreamEvent::TextDelta { text, .. }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn sse_parser_returns_the_frames_completed_before_an_oversize_event() {
+    let mut p = SseParser::new().with_max_buffer_bytes(1024);
+    let input = format!("data: one\n\ndata: two\n\ndata: {}", "x".repeat(2048));
+    let (frames, err) = p.push_bytes_partial(input.as_bytes());
+    assert_eq!(
+        frames.iter().map(|f| f.data.as_str()).collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    assert_eq!(err, Some(SseEventTooLarge { limit: 1024 }));
+    // The strict form still reports only the error.
+    let mut p = SseParser::new().with_max_buffer_bytes(1024);
+    assert!(p.push_bytes(input.as_bytes()).is_err());
+}
+
+#[test]
+fn a_decoder_error_keeps_the_events_parsed_from_the_same_chunk() {
+    // Complete text events, then an event past the 16 MiB limit, in one network chunk.
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(
+        b"data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+    );
+    chunk.extend_from_slice(b"data: ");
+    chunk.resize(chunk.len() + 17 * 1024 * 1024, b'x');
+    let mut dec = OpenAiChatStreamDecoder::new("ep".into(), "test".into(), None, Vec::new());
+    let events = dec.push_bytes(&chunk);
+    assert_eq!(text_of(&events), "Hello");
+    assert!(matches!(
+        assert_terminal_error(&events),
+        LlmError::Transient { .. }
+    ));
+
+    // A corrupt EventStream frame after good ones in the same chunk.
+    let mut wire = bedrock_event("messageStart", json!({"role": "assistant"}));
+    wire.extend(bedrock_event(
+        "contentBlockDelta",
+        json!({"contentBlockIndex": 0, "delta": {"text": "Hi"}}),
+    ));
+    let mut bad = bedrock_event("messageStop", json!({"stopReason": "end_turn"}));
+    *bad.last_mut().unwrap() ^= 0xFF;
+    wire.extend(bad);
+    let mut dec = BedrockConverseStreamDecoder::new("bedrock".into(), "m".into(), None, Vec::new());
+    let events = dec.push_bytes(&wire);
+    assert_eq!(text_of(&events), "Hi");
+    assert!(matches!(
+        assert_terminal_error(&events),
+        LlmError::Transient { .. }
+    ));
+}

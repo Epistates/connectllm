@@ -1238,29 +1238,26 @@ impl OpenResponsesStreamDecoder {
         bytes: &[u8],
     ) -> Vec<Result<BackgroundEvent, LlmError>> {
         let mut out = Vec::new();
-        match self.parser.push_bytes(bytes) {
-            Ok(frames) => {
-                for frame in frames {
-                    let mut events = Vec::new();
-                    self.decode_frames(vec![frame], &mut events);
-                    let sequence = self.sequence;
-                    out.extend(
-                        events
-                            .into_iter()
-                            .map(|ev| ev.map(|ev| BackgroundEvent::new(sequence, ev))),
-                    );
-                }
-            }
-            Err(err) => {
-                let err = self.meta.malformed("OpenResponses SSE stream", err);
-                let mut events = Vec::new();
-                self.meta.fail(err, &mut events);
-                out.extend(
-                    events
-                        .into_iter()
-                        .map(|ev| ev.map(|ev| BackgroundEvent::new(None, ev))),
-                );
-            }
+        let (frames, parse_err) = self.parser.push_bytes_partial(bytes);
+        for frame in frames {
+            let mut events = Vec::new();
+            self.decode_frames(vec![frame], &mut events);
+            let sequence = self.sequence;
+            out.extend(
+                events
+                    .into_iter()
+                    .map(|ev| ev.map(|ev| BackgroundEvent::new(sequence, ev))),
+            );
+        }
+        if let Some(err) = parse_err {
+            let err = self.meta.malformed("OpenResponses SSE stream", err);
+            let mut events = Vec::new();
+            self.meta.fail(err, &mut events);
+            out.extend(
+                events
+                    .into_iter()
+                    .map(|ev| ev.map(|ev| BackgroundEvent::new(None, ev))),
+            );
         }
         out
     }
@@ -1289,12 +1286,11 @@ impl OpenResponsesStreamDecoder {
 
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Vec<Result<StreamEvent, LlmError>> {
         let mut out = Vec::new();
-        match self.parser.push_bytes(bytes) {
-            Ok(frames) => self.decode_frames(frames, &mut out),
-            Err(err) => {
-                let err = self.meta.malformed("OpenResponses SSE stream", err);
-                self.meta.fail(err, &mut out);
-            }
+        let (frames, parse_err) = self.parser.push_bytes_partial(bytes);
+        self.decode_frames(frames, &mut out);
+        if let Some(err) = parse_err {
+            let err = self.meta.malformed("OpenResponses SSE stream", err);
+            self.meta.fail(err, &mut out);
         }
         out
     }

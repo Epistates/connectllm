@@ -77,8 +77,20 @@ impl SseParser {
     ///
     /// Returns [`SseEventTooLarge`] when the event being built exceeds the byte limit. The
     /// parser drops its buffered state, and frames completed earlier in the same chunk are
-    /// lost with it.
-    pub fn push_bytes(&mut self, mut chunk: &[u8]) -> Result<Vec<SseFrame>, SseEventTooLarge> {
+    /// lost with it; [`push_bytes_partial`](Self::push_bytes_partial) returns them.
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseFrame>, SseEventTooLarge> {
+        match self.push_bytes_partial(chunk) {
+            (frames, None) => Ok(frames),
+            (_, Some(err)) => Err(err),
+        }
+    }
+
+    /// Like [`push_bytes`](Self::push_bytes), but on overflow also returns the events the chunk
+    /// completed before it, so a caller can deliver them ahead of the error.
+    pub fn push_bytes_partial(
+        &mut self,
+        mut chunk: &[u8],
+    ) -> (Vec<SseFrame>, Option<SseEventTooLarge>) {
         if self.pending_cr {
             self.pending_cr = false;
             if let Some(rest) = chunk.strip_prefix(b"\n") {
@@ -88,7 +100,7 @@ impl SseParser {
         self.buf.extend_from_slice(chunk);
         if self.at_stream_start {
             if self.buf.len() < 3 && b"\xEF\xBB\xBF".starts_with(&self.buf) {
-                return Ok(Vec::new());
+                return (Vec::new(), None);
             }
             self.at_stream_start = false;
             if self.buf.starts_with(b"\xEF\xBB\xBF") {
@@ -120,16 +132,16 @@ impl SseParser {
                 out.push(frame);
             }
             if self.current_data.len() > self.max_buffer_bytes {
-                return Err(self.overflow());
+                return (out, Some(self.overflow()));
             }
         }
         self.buf = buf;
         self.buf.drain(..line_start);
         self.scanned = self.buf.len();
         if self.current_data.len().saturating_add(self.buf.len()) > self.max_buffer_bytes {
-            return Err(self.overflow());
+            return (out, Some(self.overflow()));
         }
-        Ok(out)
+        (out, None)
     }
 
     /// Ends the stream. Per the WHATWG rules an unterminated trailing event is discarded,

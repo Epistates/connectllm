@@ -1094,19 +1094,16 @@ impl InteractionsStreamDecoder {
 
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Vec<Result<StreamEvent, LlmError>> {
         let mut out = Vec::new();
-        match self.parser.push_bytes(bytes) {
-            Ok(frames) => {
-                for frame in frames {
-                    if self.meta.is_finished() {
-                        break;
-                    }
-                    self.decode_frame(frame, &mut out);
-                }
+        let (frames, parse_err) = self.parser.push_bytes_partial(bytes);
+        for frame in frames {
+            if self.meta.is_finished() {
+                break;
             }
-            Err(err) => {
-                let err = self.meta.malformed("Gemini Interactions SSE stream", err);
-                self.meta.fail(err, &mut out);
-            }
+            self.decode_frame(frame, &mut out);
+        }
+        if let Some(err) = parse_err {
+            let err = self.meta.malformed("Gemini Interactions SSE stream", err);
+            self.meta.fail(err, &mut out);
         }
         out
     }
@@ -1118,29 +1115,26 @@ impl InteractionsStreamDecoder {
         bytes: &[u8],
     ) -> Vec<Result<BackgroundEvent, LlmError>> {
         let mut out = Vec::new();
-        match self.parser.push_bytes(bytes) {
-            Ok(frames) => {
-                for frame in frames {
-                    if self.meta.is_finished() {
-                        break;
-                    }
-                    let mut events = Vec::new();
-                    self.frame_event = None;
-                    self.decode_frame(frame, &mut events);
-                    let sequence = self.frame_event;
-                    out.extend(
-                        events
-                            .into_iter()
-                            .map(|ev| ev.map(|ev| BackgroundEvent::new(sequence, ev))),
-                    );
-                }
+        let (frames, parse_err) = self.parser.push_bytes_partial(bytes);
+        for frame in frames {
+            if self.meta.is_finished() {
+                break;
             }
-            Err(err) => {
-                let err = self.meta.malformed("Gemini Interactions SSE stream", err);
-                let mut events = Vec::new();
-                self.meta.fail(err, &mut events);
-                out.extend(unsequenced(events));
-            }
+            let mut events = Vec::new();
+            self.frame_event = None;
+            self.decode_frame(frame, &mut events);
+            let sequence = self.frame_event;
+            out.extend(
+                events
+                    .into_iter()
+                    .map(|ev| ev.map(|ev| BackgroundEvent::new(sequence, ev))),
+            );
+        }
+        if let Some(err) = parse_err {
+            let err = self.meta.malformed("Gemini Interactions SSE stream", err);
+            let mut events = Vec::new();
+            self.meta.fail(err, &mut events);
+            out.extend(unsequenced(events));
         }
         out
     }

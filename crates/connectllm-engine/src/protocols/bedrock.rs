@@ -2367,10 +2367,19 @@ impl AwsEventStreamDecoder {
         Self::default()
     }
 
-    pub(crate) fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<AwsEventStreamFrame>, String> {
+    /// Feeds the next chunk and returns the frames it completed. On a malformed frame the
+    /// frames decoded before it are returned along with the error.
+    pub(crate) fn push_bytes(
+        &mut self,
+        chunk: &[u8],
+    ) -> (Vec<AwsEventStreamFrame>, Option<String>) {
         self.buf.extend_from_slice(chunk);
         let mut frames = Vec::new();
+        let err = self.drain_frames(&mut frames).err();
+        (frames, err)
+    }
 
+    fn drain_frames(&mut self, frames: &mut Vec<AwsEventStreamFrame>) -> Result<(), String> {
         while self.buf.len() >= 12 {
             let total_len =
                 u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
@@ -2417,7 +2426,7 @@ impl AwsEventStreamDecoder {
             frames.push(AwsEventStreamFrame { headers, payload });
         }
 
-        Ok(frames)
+        Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -2552,14 +2561,7 @@ impl BedrockConverseStreamDecoder {
         if self.meta.is_finished() {
             return out;
         }
-        let frames = match self.decoder.push_bytes(bytes) {
-            Ok(f) => f,
-            Err(msg) => {
-                let err = self.meta.malformed("AWS EventStream frame", msg);
-                self.meta.fail(err, &mut out);
-                return out;
-            }
-        };
+        let (frames, frame_err) = self.decoder.push_bytes(bytes);
 
         for frame in frames {
             if self.meta.is_finished() {
@@ -2713,6 +2715,10 @@ impl BedrockConverseStreamDecoder {
                 }
                 _ => {}
             }
+        }
+        if let Some(msg) = frame_err {
+            let err = self.meta.malformed("AWS EventStream frame", msg);
+            self.meta.fail(err, &mut out);
         }
         out
     }
