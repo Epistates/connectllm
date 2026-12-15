@@ -20,7 +20,7 @@ use connectllm_core::{
 use futures_util::StreamExt;
 use http::Method;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -1198,6 +1198,8 @@ pub(crate) struct OpenResponsesStreamDecoder {
     meta: StreamMeta,
     outcome: OutputOutcome,
     item_to_block: HashMap<String, usize>,
+    /// Blocks that received `function_call_arguments.delta` events.
+    args_streamed: HashSet<usize>,
     next_block: usize,
     parser: SseParser,
     /// The `sequence_number` of the frame decoded last, if it had one.
@@ -1221,6 +1223,7 @@ impl OpenResponsesStreamDecoder {
             ),
             outcome: OutputOutcome::default(),
             item_to_block: HashMap::new(),
+            args_streamed: HashSet::new(),
             next_block: 0,
             parser: SseParser::new(),
             sequence: None,
@@ -1522,6 +1525,7 @@ impl OpenResponsesStreamDecoder {
                 "response.function_call_arguments.delta" => {
                     if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                         let idx = self.delta_block(&val);
+                        self.args_streamed.insert(idx);
                         out.push(Ok(StreamEvent::ToolUseInputDelta {
                             block_index: idx,
                             partial_json: delta.to_string(),
@@ -1546,6 +1550,19 @@ impl OpenResponsesStreamDecoder {
                                 }
                             }
                             Some("function_call") => {
+                                // A server that sends no argument deltas gives the whole
+                                // string here.
+                                if !self.args_streamed.contains(&idx)
+                                    && let Some(arguments) = item
+                                        .get("arguments")
+                                        .and_then(Value::as_str)
+                                        .filter(|a| !a.is_empty())
+                                {
+                                    out.push(Ok(StreamEvent::ToolUseInputDelta {
+                                        block_index: idx,
+                                        partial_json: arguments.to_string(),
+                                    }));
+                                }
                                 out.push(Ok(StreamEvent::ToolUseEnd { block_index: idx }));
                             }
                             Some("compaction") => {

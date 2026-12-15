@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the calls merged into invalid JSON or the arguments were dropped.
 - Streams that end right after the last `data:` line, without the closing blank line, are now
   read to the end. Before, that last event was dropped and a complete answer looked cut off.
+- OpenResponses streams: a function call whose arguments arrive only on `output_item.done`
+  now keeps them. Before, the call had empty arguments (`{}`) when the server sent no
+  `function_call_arguments.delta` events.
 
 ### Added
 

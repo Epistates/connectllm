@@ -1134,6 +1134,35 @@ fn responses_stream_carries_reasoning_id_compaction_and_logprobs() {
     )));
 }
 
+fn responses_tool_calls(frames: &[Value]) -> Vec<(String, String, Value)> {
+    let wire: String = frames.iter().map(|f| format!("data: {f}\n\n")).collect();
+    let mut dec = OpenResponsesStreamDecoder::new("local".into(), "m".into(), None, Vec::new());
+    let mut events = dec.push_bytes(wire.as_bytes());
+    events.extend(dec.finish());
+    tool_uses(&accumulate(events))
+}
+
+#[test]
+fn responses_function_call_arguments_fall_back_to_the_done_item() {
+    let added = json!({"type": "response.output_item.added", "output_index": 0,
+        "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "f", "arguments": ""}});
+    let done = json!({"type": "response.output_item.done", "output_index": 0,
+        "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "f",
+                 "arguments": "{\"x\":1}"}});
+    let completed = json!({"type": "response.completed",
+        "response": {"id": "r", "status": "completed", "usage": {"input_tokens": 1, "output_tokens": 1}}});
+
+    // No deltas: the done item supplies the arguments.
+    let calls = responses_tool_calls(&[added.clone(), done.clone(), completed.clone()]);
+    assert_eq!(calls, vec![("call_1".into(), "f".into(), json!({"x": 1}))]);
+
+    // With deltas, the done item's copy is not appended a second time.
+    let delta = json!({"type": "response.function_call_arguments.delta", "output_index": 0,
+        "item_id": "fc_1", "delta": "{\"x\":1}"});
+    let calls = responses_tool_calls(&[added, delta, done, completed]);
+    assert_eq!(calls, vec![("call_1".into(), "f".into(), json!({"x": 1}))]);
+}
+
 #[test]
 fn refusals_keep_their_text_and_finish_as_refusal() {
     let body = json!({
