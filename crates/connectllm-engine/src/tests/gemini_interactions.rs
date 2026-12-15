@@ -687,15 +687,16 @@ async fn interactions_stream_cut_off_or_failing_ends_in_an_error() {
     assert!(matches!(err, LlmError::Transient { .. }), "{err:?}");
     assert!(matches!(err.disposition(), ErrorDisposition::RetryAfter(_)));
 
-    let stream = client
+    // An error before any content is returned when the stream is opened, so a retry or
+    // failover can still happen.
+    let err = client
         .chat_stream(
             &strict(model),
             ChatRequest::new(model, vec![Message::user("error")]),
         )
         .await
-        .unwrap();
-    let (_, err) = collect(stream).await;
-    let err = err.expect("an error event fails the stream");
+        .err()
+        .expect("an error event before any content fails the open");
     assert!(matches!(err, LlmError::InvalidRequest { .. }), "{err:?}");
 }
 

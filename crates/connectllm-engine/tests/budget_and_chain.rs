@@ -1054,7 +1054,10 @@ async fn abandoned_attempts_keep_their_own_usage_and_share_a_ceiling() {
     drop(one);
     let r = receipt(&mut rx);
     assert_eq!(r.quote.request_id, "first");
-    assert_eq!(r.measurement, Measurement::Unknown);
+    // Opening the stream reads past `MessageStart` to the first content, which here is the
+    // usage update, so the abandoned attempt has already seen usage.
+    assert_eq!(r.measurement, Measurement::Partial);
+    assert_eq!(r.provider_microdollars, Some(77));
     assert_eq!(client.budget().unwrap().spent_microdollars(), cap);
 }
 

@@ -18,6 +18,75 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 
+/// Most events read ahead of the first content by [`peek_to_first_content`].
+const MAX_PEEKED_EVENTS: usize = 16;
+
+/// How long [`peek_to_first_content`] waits for content once it has seen only preamble. An
+/// error that follows `MessageStart` arrives at once, so a quiet stream is committed to the
+/// caller after this grace period rather than holding back its `MessageStart` for as long as
+/// the model takes to produce a first token.
+const PREAMBLE_GRACE: Duration = Duration::from_secs(1);
+
+/// Whether `event` carries nothing a caller would see or pay for, so a stream that fails
+/// after only such events can still be retried or failed over. A `UsageUpdate` is not
+/// preamble: it means the provider has already counted tokens, and the attempt accounting
+/// must see the failure as a partial one.
+pub(crate) fn is_preamble(event: &StreamEvent) -> bool {
+    matches!(
+        event,
+        StreamEvent::MessageStart { .. } | StreamEvent::ReasoningStart { .. }
+    )
+}
+
+/// Reads `inner` up to and including its first content-bearing event, so an error that
+/// follows only `MessageStart` and similar preamble (Anthropic `overloaded_error` after
+/// `message_start`, a Bedrock `throttlingException` after `messageStart`) is returned as an
+/// error before anything reaches the caller. On success the events read are returned in order
+/// for replay ahead of the rest of the stream.
+pub(crate) async fn peek_to_first_content(
+    ctx: &CallContext,
+    mut inner: BoxStream<'static, Result<StreamEvent, LlmError>>,
+) -> Result<
+    (
+        Vec<StreamEvent>,
+        BoxStream<'static, Result<StreamEvent, LlmError>>,
+    ),
+    LlmError,
+> {
+    let mut peeked = Vec::new();
+    while peeked.len() < MAX_PEEKED_EVENTS {
+        let quiet = !peeked.is_empty();
+        let next = async {
+            if quiet {
+                // Preamble only so far: a quiet stream is committed after the grace period.
+                tokio::time::timeout(PREAMBLE_GRACE, inner.next())
+                    .await
+                    .ok()
+            } else {
+                Some(inner.next().await)
+            }
+        };
+        let item = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Err(LlmError::Cancelled),
+            item = next => item,
+        };
+        let Some(item) = item else { break };
+        match item {
+            Some(Err(err)) => return Err(err),
+            Some(Ok(event)) => {
+                let done = !is_preamble(&event);
+                peeked.push(event);
+                if done {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    Ok((peeked, inner))
+}
+
 static JITTER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 tokio::task_local! {
@@ -419,31 +488,24 @@ impl Interceptor for RetryInterceptor {
 
                 let attempt = UPSTREAM_ATTEMPTS
                     .scope((upstream.clone(), limit), async {
-                        let mut inner = tail_next.run_chat_stream(ctx, req.clone()).await?;
-                        // Peek the first item so a failure before any event can be retried
-                        // without ever duplicating output once streaming has begun.
-                        let first = tokio::select! {
-                            biased;
-                            _ = ctx.cancel.cancelled() => return Err(LlmError::Cancelled),
-                            ev = inner.next() => ev,
-                        };
-                        match first {
-                            Some(Err(err)) => Err(err),
-                            first => Ok((first, inner)),
-                        }
+                        let inner = tail_next.run_chat_stream(ctx, req.clone()).await?;
+                        // Read past the preamble to the first content so a failure before
+                        // any content can be retried without duplicating output once
+                        // streaming has begun.
+                        peek_to_first_content(ctx, inner).await
                     })
                     .await;
                 let used_now = upstream.load(Ordering::Relaxed);
 
                 let used = used_now.max(round);
                 match attempt {
-                    Ok((first, mut inner)) => {
+                    Ok((peeked, mut inner)) => {
                         let out = async_stream::stream! {
-                            if let Some(mut ev) = first {
-                                if let Ok(StreamEvent::MessageEnd { meta, .. }) = &mut ev {
+                            for mut ev in peeked {
+                                if let StreamEvent::MessageEnd { meta, .. } = &mut ev {
                                     meta.attempt_count = used;
                                 }
-                                yield ev;
+                                yield Ok(ev);
                             }
                             while let Some(mut ev) = inner.next().await {
                                 if let Ok(StreamEvent::MessageEnd { meta, .. }) = &mut ev {

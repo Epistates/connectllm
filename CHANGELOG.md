@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Streams are no longer cut off after `request_timeout` (120 seconds by default). The timeout
   is now an idle limit on each read, so a stream lives as long as chunks keep arriving.
   Unary requests keep an overall deadline.
+- A stream that fails right after `MessageStart` or other preamble, before any content (an
+  Anthropic `overloaded_error`, a Bedrock `throttlingException`, an OpenAI error chunk), is now
+  retried and failed over like a setup error. Before, only an error as the very first event was.
 
 ### Added
 

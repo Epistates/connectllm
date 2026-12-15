@@ -1811,7 +1811,7 @@ impl ChatModel for EndpointRouter {
                 let (mut attempt, result) =
                     crate::accounting::dispatch(attempt, chat_impl.chat_stream(ctx, routed_req))
                         .await;
-                let mut inner = match result {
+                let inner = match result {
                     Ok(stream) => {
                         stamp_stream_geo(ensure_terminal_event(stream), &entry.billing_geo)
                     }
@@ -1828,31 +1828,31 @@ impl ChatModel for EndpointRouter {
                     }
                 };
 
-                // Nothing has reached the caller yet, so an error as the first item can still
-                // fail over (or be retried) exactly like a setup error.
-                let first = tokio::select! {
-                    biased;
-                    _ = ctx.cancel.cancelled() => return Err(LlmError::Cancelled),
-                    first = inner.next() => first,
-                };
-                let first = match first {
-                    Some(Err(err)) => {
-                        if let Some(a) = &mut attempt {
-                            a.failure(&err);
+                // Nothing has reached the caller yet, so an error before the first content
+                // (even after `MessageStart`) can still fail over, or be retried, exactly
+                // like a setup error.
+                let (peeked, mut inner) =
+                    match crate::interceptor::peek_to_first_content(ctx, inner).await {
+                        Ok(read) => read,
+                        Err(LlmError::Cancelled) => return Err(LlmError::Cancelled),
+                        Err(err) => {
+                            if let Some(a) = &mut attempt {
+                                a.failure(&err);
+                            }
+                            self.note_failure(ep_id, model, &err).await;
+                            if more_candidates && should_failover(&err) {
+                                last_err = Some(err);
+                                continue;
+                            }
+                            return Err(err);
                         }
-                        self.note_failure(ep_id, model, &err).await;
-                        if more_candidates && should_failover(&err) {
-                            last_err = Some(err);
-                            continue;
-                        }
-                        return Err(err);
-                    }
-                    Some(Ok(event)) => event,
-                    None => unreachable!("ensure_terminal_event always yields a final item"),
-                };
-
+                    };
+                // The preamble is recorded now. The content event that ended the peek is
+                // observed when the caller reads it, like every later event.
                 if let Some(a) = &mut attempt {
-                    a.event(&first);
+                    for event in peeked.iter().filter(|e| crate::interceptor::is_preamble(e)) {
+                        a.event(event);
+                    }
                 }
                 let attempt = attempt.and_then(Attempt::watch);
                 let ewma = self.ewma.clone();
@@ -1864,10 +1864,17 @@ impl ChatModel for EndpointRouter {
                 let is_local = !entry.billable();
                 let wrapped = async_stream::stream! {
                     let mut generated=0u64;
-                    let mut pending = Some(Ok(first));
+                    let mut pending: std::collections::VecDeque<_> = peeked.into_iter().map(Ok).collect();
                     loop {
-                        let item = match pending.take() {
-                            Some(item) => Some(item),
+                        let item = match pending.pop_front() {
+                            Some(item) => {
+                                if let (Some(a), Ok(event)) = (&attempt, &item)
+                                    && !crate::interceptor::is_preamble(event)
+                                {
+                                    a.observe(&item);
+                                }
+                                Some(item)
+                            }
                             None => {
                                 let item = inner.next().await;
                                 if let (Some(a), Some(event)) = (&attempt,&item) {

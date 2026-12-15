@@ -20,6 +20,8 @@ enum Reply {
     Fail(LlmError),
     /// The stream opens fine but its first item is this error.
     StreamFirstFail(LlmError),
+    /// The stream sends `MessageStart` and then fails before any content.
+    StreamStartThenFail(LlmError),
     /// The stream sends some text and then stops without `MessageEnd`.
     StreamCut,
     /// A full stream followed by an event after `MessageEnd`.
@@ -117,6 +119,7 @@ impl ChatModel for ScriptChat {
             let items: Vec<Result<StreamEvent, LlmError>> = match &self.reply {
                 Reply::Fail(err) => return Err(err.clone()),
                 Reply::StreamFirstFail(err) => vec![Err(err.clone())],
+                Reply::StreamStartThenFail(err) => vec![Ok(start(m)), Err(err.clone())],
                 Reply::StreamCut => vec![Ok(start(m)), Ok(text("partial"))],
                 Reply::StreamWithTrailer => {
                     vec![Ok(start(m)), Ok(text("hi")), Ok(end(m)), Ok(text("late"))]
@@ -413,6 +416,68 @@ async fn an_error_as_the_first_stream_item_fails_over() {
         Some(Ok(StreamEvent::MessageEnd { .. }))
     ));
     assert_eq!((broken.calls(), good.calls()), (1, 1));
+}
+
+#[tokio::test]
+async fn an_error_right_after_message_start_fails_over_without_replaying_the_start() {
+    let broken = ScriptChat::new(Reply::StreamStartThenFail(transient()));
+    let good = ScriptChat::new(Reply::Ok);
+    let client = Client::builder()
+        .register_endpoint(endpoint("a", WireProtocol::OpenAiChat, broken.clone()))
+        .register_endpoint(endpoint("b", WireProtocol::OpenAiChat, good.clone()))
+        .build();
+    let ctx = CallContext::smart(SmartStrategy::LocalFirst)
+        .with_fallback_chain(chain(&[("a", "m"), ("b", "m")]));
+    let events: Vec<_> = client
+        .chat_stream(&ctx, req("m"))
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    let starts = events
+        .iter()
+        .filter(|e| matches!(e, Ok(StreamEvent::MessageStart { .. })))
+        .count();
+    assert_eq!(starts, 1, "{events:?}");
+    assert!(matches!(
+        events.last(),
+        Some(Ok(StreamEvent::MessageEnd { .. }))
+    ));
+    assert_eq!((broken.calls(), good.calls()), (1, 1));
+}
+
+#[tokio::test]
+async fn an_error_right_after_message_start_is_retried() {
+    let broken = ScriptChat::new(Reply::StreamStartThenFail(transient()));
+    let client = Client::builder()
+        .register_endpoint(endpoint("a", WireProtocol::OpenAiChat, broken.clone()))
+        .with_interceptor(fast_retry(3))
+        .build();
+    let result = client
+        .chat_stream(&CallContext::pinned("a", "m"), req("m"))
+        .await;
+    assert!(result.is_err());
+    assert_eq!(broken.calls(), 3);
+}
+
+#[tokio::test]
+async fn a_healthy_stream_replays_its_preamble_in_order() {
+    let good = ScriptChat::new(Reply::Ok);
+    let client = Client::builder()
+        .register_endpoint(endpoint("a", WireProtocol::OpenAiChat, good))
+        .with_interceptor(fast_retry(3))
+        .build();
+    let events: Vec<_> = client
+        .chat_stream(&CallContext::pinned("a", "m"), req("m"))
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(matches!(events[0], Ok(StreamEvent::MessageStart { .. })));
+    assert!(matches!(events[1], Ok(StreamEvent::TextDelta { .. })));
+    assert!(matches!(events[2], Ok(StreamEvent::MessageEnd { .. })));
+    assert_eq!(events.len(), 3);
 }
 
 #[tokio::test]
