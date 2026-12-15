@@ -2222,6 +2222,34 @@ async fn guarded<T>(
     result
 }
 
+/// Refuses a private-network `base_url` for a runtime registered with its loopback-only
+/// builder, naming the `_trusted` builder and the policy that allows that one host. Other
+/// URLs pass through: loopback is allowed, and any other host fails when a request is sent.
+#[cfg(feature = "local")]
+fn loopback_runtime_url(builder: &str, base_url: &str) -> Result<(), LlmError> {
+    if TrustedHostPolicy::localhost_only()
+        .validate_url(base_url)
+        .is_ok()
+        || !crate::transport::is_local_network_url(base_url)
+    {
+        return Ok(());
+    }
+    let policy = if base_url
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("http://")
+    {
+        "for_local_runtime"
+    } else {
+        "for_base_url"
+    };
+    Err(LlmError::invalid_request(format!(
+        "`{base_url}` is a local-network address, but `{builder}` only allows loopback hosts; \
+         register it with `{builder}_trusted` and `TrustedHostPolicy::{policy}(\"{base_url}\")?` \
+         to allow that host"
+    )))
+}
+
 fn bounded_stream<T: Send + 'static>(
     ctx: &CallContext,
     mut inner: BoxStream<'static, Result<T, LlmError>>,
@@ -4067,13 +4095,16 @@ impl ClientBuilder {
     /// local. Chat goes through its OpenAI-compatible `/v1` API; embeddings, model lifecycle,
     /// listing and pass-through use its native API. No credentials are sent, and only loopback
     /// hosts are allowed; use [`with_ollama_trusted`](Self::with_ollama_trusted) for another
-    /// host.
+    /// host. A private-network address such as `http://192.168.1.20:11434` is refused with an
+    /// error that names the `TrustedHostPolicy` to pass there.
     #[cfg(feature = "local")]
     pub fn with_ollama(
         self,
         id: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Result<Self, LlmError> {
+        let base_url = base_url.into();
+        loopback_runtime_url("with_ollama", &base_url)?;
         self.with_ollama_trusted(id, base_url, TrustedHostPolicy::localhost_only())
     }
 
@@ -4118,6 +4149,8 @@ impl ClientBuilder {
         id: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Result<Self, LlmError> {
+        let base_url = base_url.into();
+        loopback_runtime_url("with_lmstudio", &base_url)?;
         self.with_lmstudio_trusted(id, base_url, TrustedHostPolicy::localhost_only())
     }
 
@@ -4168,6 +4201,8 @@ impl ClientBuilder {
         id: impl Into<String>,
         base_url: impl Into<String>,
     ) -> Result<Self, LlmError> {
+        let base_url = base_url.into();
+        loopback_runtime_url("with_llamacpp", &base_url)?;
         self.with_llamacpp_trusted(id, base_url, TrustedHostPolicy::localhost_only())
     }
 

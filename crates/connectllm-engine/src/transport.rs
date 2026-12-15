@@ -369,7 +369,7 @@ where
 
 /// Whether `url` names `localhost`, a loopback address, a private IPv4 (RFC 1918) or a
 /// unique-local IPv6 address written as a literal. Other host names are not resolved here.
-fn is_local_network_url(url: &str) -> bool {
+pub(crate) fn is_local_network_url(url: &str) -> bool {
     use std::net::IpAddr;
     let Ok(parsed) = url::Url::parse(url) else {
         return false;

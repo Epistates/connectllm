@@ -1776,3 +1776,48 @@ async fn ollama_chat_warns_about_tool_choice_and_logprobs() {
         "{end_warnings:?}"
     );
 }
+
+#[test]
+fn a_lan_runtime_gets_an_actionable_error_and_a_working_trusted_route() {
+    let lan = "http://192.168.1.20:11434";
+    for err in [
+        crate::Client::builder().with_ollama("o", lan).err(),
+        crate::Client::builder().with_lmstudio("l", lan).err(),
+        crate::Client::builder().with_llamacpp("c", lan).err(),
+    ] {
+        let message = err
+            .expect("a LAN address is refused by the loopback builder")
+            .to_string();
+        assert!(message.contains(lan), "{message}");
+        assert!(message.contains("_trusted"), "{message}");
+        assert!(
+            message.contains("TrustedHostPolicy::for_local_runtime"),
+            "{message}"
+        );
+    }
+
+    // The route the error names registers the endpoint.
+    let policy = TrustedHostPolicy::for_local_runtime(lan).unwrap();
+    assert!(
+        crate::Client::builder()
+            .with_ollama_trusted("o", lan, policy)
+            .is_ok()
+    );
+
+    // Loopback keeps working, and a public host is not a LAN address.
+    assert!(
+        crate::Client::builder()
+            .with_ollama("o", "http://127.0.0.1:11434")
+            .is_ok()
+    );
+    assert!(
+        crate::Client::builder()
+            .with_ollama("o", "http://localhost:11434")
+            .is_ok()
+    );
+    assert!(
+        crate::Client::builder()
+            .with_ollama("o", "https://ollama.example.com")
+            .is_ok()
+    );
+}
