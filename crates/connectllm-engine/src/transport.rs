@@ -50,8 +50,13 @@ pub struct TransportConfig {
     /// as chunks keep arriving, so a long generation is not cut off. Default 120 seconds.
     pub request_timeout: Duration,
     /// Largest unary response body read, in bytes; a larger body fails with
-    /// [`LlmError::Transient`]. Streams are not capped. Default 32 MiB.
+    /// [`LlmError::Transient`]. Default 32 MiB.
     pub max_response_bytes: usize,
+    /// Largest total size of a streamed response body, in bytes, summed over its chunks; a
+    /// longer stream fails with [`LlmError::Transient`] once it passes the cap. It bounds the
+    /// memory a stream's decoders and accumulators can reach, including provider-native
+    /// blocks held until they complete. Default 256 MiB.
+    pub max_stream_bytes: usize,
     /// Proxy URL for every request. When `None`, the
     /// `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` environment variables apply.
     pub proxy_url: Option<String>,
@@ -70,6 +75,7 @@ impl std::fmt::Debug for TransportConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_stream_bytes", &self.max_stream_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -79,6 +85,7 @@ impl Default for TransportConfig {
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(120),
             max_response_bytes: 32 * 1024 * 1024,
+            max_stream_bytes: 256 * 1024 * 1024,
             proxy_url: None,
             root_ca_pem: None,
             client_identity_pem: None,
@@ -98,6 +105,7 @@ pub struct HttpTransport {
     direct: Option<reqwest::Client>,
     default_headers: Vec<(HeaderName, HeaderValue)>,
     max_response_bytes: usize,
+    max_stream_bytes: usize,
     /// Overall deadline for a unary request; `None` for a caller-built client.
     unary_timeout: Option<Duration>,
 }
@@ -124,8 +132,9 @@ impl HttpTransport {
     }
 
     /// Wraps a caller-built reqwest client, for example one shared with the rest of an
-    /// application. Proxy, TLS and timeout settings come from `client`; responses are capped at
-    /// the default [`TransportConfig::max_response_bytes`].
+    /// application. Proxy, TLS and timeout settings come from `client`; responses and streams
+    /// are capped at the default [`TransportConfig::max_response_bytes`] and
+    /// [`TransportConfig::max_stream_bytes`].
     ///
     /// Build `client` with `redirect(reqwest::redirect::Policy::none())`, as
     /// [`HttpTransport::new`] does: signers attach credentials to every request, and a client
@@ -136,6 +145,7 @@ impl HttpTransport {
             direct: None,
             default_headers: Vec::new(),
             max_response_bytes: TransportConfig::default().max_response_bytes,
+            max_stream_bytes: TransportConfig::default().max_stream_bytes,
             unary_timeout: None,
         }
     }
@@ -225,6 +235,7 @@ impl HttpTransport {
             direct,
             default_headers,
             max_response_bytes: config.max_response_bytes,
+            max_stream_bytes: config.max_stream_bytes,
             unary_timeout: Some(config.request_timeout),
         })
     }
@@ -614,7 +625,8 @@ impl HttpTransport {
     /// Behaves like [`send_json`](Self::send_json), and also adds `accept: text/event-stream`
     /// unless `extra_headers` sets `accept`. A non-2xx status fails before any chunk is
     /// returned. The stream ends with [`LlmError::Cancelled`] when `ctx` is cancelled and with
-    /// [`LlmError::Transient`] on a read error; its size is not capped.
+    /// [`LlmError::Transient`] on a read error or when the body passes
+    /// [`TransportConfig::max_stream_bytes`].
     #[allow(clippy::too_many_arguments)]
     pub async fn send_stream(
         &self,
@@ -694,6 +706,8 @@ impl HttpTransport {
         let endpoint_owned = endpoint.to_string();
         let model_owned = model.map(str::to_string);
         let mut byte_stream = resp.bytes_stream();
+        let max_stream_bytes = self.max_stream_bytes;
+        let mut streamed_bytes = 0usize;
 
         let wrapped = async_stream::stream! {
             loop {
@@ -706,7 +720,17 @@ impl HttpTransport {
                     chunk = byte_stream.next() => chunk,
                 };
                 match next_chunk {
-                    Some(Ok(chunk)) => yield Ok(chunk),
+                    Some(Ok(chunk)) => {
+                        streamed_bytes = streamed_bytes.saturating_add(chunk.len());
+                        if streamed_bytes > max_stream_bytes {
+                            yield Err(LlmError::Transient {
+                                message: format!("response stream exceeded max_stream_bytes ({max_stream_bytes})"),
+                                provenance: Box::new({ let mut prov = ErrorProvenance::default(); prov.endpoint = Some(endpoint_owned.clone()); prov.model = model_owned.clone(); prov.http_status = Some(status.as_u16()); prov }),
+                            });
+                            break;
+                        }
+                        yield Ok(chunk);
+                    }
                     Some(Err(err)) => {
                         yield Err(LlmError::Transient {
                             message: format!("stream read error: {}",err.without_url()),
@@ -1651,6 +1675,36 @@ mod tests {
         }
         // 1.2s of streaming against a 0.5s limit: every chunk arrives.
         assert_eq!(received, 6 * 6);
+    }
+
+    #[tokio::test]
+    async fn a_stream_past_max_stream_bytes_fails_with_a_clear_error() {
+        let addr = slow_chunked_server(6, Duration::from_millis(1)).await;
+        let transport = HttpTransport::new(TransportConfig {
+            max_stream_bytes: 20,
+            ..Default::default()
+        })
+        .unwrap();
+        let signer = crate::auth::NoAuthSigner::localhost();
+        let ctx = CallContext::pinned("local", "m");
+        let url = format!("http://{addr}/v1/stream");
+        let (_, _, mut body) = transport
+            .send_stream(&ctx, &signer, "local", None, &url, Method::POST, &[], None)
+            .await
+            .unwrap();
+        let mut received = 0usize;
+        let mut failure = None;
+        while let Some(chunk) = body.next().await {
+            match chunk {
+                Ok(bytes) => received += bytes.len(),
+                Err(err) => failure = Some(err),
+            }
+        }
+        // Three 6-byte chunks fit in 20 bytes; the fourth passes the cap and ends the stream.
+        assert_eq!(received, 18);
+        let err = failure.expect("the stream must fail past the cap");
+        assert!(matches!(err, LlmError::Transient { .. }), "{err:?}");
+        assert!(err.to_string().contains("max_stream_bytes"), "{err}");
     }
 
     #[tokio::test]
