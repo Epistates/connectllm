@@ -5,7 +5,8 @@ use crate::{BoxFuture, LlmError};
 ///
 /// [`validate_url`](Self::validate_url) accepts a URL only when it has no userinfo (`user@`),
 /// no whitespace or control characters, and a host that matches [`allowed_hosts`]. `https` is
-/// always accepted for an allowed host. Plain `http` is accepted only for a loopback host when
+/// always accepted for an allowed host. Plain `http` is accepted for a private IP explicitly
+/// pinned by [`Self::for_local_runtime`], for a loopback host when
 /// [`allow_http_local_only`] is set, or for the cloud metadata addresses when the policy is
 /// pinned to them alone ([`gce_metadata_only`](Self::gce_metadata_only),
 /// [`aws_imds_only`](Self::aws_imds_only),
@@ -25,6 +26,9 @@ pub struct TrustedHostPolicy {
     /// Accept plain `http` for loopback hosts (`127.0.0.1`, `localhost`, `::1`). It never
     /// allows `http` to any other host.
     pub allow_http_local_only: bool,
+    // Opt-in for a single operator-configured, unauthenticated LAN runtime; see
+    // `for_local_runtime`.
+    private_http: Option<(std::net::IpAddr, u16)>,
 }
 
 impl TrustedHostPolicy {
@@ -38,6 +42,7 @@ impl TrustedHostPolicy {
     {
         Self {
             allowed_hosts: hosts.into_iter().map(Into::into).collect(),
+            private_http: None,
             allow_http_local_only: true,
         }
     }
@@ -75,6 +80,30 @@ impl TrustedHostPolicy {
         )]))
     }
 
+    /// Like [`Self::for_base_url`], allowing plaintext for one exact private LAN
+    /// IP and port. Only for explicitly configured runtimes without credentials.
+    pub fn for_local_runtime(base_url: &str) -> Result<Self, LlmError> {
+        let mut policy = Self::for_base_url(base_url)?;
+        let uri = base_url
+            .parse::<http::Uri>()
+            .map_err(|_| LlmError::invalid_request("invalid local runtime URL"))?;
+        if uri.scheme_str() == Some("http")
+            && let Some(ip) = uri
+                .host()
+                .and_then(|h| h.trim_matches(['[', ']']).parse().ok())
+            && match ip {
+                std::net::IpAddr::V4(addr) => addr.is_private(),
+                std::net::IpAddr::V6(addr) => {
+                    addr.is_unique_local() && addr.segments()[..2] != [0xfd00, 0xec2]
+                }
+            }
+        {
+            policy.private_http = Some((ip, uri.port_u16().unwrap_or(80)));
+        }
+        policy.validate_url(base_url)?;
+        Ok(policy)
+    }
+
     /// [`for_base_url`](Self::for_base_url) for several URLs: every host any of them trusts.
     pub fn for_base_urls<'u>(
         base_urls: impl IntoIterator<Item = &'u str>,
@@ -95,6 +124,7 @@ impl TrustedHostPolicy {
     pub fn gce_metadata_only() -> Self {
         Self {
             allowed_hosts: vec!["metadata.google.internal".to_string()],
+            private_http: None,
             allow_http_local_only: false,
         }
     }
@@ -104,6 +134,7 @@ impl TrustedHostPolicy {
     pub fn aws_imds_only() -> Self {
         Self {
             allowed_hosts: vec!["169.254.169.254".to_string()],
+            private_http: None,
             allow_http_local_only: false,
         }
     }
@@ -114,6 +145,7 @@ impl TrustedHostPolicy {
     pub fn aws_container_creds_only() -> Self {
         Self {
             allowed_hosts: AWS_CONTAINER_HOSTS.iter().map(|h| h.to_string()).collect(),
+            private_http: None,
             allow_http_local_only: false,
         }
     }
@@ -151,6 +183,10 @@ impl TrustedHostPolicy {
             .to_ascii_lowercase();
 
         let is_loopback = is_loopback_host(&host);
+        let is_private_runtime = self.private_http.is_some_and(|(ip, port)| {
+            uri.port_u16().unwrap_or(80) == port
+                && host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() == Ok(ip)
+        });
         let is_pinned_gce_metadata = host == "metadata.google.internal"
             && self.allowed_hosts.len() == 1
             && self.allowed_hosts[0].eq_ignore_ascii_case("metadata.google.internal");
@@ -169,6 +205,7 @@ impl TrustedHostPolicy {
             "https" => {}
             "http"
                 if (self.allow_http_local_only && is_loopback)
+                    || is_private_runtime
                     || is_pinned_gce_metadata
                     || is_pinned_aws_imds
                     || is_pinned_aws_container_creds => {}
@@ -273,6 +310,48 @@ fn split_host_and_port(pattern: &str) -> (&str, Option<u16>) {
 #[cfg(test)]
 mod tests {
     use super::TrustedHostPolicy;
+
+    #[test]
+    fn local_runtime_policy_allows_one_private_ip_and_port_over_http() {
+        let p = TrustedHostPolicy::for_local_runtime("http://192.168.1.20:1234").unwrap();
+        assert!(p.validate_url("http://192.168.1.20:1234/v1/models").is_ok());
+        assert!(
+            p.validate_url("http://192.168.1.20:9999/v1/models")
+                .is_err()
+        );
+        assert!(
+            p.validate_url("http://192.168.1.21:1234/v1/models")
+                .is_err()
+        );
+        assert!(
+            p.validate_url("https://192.168.1.20:1234/v1/models")
+                .is_ok()
+        );
+
+        let v6 = TrustedHostPolicy::for_local_runtime("http://[fd12:3456::1]:8080").unwrap();
+        assert!(v6.validate_url("http://[fd12:3456::1]:8080/x").is_ok());
+        assert!(v6.validate_url("http://[fd12:3456::2]:8080/x").is_err());
+    }
+
+    #[test]
+    fn local_runtime_policy_rejects_hostnames_and_link_local_over_http() {
+        for url in [
+            "http://lmstudio.local:1234",
+            "http://example.com:1234",
+            "http://169.254.169.254",
+            "http://169.254.1.1:1234",
+            "http://8.8.8.8:1234",
+            "http://[fd00:ec2::254]:80",
+        ] {
+            let result = TrustedHostPolicy::for_local_runtime(url);
+            assert!(result.is_err(), "{url} must be rejected");
+        }
+        // The plain policy never gains the private-IP allowance.
+        let base = TrustedHostPolicy::for_base_url("http://192.168.1.20:1234");
+        assert!(base.map_or(true, |p| {
+            p.validate_url("http://192.168.1.20:1234/").is_err()
+        }));
+    }
 
     #[test]
     fn base_url_policy_pins_host_and_port() {

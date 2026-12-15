@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is now an idle limit on each read, so a stream lives as long as chunks keep arriving.
   Unary requests keep an overall deadline.
 
+### Added
+
+- `TrustedHostPolicy::for_local_runtime`: like `for_base_url`, but also allows plain `http` to
+  one explicitly configured private IPv4 (RFC 1918) or unique-local IPv6 address at an exact
+  port. Link-local, metadata and public addresses and host names are still refused over
+  `http`.
+
 ## [0.1.0] - 2026-12-14
 
 First release. All five crates share one version and depend on each other's exact version.
