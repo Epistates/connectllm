@@ -178,6 +178,78 @@ sso_region = us-east-1
 }
 
 #[tokio::test]
+async fn aws_forced_refresh_does_not_block_readers_of_a_valid_cached_entry() {
+    let dir = TempDirGuard::new("sso_nonblocking");
+    let config_path = dir.path().join("config");
+    let cache_dir = dir.path().join("sso_cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(
+        &config_path,
+        "[profile dev-sso]\nsso_session = corp\nsso_account_id = 111122223333\nsso_role_name = R\nregion = us-east-1\n\n[sso-session corp]\nsso_start_url = https://corp.awsapps.com/start\nsso_region = us-east-1\n",
+    )
+    .unwrap();
+    let key = aws_sso_cache_key(Some("corp"), "https://corp.awsapps.com/start");
+    std::fs::write(
+        cache_dir.join(format!("{key}.json")),
+        serde_json::to_vec(&json!({
+            "startUrl": "https://corp.awsapps.com/start",
+            "region": "us-east-1",
+            "accessToken": "sso-tok",
+            "expiresAt": format_rfc3339_utc(now_secs() + 3600),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+    let srv = MockHttpServer::start(move |_, _| {
+        let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 2 {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+        MockResp::json(
+            200,
+            json!({"roleCredentials": {
+                "accessKeyId": format!("ASIASSO{n}"),
+                "secretAccessKey": "k",
+                "sessionToken": "t",
+                "expiration": (now_secs() + 3600) * 1000
+            }}),
+        )
+    });
+    let provider = DefaultAwsCredentials::new()
+        .with_env(false)
+        .with_profile("dev-sso")
+        .with_config_path(&config_path)
+        .with_sso_cache_dir(&cache_dir)
+        .with_sso_portal_base_url(&srv.base_url);
+    assert_eq!(
+        provider.credentials(false).await.unwrap().access_key_id,
+        "ASIASSO1"
+    );
+
+    let refresher = provider.clone();
+    let slow = tokio::spawn(async move { refresher.credentials(true).await });
+    while calls.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let during = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        provider.credentials(false),
+    )
+    .await
+    .expect("a reader of a valid cached entry waited for the refresh")
+    .unwrap();
+    assert_eq!(during.access_key_id, "ASIASSO1");
+    assert_eq!(slow.await.unwrap().unwrap().access_key_id, "ASIASSO2");
+    assert_eq!(
+        provider.credentials(false).await.unwrap().access_key_id,
+        "ASIASSO2"
+    );
+}
+
+#[tokio::test]
 async fn aws_sso_oidc_refreshes_expired_token_and_updates_cache_file() {
     let dir = TempDirGuard::new("sso_refresh");
     let config_path = dir.path().join("config");

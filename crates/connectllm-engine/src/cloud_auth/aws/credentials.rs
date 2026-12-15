@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// One set of AWS credentials for SigV4 signing.
 ///
@@ -127,7 +127,8 @@ impl CachedAwsCredentials {
 /// Steps 1, 2 and 4 read the environment and are skipped when [`with_env`](Self::with_env) is
 /// `false`. Credentials with an expiry are refreshed about five minutes before it (with up to a
 /// minute of jitter, and never past half of a short lifetime); credentials without one are
-/// reused for 5 minutes. Concurrent callers share one fetch.
+/// reused for 5 minutes. Concurrent callers share one fetch, and callers with a still-valid cached entry
+/// are never blocked by a refresh in flight.
 ///
 /// Each STS, SSO and OIDC request is pinned to exactly `https://{service}.{region}.amazonaws.com`
 /// unless a base-URL override is set. Metadata endpoints (IMDS and container credentials) are
@@ -149,6 +150,9 @@ pub struct DefaultAwsCredentials {
     pub(super) sso_portal_base_url: Option<String>,
     pub(super) sso_oidc_base_url: Option<String>,
     pub(super) cache: Arc<RwLock<Option<CachedAwsCredentials>>>,
+    /// Serializes refreshes. The cache lock is never held across the network, so readers of a
+    /// still-valid entry are not blocked by a refresh in flight.
+    pub(super) refresh_gate: Arc<Mutex<()>>,
 }
 
 impl Default for DefaultAwsCredentials {
@@ -184,6 +188,7 @@ impl DefaultAwsCredentials {
             sso_portal_base_url: None,
             sso_oidc_base_url: None,
             cache: Arc::new(RwLock::new(None)),
+            refresh_gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -568,24 +573,24 @@ impl AwsCredentialsProvider for DefaultAwsCredentials {
                 }
             }
 
-            let mut guard = self.cache.write().await;
-            let now = Self::now_epoch_secs();
-            let can_reuse = match guard.as_ref() {
-                Some(existing) => {
-                    if !refresh {
-                        !existing.is_expired(now)
-                    } else {
+            // One refresh at a time; callers that waited reuse what the winner fetched.
+            let _refreshing = self.refresh_gate.lock().await;
+            {
+                let guard = self.cache.read().await;
+                let now = Self::now_epoch_secs();
+                if let Some(existing) = guard.as_ref().filter(|existing| {
+                    if refresh {
                         existing.fetched_at > started_at && !existing.is_expired(now)
+                    } else {
+                        !existing.is_expired(now)
                     }
+                }) {
+                    return Ok(existing.creds.clone());
                 }
-                None => false,
-            };
-            if can_reuse {
-                return Ok(guard.as_ref().expect("checked Some").creds.clone());
             }
 
             let (creds, expires_at_epoch_secs) = self.resolve_root().await?;
-            *guard = Some(CachedAwsCredentials::new(
+            *self.cache.write().await = Some(CachedAwsCredentials::new(
                 creds.clone(),
                 expires_at_epoch_secs,
                 Self::now_epoch_secs(),
