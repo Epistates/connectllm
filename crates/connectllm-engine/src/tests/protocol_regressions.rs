@@ -161,6 +161,54 @@ fn chat_stream_error_frame_is_classified_and_ends_the_stream() {
     assert!(is_rate_limited(assert_terminal_error(&events)));
 }
 
+fn tool_uses(resp: &ChatResponse) -> Vec<(String, String, Value)> {
+    resp.message
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => Some((id.clone(), name.clone(), input.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn chat_stream_parallel_tool_calls_sharing_index_zero_are_told_apart_by_id() {
+    let mut dec = OpenAiChatStreamDecoder::new("ollama".into(), "m".into(), None, Vec::new());
+    let mut events = dec.push_bytes(
+        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":1}\"}}]}}]}\n\n\
+          data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b\",\"function\":{\"name\":\"g\",\"arguments\":\"{\\\"y\\\":2}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n\
+          data: [DONE]\n\n",
+    );
+    events.extend(dec.finish());
+    let calls = tool_uses(&accumulate(events));
+    assert_eq!(
+        calls,
+        vec![
+            ("a".into(), "f".into(), json!({"x": 1})),
+            ("b".into(), "g".into(), json!({"y": 2})),
+        ]
+    );
+}
+
+#[test]
+fn chat_stream_tool_call_without_an_id_gets_a_synthesized_one() {
+    let mut dec = OpenAiChatStreamDecoder::new("compat".into(), "m".into(), None, Vec::new());
+    let mut events = dec.push_bytes(
+        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}\n\n\
+          data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n\
+          data: [DONE]\n\n",
+    );
+    events.extend(dec.finish());
+    let calls = tool_uses(&accumulate(events));
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(!calls[0].0.is_empty());
+    assert_eq!(calls[0].1, "f");
+    assert_eq!(calls[0].2, json!({"x": 1}));
+}
+
 #[test]
 fn chat_stream_without_finish_reason_is_truncated_not_stopped() {
     let mut dec = OpenAiChatStreamDecoder::new("openai".into(), "gpt-5.4".into(), None, Vec::new());

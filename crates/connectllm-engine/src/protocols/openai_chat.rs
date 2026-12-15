@@ -1270,7 +1270,8 @@ pub(crate) struct OpenAiChatStreamDecoder {
     service_tier: Option<String>,
     usage: Usage,
     tool_blocks: HashMap<usize, usize>,
-    started_tool_indices: HashSet<usize>,
+    /// The id of the tool call currently open at each `index`.
+    open_tool_ids: HashMap<usize, String>,
     next_block: usize,
     reasoning_block: Option<usize>,
     text_block: Option<usize>,
@@ -1298,7 +1299,7 @@ impl OpenAiChatStreamDecoder {
             service_tier: None,
             usage: Usage::default(),
             tool_blocks: HashMap::new(),
-            started_tool_indices: HashSet::new(),
+            open_tool_ids: HashMap::new(),
             next_block: 0,
             reasoning_block: None,
             text_block: None,
@@ -1503,27 +1504,45 @@ impl OpenAiChatStreamDecoder {
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tc in tcs {
                     let tc_idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let func = tc.get("function").unwrap_or(&Value::Null);
+                    let id = tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let name = func
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    // Some compatible servers send parallel calls all at `index: 0` and tell
+                    // them apart by `id`, so a new id at an open index starts a new call.
+                    if let (Some(id), Some(open)) = (id, self.open_tool_ids.get(&tc_idx))
+                        && id != open
+                    {
+                        self.open_tool_ids.remove(&tc_idx);
+                        if let Some(done) = self.tool_blocks.remove(&tc_idx) {
+                            out.push(Ok(StreamEvent::ToolUseEnd { block_index: done }));
+                        }
+                    }
                     let block_idx = *self.tool_blocks.entry(tc_idx).or_insert_with(|| {
                         let i = self.next_block;
                         self.next_block += 1;
                         i
                     });
-                    let func = tc.get("function").unwrap_or(&Value::Null);
-                    if let Some(id) = tc
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        && self.started_tool_indices.insert(tc_idx)
+                    // Other servers never send an id; a name then marks the start of a call
+                    // and gets a synthesized id that is stable for the whole call.
+                    let start_id = match id {
+                        Some(id) => Some(id.to_string()),
+                        None if name.is_some() => Some(format!("call_{block_idx}")),
+                        None => None,
+                    };
+                    if let Some(id) = start_id
+                        && !self.open_tool_ids.contains_key(&tc_idx)
                     {
-                        let name = func
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
+                        self.open_tool_ids.insert(tc_idx, id.clone());
                         out.push(Ok(StreamEvent::ToolUseStart {
                             block_index: block_idx,
-                            id: id.to_string(),
-                            name,
+                            id,
+                            name: name.unwrap_or("").to_string(),
                             provider_item_id: None,
                         }));
                     }

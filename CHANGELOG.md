@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A stream that fails right after `MessageStart` or other preamble, before any content (an
   Anthropic `overloaded_error`, a Bedrock `throttlingException`, an OpenAI error chunk), is now
   retried and failed over like a setup error. Before, only an error as the very first event was.
+- OpenAI Chat streams: parallel tool calls that all arrive at `index: 0` with different ids are
+  now separate calls, and a tool call that arrives without an id gets a generated one. Before,
+  the calls merged into invalid JSON or the arguments were dropped.
 
 ### Added
 
