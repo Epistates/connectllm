@@ -5,43 +5,6 @@ All notable changes to ConnectLLM are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-
-### Fixed
-
-- Streams are no longer cut off after `request_timeout` (120 seconds by default). The timeout
-  is now an idle limit on each read, so a stream lives as long as chunks keep arriving.
-  Unary requests keep an overall deadline.
-- A stream that fails right after `MessageStart` or other preamble, before any content (an
-  Anthropic `overloaded_error`, a Bedrock `throttlingException`, an OpenAI error chunk), is now
-  retried and failed over like a setup error. Before, only an error as the very first event was.
-- OpenAI Chat streams: parallel tool calls that all arrive at `index: 0` with different ids are
-  now separate calls, and a tool call that arrives without an id gets a generated one. Before,
-  the calls merged into invalid JSON or the arguments were dropped.
-- Streams that end right after the last `data:` line, without the closing blank line, are now
-  read to the end. Before, that last event was dropped and a complete answer looked cut off.
-- OpenResponses streams: a function call whose arguments arrive only on `output_item.done`
-  now keeps them. Before, the call had empty arguments (`{}`) when the server sent no
-  `function_call_arguments.delta` events.
-
-### Added
-
-- `TrustedHostPolicy::for_local_runtime`: like `for_base_url`, but also allows plain `http` to
-  one explicitly configured private IPv4 (RFC 1918) or unique-local IPv6 address at an exact
-  port. Link-local, metadata and public addresses and host names are still refused over
-  `http`.
-- `SseParser::finish_event`, which ends the stream and dispatches a pending event that has
-  `data`. `SseParser::finish` still discards it.
-
-### Changed
-
-- Requests to `localhost`, loopback addresses and private-network literal IPs (RFC 1918,
-  unique-local IPv6) no longer go through a proxy named by `HTTP_PROXY`, `HTTPS_PROXY` or
-  `ALL_PROXY`, so prompts for a local runtime stay on the machine or LAN. A `proxy_url` set in
-  `TransportConfig` still applies to every host, and so does a client passed to
-  `HttpTransport::from_reqwest`.
-
 ## [0.1.0] - 2026-12-14
 
 First release. All five crates share one version and depend on each other's exact version.
@@ -180,6 +143,19 @@ MSRV 1.89, edition 2024.
   (`credential_source.environment_id`), Azure managed identity on Azure Arc (key-file
   challenge) and Service Fabric (TLS pinned to the server thumbprint), and GCP refresh tokens
   that Google rotates are used for later refreshes (in memory; the file is not rewritten).
+- **Streams that survive slow and flaky providers**: `request_timeout` is an idle limit on each
+  read, so a stream lives as long as chunks keep arriving, while unary requests keep an overall
+  deadline. A stream that fails after `MessageStart` but before any content (an Anthropic
+  `overloaded_error`, a Bedrock `throttlingException`) is retried and failed over like a setup
+  error. A final SSE event without its closing blank line is still dispatched
+  (`SseParser::finish_event`). OpenAI Chat parallel tool calls that share an index are kept
+  apart by id, and OpenResponses function calls keep arguments that arrive only on
+  `output_item.done`.
+- **Local runtimes on the LAN**: `TrustedHostPolicy::for_local_runtime` allows plain `http` to
+  one configured private IPv4 (RFC 1918) or unique-local IPv6 address at an exact port.
+  Requests to `localhost`, loopback and private-network literal IPs skip a proxy named by
+  `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`; an explicit `TransportConfig::proxy_url` still
+  applies to every host.
 
 ### Security
 
