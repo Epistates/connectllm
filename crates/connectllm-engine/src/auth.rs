@@ -10,7 +10,7 @@ use connectllm_core::{AuthSigner, BoxFuture, LlmError, SecretString, TrustedHost
 use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// No-op signer for unauthenticated local runtimes (Ollama, LM Studio, llama.cpp).
 /// Defaults to `TrustedHostPolicy::localhost_only()`.
@@ -280,7 +280,8 @@ struct CachedToken {
 /// elapses, whichever comes first; with neither it is reused until a request is signed with
 /// `refresh == true`, which the transport does
 /// once after a provider answers `401` (or an AWS `ExpiredToken` `403`). Concurrent refreshes are deduplicated: callers
-/// that wait on the lock reuse the token fetched while they waited instead of fetching again.
+/// that wait for the refresh reuse the token fetched while they waited instead of fetching again,
+/// and callers with a still-valid cached token never wait for a refresh in flight.
 pub struct DynamicTokenSigner {
     source: Arc<dyn TokenSource>,
     header: HeaderName,
@@ -288,6 +289,8 @@ pub struct DynamicTokenSigner {
     policy: TrustedHostPolicy,
     ttl: Option<Duration>,
     cached: RwLock<Option<CachedToken>>,
+    /// Serializes refreshes; the cache lock is never held across the fetch.
+    refresh_gate: Mutex<()>,
 }
 
 impl DynamicTokenSigner {
@@ -300,6 +303,7 @@ impl DynamicTokenSigner {
             policy,
             ttl: None,
             cached: RwLock::new(None),
+            refresh_gate: Mutex::new(()),
         }
     }
 
@@ -323,6 +327,7 @@ impl DynamicTokenSigner {
             policy,
             ttl: None,
             cached: RwLock::new(None),
+            refresh_gate: Mutex::new(()),
         })
     }
 
@@ -367,26 +372,29 @@ impl AuthSigner for DynamicTokenSigner {
             let token = match cached_hit {
                 Some(t) => t,
                 None => {
-                    let mut guard = self.cached.write().await;
-                    let can_reuse = match guard.as_ref() {
-                        Some(existing) => {
-                            if !refresh {
-                                !self.is_expired(existing)
-                            } else {
-                                existing.fetched_at > started_at
-                            }
-                        }
-                        None => false,
+                    let _refreshing = self.refresh_gate.lock().await;
+                    let reusable = {
+                        let guard = self.cached.read().await;
+                        guard
+                            .as_ref()
+                            .filter(|existing| {
+                                if refresh {
+                                    existing.fetched_at > started_at
+                                } else {
+                                    !self.is_expired(existing)
+                                }
+                            })
+                            .map(|existing| existing.token.clone())
                     };
-                    if can_reuse {
-                        guard.as_ref().expect("checked Some").token.clone()
+                    if let Some(token) = reusable {
+                        token
                     } else {
                         let requested_at = Instant::now();
                         let fresh = self.source.fetch_access_token(refresh).await?;
                         // The lifetime runs from the request; the age from the response, which
                         // also tells waiting refreshers that this token is newer than their start.
                         let elapsed = requested_at.elapsed();
-                        *guard = Some(CachedToken {
+                        *self.cached.write().await = Some(CachedToken {
                             refresh_after: fresh
                                 .expires_in
                                 .map(|lifetime| refresh_after(lifetime).saturating_sub(elapsed)),

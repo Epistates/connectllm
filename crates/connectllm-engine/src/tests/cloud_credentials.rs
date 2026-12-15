@@ -97,6 +97,55 @@ async fn the_signer_honours_token_lifetimes_and_headers() {
     }
 }
 
+/// Fetches slowly on the second call, so a refresh stays in flight.
+struct SlowRefresh {
+    fetches: AtomicUsize,
+}
+
+impl TokenSource for SlowRefresh {
+    fn fetch_token<'a>(&'a self, _: bool) -> BoxFuture<'a, Result<SecretString, LlmError>> {
+        Box::pin(async { unreachable!("the signer asks for access tokens") })
+    }
+
+    fn fetch_access_token<'a>(&'a self, _: bool) -> BoxFuture<'a, Result<AccessToken, LlmError>> {
+        Box::pin(async move {
+            let n = self.fetches.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            Ok(AccessToken::new(format!("t{n}")).with_expires_in(Duration::from_secs(3600)))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_forced_refresh_does_not_block_readers_of_a_valid_token() {
+    let source = Arc::new(SlowRefresh {
+        fetches: AtomicUsize::new(0),
+    });
+    let signer = Arc::new(DynamicTokenSigner::bearer(
+        source.clone(),
+        TrustedHostPolicy::localhost_only(),
+    ));
+    let auth = |signer: Arc<DynamicTokenSigner>, refresh: bool| async move {
+        let mut req = http::Request::new(Vec::new());
+        signer.sign_request(&mut req, refresh).await.unwrap();
+        req.headers()["authorization"].to_str().unwrap().to_string()
+    };
+    assert_eq!(auth(signer.clone(), false).await, "Bearer t0");
+
+    let slow = tokio::spawn(auth(signer.clone(), true));
+    while source.fetches.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let during = tokio::time::timeout(Duration::from_millis(500), auth(signer.clone(), false))
+        .await
+        .expect("a reader of a valid token waited for the refresh");
+    assert_eq!(during, "Bearer t0");
+    assert_eq!(slow.await.unwrap(), "Bearer t1");
+    assert_eq!(auth(signer, false).await, "Bearer t1");
+}
+
 #[cfg(feature = "gcp-auth")]
 mod gcp {
     use super::*;
