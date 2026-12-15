@@ -1189,8 +1189,13 @@ impl InteractionsStreamDecoder {
     /// Ends the stream. A hop left waiting for a continuation the adapter did not make ends
     /// with [`FinishReason::Length`]; a stream without `interaction.completed` was cut off.
     pub(crate) fn finish(&mut self) -> Vec<Result<StreamEvent, LlmError>> {
-        self.parser.finish();
+        let tail = self.parser.finish_event();
         let mut out = Vec::new();
+        if let Some(frame) = tail
+            && !self.meta.is_finished()
+        {
+            self.decode_frame(frame, &mut out);
+        }
         if self.meta.is_finished() {
             return out;
         }

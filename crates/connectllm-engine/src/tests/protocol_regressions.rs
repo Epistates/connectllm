@@ -210,6 +210,28 @@ fn chat_stream_tool_call_without_an_id_gets_a_synthesized_one() {
 }
 
 #[test]
+fn chat_stream_final_event_without_a_blank_line_is_still_decoded() {
+    let mut dec = OpenAiChatStreamDecoder::new("proxy".into(), "m".into(), None, Vec::new());
+    let mut events = dec.push_bytes(
+        b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n\
+          data: {\"choices\":[{\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}]}",
+    );
+    events.extend(dec.finish());
+    let resp = accumulate(events);
+    assert_eq!(resp.finish_reason, FinishReason::Stop);
+    let text: String = resp
+        .message
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Hi!");
+}
+
+#[test]
 fn chat_stream_without_finish_reason_is_truncated_not_stopped() {
     let mut dec = OpenAiChatStreamDecoder::new("openai".into(), "gpt-5.4".into(), None, Vec::new());
     let mut events = dec.push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n");

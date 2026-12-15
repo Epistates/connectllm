@@ -1380,8 +1380,9 @@ impl AnthropicStreamDecoder {
     /// Ends the stream; without a `message_stop` event the stream was cut off and an error is
     /// returned instead of `MessageEnd`.
     pub(crate) fn finish(&mut self) -> Vec<Result<StreamEvent, LlmError>> {
-        self.parser.finish();
+        let tail = self.parser.finish_event();
         let mut out = Vec::new();
+        self.decode_frames(tail.into_iter().collect(), &mut out);
         if !self.meta.is_finished() {
             let err = self.meta.truncated("`message_stop`");
             self.meta.fail(err, &mut out);

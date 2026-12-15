@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - OpenAI Chat streams: parallel tool calls that all arrive at `index: 0` with different ids are
   now separate calls, and a tool call that arrives without an id gets a generated one. Before,
   the calls merged into invalid JSON or the arguments were dropped.
+- Streams that end right after the last `data:` line, without the closing blank line, are now
+  read to the end. Before, that last event was dropped and a complete answer looked cut off.
 
 ### Added
 
@@ -26,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one explicitly configured private IPv4 (RFC 1918) or unique-local IPv6 address at an exact
   port. Link-local, metadata and public addresses and host names are still refused over
   `http`.
+- `SseParser::finish_event`, which ends the stream and dispatches a pending event that has
+  `data`. `SseParser::finish` still discards it.
 
 ## [0.1.0] - 2026-12-14
 

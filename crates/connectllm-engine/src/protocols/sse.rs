@@ -25,7 +25,8 @@ pub struct SseEventTooLarge {
 /// - Lines may end in `\r\n`, `\n` or a bare `\r`, split across chunks at any byte.
 /// - An event is dispatched on a blank line, and only when it carried at least one `data` field.
 /// - A leading UTF-8 byte-order mark is ignored.
-/// - At end of stream an unterminated event is discarded, never dispatched.
+/// - At end of stream [`finish`](Self::finish) discards an unterminated event, as the WHATWG
+///   rules say; [`finish_event`](Self::finish_event) dispatches one that carries `data`.
 /// - One event (its data plus any partial line) may not exceed the byte limit.
 /// - `id` and `retry` fields and `:` comment lines are ignored; invalid UTF-8 is replaced with
 ///   U+FFFD.
@@ -137,6 +138,23 @@ impl SseParser {
         let discarded = !self.buf.is_empty() || self.has_data || self.current_event.is_some();
         self.reset();
         discarded
+    }
+
+    /// Ends the stream, dispatching a pending event that carried at least one `data` field.
+    ///
+    /// The WHATWG rules discard an event the stream ends in the middle of, but servers and
+    /// proxies that close right after the last `data:` line, without the blank line, would make
+    /// a complete answer look cut off. A final line with no line break is read as a line. Use
+    /// [`finish`](Self::finish) to discard instead.
+    pub fn finish_event(&mut self) -> Option<SseFrame> {
+        if !self.buf.is_empty() {
+            let buf = std::mem::take(&mut self.buf);
+            let line = String::from_utf8_lossy(&buf).into_owned();
+            self.process_line(&line);
+        }
+        let frame = self.dispatch();
+        self.reset();
+        frame
     }
 
     fn overflow(&mut self) -> SseEventTooLarge {
@@ -294,6 +312,35 @@ mod line_tests {
         let mut parser = SseParser::new();
         assert!(parser.push_bytes(b"data: tail").unwrap().is_empty());
         assert!(parser.finish());
+    }
+    #[test]
+    fn finish_event_dispatches_an_unterminated_data_event() {
+        let mut parser = SseParser::new();
+        assert!(
+            parser
+                .push_bytes(b"event: e\ndata: tail")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(parser.finish_event(), Some(frame(Some("e"), "tail")));
+        assert_eq!(parser.finish_event(), None);
+
+        let mut parser = SseParser::new();
+        assert!(parser.push_bytes(b"data: a\ndata: b\n").unwrap().is_empty());
+        assert_eq!(parser.finish_event(), Some(frame(None, "a\nb")));
+
+        // Nothing pending, or no data field: nothing to dispatch.
+        let mut parser = SseParser::new();
+        assert!(parser.push_bytes(b"data: x\n\n").unwrap().len() == 1);
+        assert_eq!(parser.finish_event(), None);
+        let mut parser = SseParser::new();
+        assert!(
+            parser
+                .push_bytes(b"event: only\n: note")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(parser.finish_event(), None);
     }
     #[test]
     fn row_limit_is_independent_of_transport_chunk_size() {

@@ -2090,8 +2090,11 @@ impl GeminiStreamDecoder {
     /// Ends the stream. `MessageEnd` is emitted only if a candidate carried a `finishReason`;
     /// otherwise the stream was cut off and an error is returned instead.
     pub(crate) fn finish(&mut self) -> Vec<Result<StreamEvent, LlmError>> {
-        self.parser.finish();
+        let tail = self.parser.finish_event();
+        let mut decoded = Vec::new();
+        self.decode_frames(tail.into_iter().collect(), &mut decoded);
         let mut out = self.take_pending();
+        out.extend(decoded);
         if self.meta.is_finished() {
             return out;
         }
