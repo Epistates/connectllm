@@ -1,0 +1,157 @@
+# Changelog
+
+All notable changes to ConnectLLM are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-14
+
+First release. All five crates share one version and depend on each other's exact version.
+MSRV 1.89, edition 2024.
+
+### Added
+
+- Opt-in chat attempt admission and receipts with per-route pricing, conservative holds,
+  bounded delivery and a caller-owned SQLite reconciliation example.
+
+- **`connectllm-core`**: provider-neutral request and response types (`ChatRequest`,
+  `ChatResponse`, `ContentBlock`, `ReasoningBlock`, `StreamEvent`), opaque reasoning state
+  (`OpaqueToken`) for multi-turn replay, prompt-cache breakpoints with 5-minute and 1-hour TTLs,
+  `Usage` with total-input and total-output semantics and separate 5-minute and 1-hour cache-write
+  counts, fixed-point microdollar pricing, `LlmError` with `ErrorDisposition`, `TrustedHostPolicy`,
+  `SecretString`, W3C `traceparent` on `CallContext`, `StreamAccumulator` (`finish` and the strict
+  `try_finish`), and the model traits (`ChatModel`, `EmbeddingModel`, `BatchModel`, `RerankModel`,
+  `TokenCountModel`, `ModelLifecycle`, `ModelDiscovery`, `RawTransport`, `BlobStager`).
+- **`connectllm-engine`**:
+  - `Client` with a fixed interceptor order: cancellation, budget (reserve before the call, settle
+    after), concurrency, VCR, retry, then custom interceptors. Every client retries by default;
+    retries and failover share one attempt budget.
+  - Adapters for OpenAI Responses, OpenAI Chat (including Azure OpenAI and the Groq, DeepSeek,
+    Together, Fireworks and xAI presets through `with_provider` and `Provider`), Anthropic
+    Messages, Gemini, Vertex AI, Bedrock Converse (with EventStream decoding), HTTP rerank (Cohere,
+    Voyage, Jina, vLLM, TEI), local runtimes (Ollama, LM Studio, llama.cpp, vLLM) and in-process
+    backends.
+  - Cloud credentials without the cloud SDKs: AWS SigV4 (checked against the AWS test-suite
+    vectors) with env, profile, SSO, STS `AssumeRole`, web identity, container, `credential_process`
+    and IMDSv2 sources; GCP ADC and service-account JWTs; Azure Entra.
+  - Routing (`route:fastest`, `route:cheapest`, `route:local-first`, `route:zdr`,
+    `route:cache-sticky`, and `:nitro`, `:floor`, `:local`, `:zdr` suffixes) over persisted EWMA
+    statistics; the model catalog, Ed25519 catalog signing and the models.dev importer; PII
+    scanning and policies; schema normalisation and schema-aligned parsing; provider batch APIs and
+    `LocalBatchSpool`; VCR record and replay; a `tower::Service` wrapper.
+  - Cargo features per provider and subsystem: `openai`, `anthropic`, `gemini` and `local` by
+    default; `vertex`, `bedrock`, `aws-auth`, `gcp-auth`, `azure-auth`, `batch`, `hf-cache`, `vcr`
+    and `tower` opt in.
+- **`connectllm`**: the facade crate with `core`, `engine` and a 30-item `prelude`, forwarding the
+  engine's features.
+- **`connectllm-gateway`**: OpenAI Responses, OpenAI Chat, Anthropic Messages and Gemini ingress with
+  SSE, embeddings, rerank and the three token-count routes; same-dialect pass-through; virtual keys
+  with model and endpoint allowlists, RPM/TPM limits and budgets; PII policy; request size, time and
+  concurrency limits; an HMAC-SHA256-chained SQLite audit ledger; Prometheus metrics; OTLP spans
+  following the OpenTelemetry GenAI conventions with `traceparent` propagation.
+- **`connectllm-cli`**: the `connectllm` binary with `serve`, `models` (alias `vram`), `catalog`,
+  `vcr`, `ledger`, `keygen` and `conformance`.
+- **Pricing that matches how providers bill**: `ModelPricing` carries long-context tiers
+  (`LongContextPricing`, whole request priced at the tier above the threshold), 30-minute and
+  12-hour cache writes, `speed:`/`tier:`/`geo:` multipliers and per-call server-tool fees.
+  `Usage` reports cache writes by TTL, `server_tool_calls`, `speed`, `service_tier` and
+  `inference_geo`. Budget holds reserve at `ModelPricing::upper_bound` for the requested mode.
+- **Request and response model**: `ChatRequest` gains `verbosity`, `store`,
+  `parallel_tool_calls`, `safety_identifier`, `speed`, `inference_geo` and `builtin_tools`
+  (`BuiltinTool`: web search, web fetch, code execution, file search, URL context, or a
+  provider's own tool object). `ReasoningEffort::Minimal`, `FinishReason::Refusal` with
+  `ResponseMeta::stop_details`, and `ContentBlock::Opaque` / `StreamEvent::OpaqueBlock` for
+  provider-native items (server-tool calls and results, MCP calls and approvals, code execution
+  parts) that replay verbatim to the protocol that produced them.
+- **Provider coverage as of December 2026**:
+  - Anthropic and Claude on Bedrock follow a per-model rules table: sampling parameters,
+    forced `tool_choice`, thinking off-switches, effort levels, `thinking.display`, prefill and
+    fast mode are checked per model, failing under `Strict` or degrading with a warning.
+    Server tools, MCP toolsets and refusal details are supported.
+  - OpenAI: hosted tools, MCP approvals as opaque items, `prompt_cache_options` TTLs and
+    explicit breakpoints, cache-write usage, verbosity and safety identifiers, refusals,
+    the Azure OpenAI v1 API (`with_azure_openai_v1*`, Responses and Chat), `/v1/responses`
+    batches, xAI on the Responses API and DeepSeek `reasoning_content` replay.
+  - Gemini and Vertex: per-model thinking levels, automatic `CONTINUATION` follow-through,
+    thought signatures on their original parts, Google Search, URL context and code execution,
+    service tiers, `store`, `gemini-embedding-2`, and the Vertex `us`/`eu` multi-region hosts.
+  - Local runtimes: llama.cpp router-mode load and unload, LM Studio reasoning levels, and
+    explicit warnings where Ollama ignores `tool_choice` or logprobs.
+  - Cloud credentials: GCP `external_account` (workload and workforce identity federation),
+    `impersonated_service_account` and `external_account_authorized_user`, with the quota
+    project header; Azure managed identity, workload identity and sovereign clouds; token
+    lifetimes from the issuer with refresh ahead of expiry.
+- **Attempt accounting**: `Measurement::NotBilled` for definite provider rejections, which
+  settle at zero; signing and credential fetches run outside the attempt; 5xx `Retry-After`
+  (including Anthropic 529) is honoured.
+- **Batch**: one row-disposition classifier across providers, completeness checks for Bedrock
+  (`manifest.json.out`) and Vertex (`completionStats`), Bedrock Converse-format jobs scoped to
+  their own output folder, streamed multipart uploads in `S3BlobStager` and `GcsBlobStager`
+  (`with_part_size`), and a `LocalBatchSpool` that syncs to disk, recovers stored rows after a
+  crash, and processes rows far faster (one append handle and periodic checkpoints per job).
+- **Gateway**: dialect translation that follows each API's spec (full Responses and Anthropic
+  event sequences, Gemini signatures on their parts, tool-result arrays and media), or answers
+  400 when a request can't be translated; dialect-shaped error bodies with `Retry-After` and
+  `x-should-retry`; TPM reservations capped at the limit; settlement of in-flight calls at
+  shutdown (`shutdown_drain_secs`); per-key `max_concurrent`; `response_write_timeout_secs`
+  for stalled readers; a ledger locked to one gateway process with O(1) writes and scans off
+  the writer thread; telemetry on the current GenAI conventions (`gen_ai.provider.name` per
+  provider, `gen_ai.usage.cache_write.input_tokens`, `error.type`, `server.address`).
+- **Anthropic context management**: `ChatRequest::context_edits` (clear tool uses, clear
+  thinking, threshold compaction), `compaction` (on-demand summary) and `refusal_fallbacks`
+  (server-side fallback models on a policy refusal), with their beta headers added only when
+  used. `Usage::iterations` records each compaction pass and fallback attempt, and cost,
+  attempt receipts, budget holds and gateway metering price each one at its own model's
+  rates. `ResponseMeta` reports `served_by_fallback` and `applied_context_edits`, and a
+  `compaction` stop is `FinishReason::Compaction`. The gateway's Anthropic dialect carries
+  these fields; other providers drop them with a warning, or fail under `Strict`.
+- **Dated pricing**: `ModelPricing::scheduled` (prices that take effect on a date) and
+  `time_windows` (hour-of-week multipliers). Calls are priced at the rates in effect when they
+  run and budget holds reserve the dearest rate that could still apply. The catalog carries
+  the Gemini 3.6 and 3.8 Flash increase on 2027-01-01, Gemini 4 cache writes from 2027-01-12,
+  and DeepSeek's off-peak discount.
+- **OpenAI data residency**: endpoints on a regional host (`us`, `eu`, `au`, `jp`, `in`, `ae`
+  `.api.openai.com`) bill the +10% uplift on the models that carry it.
+- **Performance**: PII scanning is linear on long digit runs (a 1 MiB digit run went from about
+  94 ms to 1.4 ms with identical results); batch result rows are parsed once; Vertex and
+  Bedrock JSONL batch files stream into the stager instead of being read whole; failover
+  copies a chat request only for targets that can still fail over.
+
+- **OpenAI background responses**: `ChatRequest::background` with a completion window
+  (`soonest`, `2h`, `8h`) and continuation id; `Client::submit_background`,
+  `submit_background_stream`, `retrieve_background`, `cancel_background` and
+  `resume_background_stream`. The cost is held from submission and settled when the client sees
+  the response stop, and the 2h and 8h windows are priced at their discount (`window:`
+  multipliers). Other providers refuse background requests.
+- **Gateway reasoning envelopes**: reasoning state from one provider (Anthropic signatures,
+  Responses `encrypted_content`, Gemini thought signatures) reaches a client of another API in
+  a versioned, reversible envelope in that API's own field, and goes back to the provider
+  unchanged. An envelope naming a provider the route cannot reach is dropped.
+
+- **Gemini Interactions API**: an opt-in `gemini_interactions` protocol
+  (`GeminiInteractionsAdapter`, `ClientBuilder::with_gemini_interactions`, engine and facade
+  feature `gemini-interactions`) next to `generateContent`, which stays the default. It reuses
+  the Gemini model rules, follows `requires_continuation`, stores nothing unless the request
+  asks for storage, chaining or background, and runs background interactions through the same
+  `BackgroundModel` API as OpenAI.
+- **Gemini long output**: unary Gemini 4 Carbon and Argon budgets above 32,768 tokens are sent
+  as 32,768 and continued with the full budget, since Google refuses more without a token.
+  `with_stream_resume(true)` resumes a dropped stream from its latest checkpoint; by default a
+  dropped stream ends with its partial output and a retryable error instead of a clean finish.
+- **More cloud credentials**: AWS-sourced GCP workload identity federation
+  (`credential_source.environment_id`), Azure managed identity on Azure Arc (key-file
+  challenge) and Service Fabric (TLS pinned to the server thumbprint), and GCP refresh tokens
+  that Google rotates are used for later refreshes (in memory; the file is not rewritten).
+
+### Security
+
+- Signers sign only for the hosts their policy allows; a policy built from a base URL pins its host
+  and effective port. Redirects are never followed. Request paths cannot escape the base URL,
+  including through encoded dot segments, and the final URL is re-checked after signing.
+- Secrets are redacted in `Debug`, errors and logs, including `credential_process` stderr.
+- The gateway checks keys before reading request bodies. Without keys it only binds and answers on
+  loopback and requires JSON POSTs. `/metrics` and `/v1/models` require a key when keys exist.
+- `unsafe` code is forbidden in every crate; OpenSSL and `native-tls` are banned.
+
+[0.1.0]: https://github.com/Epistates/connectllm/releases/tag/v0.1.0

@@ -1,0 +1,25 @@
+# gitleaks configuration: the default rules, with test values and fixtures allowlisted.
+# Every entry below is test material, never a real credential. Keep entries narrow.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "AWS SigV4 test-suite values and a fake access key in the PII scanner tests"
+regexTarget = "match"
+regexes = [
+    '''6e86291e8372ff2a2260956d9b8aae1d763fbf315fa00fa31553b73ebf194267''',
+    '''Signature=07ec1639c89043aa0e3e2de82b96708f198cceab042d4a97044c66dd9f74e7f8''',
+    '''Signature=85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead''',
+    '''ASIAABCDEFGHIJKLMNOP''',
+]
+
+[[allowlists]]
+description = "PEM headers in key-parsing code: format strings and error messages, no key material"
+targetRules = ["private-key"]
+regexTarget = "match"
+regexes = ['''-----BEGIN [A-Z ]*PRIVATE KEY-----(\\n\{|` header)''']
+
+[[allowlists]]
+description = "Throwaway key paired with the Service Fabric TLS test certificate"
+paths = ['''crates/connectllm-engine/src/tests/fixtures/sf_test_key\.pem''']

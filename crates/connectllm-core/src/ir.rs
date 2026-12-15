@@ -1,0 +1,453 @@
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Who wrote a [`Message`]. Serialized in snake_case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Role {
+    /// Instructions from the application. Providers with a separate system field (Anthropic,
+    /// Gemini, Bedrock) receive it there.
+    System,
+    /// Instructions from the developer, OpenAI's successor to `system`. Sent as `developer`
+    /// where the protocol has that role and as system instructions elsewhere.
+    Developer,
+    /// The end user's turn.
+    User,
+    /// The model's turn, including its tool calls and reasoning.
+    Assistant,
+    /// Results of tool calls, as [`ContentBlock::ToolResult`] blocks.
+    Tool,
+}
+
+/// How long a prompt-cache entry should live. Serialized in snake_case (`"ephemeral5m"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CacheTtl {
+    /// The provider's default lifetime (5 minutes on Anthropic).
+    #[default]
+    Default,
+    /// Five minutes.
+    Ephemeral5m,
+    /// One hour, billed at a higher cache-write rate where the provider charges for it.
+    Ephemeral1h,
+}
+
+/// A prompt-cache breakpoint: the prompt up to and including the block that carries it may be
+/// cached.
+///
+/// Maps to Anthropic `cache_control`, Bedrock cache points and OpenAI
+/// `prompt_cache_breakpoint` (on OpenAI and Azure endpoints that support explicit breakpoints).
+/// Providers that only cache prefixes automatically ignore it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CacheControl {
+    /// How long the cached prefix should live.
+    pub ttl: CacheTtl,
+    /// Explicit cache key or prefix hint for providers that name caches. Carried in the IR;
+    /// the built-in adapters do not send it yet. For OpenAI's `prompt_cache_key`, use
+    /// [`ChatRequest::cache_affinity_key`](crate::ChatRequest::cache_affinity_key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+impl CacheControl {
+    /// A breakpoint with a 5-minute TTL.
+    pub fn ephemeral_5m() -> Self {
+        Self {
+            ttl: CacheTtl::Ephemeral5m,
+            key: None,
+        }
+    }
+
+    /// A breakpoint with a 1-hour TTL.
+    pub fn ephemeral_1h() -> Self {
+        Self {
+            ttl: CacheTtl::Ephemeral1h,
+            key: None,
+        }
+    }
+
+    /// Sets [`key`](Self::key).
+    pub fn with_key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+}
+
+/// Opaque provider-signed token required for lossless multi-turn tool and reasoning loops.
+///
+/// Reasoning signatures, encrypted reasoning and compaction items must be sent back exactly as
+/// received on the next turn. Adapters replay a token only to a protocol that can read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct OpaqueToken {
+    /// The protocol that issued the token: `anthropic`, `open_responses`, `gemini` or
+    /// `bedrock` for the built-in adapters.
+    pub protocol: String,
+    /// The token exactly as the provider sent it. Never parse or edit it.
+    pub value: String,
+    /// Provider id of the output item this token belongs to (OpenAI Responses `rs_…` reasoning
+    /// item id), which the provider requires when the item is replayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+}
+
+impl OpaqueToken {
+    /// A token issued by `protocol`, with no item id.
+    pub fn new(protocol: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            protocol: protocol.into(),
+            value: value.into(),
+            item_id: None,
+        }
+    }
+
+    /// Sets [`item_id`](Self::item_id).
+    pub fn with_item_id(mut self, item_id: impl Into<String>) -> Self {
+        self.item_id = Some(item_id.into());
+        self
+    }
+}
+
+/// The model's reasoning for one turn: its visible text or summary, and the opaque state the
+/// provider needs to continue from it.
+///
+/// Keep reasoning blocks in the conversation history unchanged so the next turn can replay
+/// them; dropping the signature breaks multi-turn tool use on Anthropic and Gemini.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ReasoningBlock {
+    /// Full reasoning trace (Anthropic thinking, Gemini thoughts, DeepSeek/Qwen R1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Provider-summarized CoT (OpenAI Responses reasoning summaries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Cryptographic or encrypted token needed for lossless multi-turn continuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<OpaqueToken>,
+    /// True for Anthropic `redacted_thinking` blocks where `signature` carries the opaque payload.
+    #[serde(default)]
+    pub redacted: bool,
+}
+
+impl ReasoningBlock {
+    /// A block holding only visible reasoning `text`, with no signature.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: Some(text.into()),
+            summary: None,
+            signature: None,
+            redacted: false,
+        }
+    }
+}
+
+/// The kind of media in a [`ContentBlock::Media`] or [`ToolResultContent::Media`]. Serialized
+/// in snake_case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MediaKind {
+    /// A still image.
+    Image,
+    /// An audio clip.
+    Audio,
+    /// A video clip.
+    Video,
+    /// A document such as a PDF.
+    Document,
+}
+
+mod base64_bytes_serde {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use bytes::Bytes;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    pub(super) fn serialize<S>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Bytes, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = String::deserialize(deserializer)?;
+        let decoded = STANDARD
+            .decode(encoded.as_bytes())
+            .map_err(|err| D::Error::custom(format!("invalid base64 bytes: {err}")))?;
+        Ok(Bytes::from(decoded))
+    }
+}
+
+/// Where media content comes from.
+///
+/// Serialized as an object tagged by `source` in snake_case: `{"source": "bytes", …}`,
+/// `{"source": "url", …}` or `{"source": "provider_file_ref", …}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum MediaSource {
+    /// The media inline. Uses `bytes::Bytes` for zero-copy cloning across retries, VCR, and
+    /// chunking.
+    Bytes {
+        /// MIME type, such as `image/png` or `application/pdf`.
+        mime_type: String,
+        /// The raw bytes. Standard base64 in JSON.
+        #[serde(with = "base64_bytes_serde")]
+        data: Bytes,
+    },
+    /// Media the provider fetches from a URL.
+    Url {
+        /// The URL the provider fetches.
+        url: String,
+        /// MIME type, when the provider needs it and the URL does not imply it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+    /// Pre-uploaded provider reference (OpenAI file_id, Anthropic file_id, Gemini Files URI).
+    ProviderFileRef {
+        /// The provider the file was uploaded to.
+        provider: String,
+        /// The provider's file id or URI.
+        file_id: String,
+        /// MIME type, when the provider needs it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+}
+
+/// One part of a tool result. Serialized as an object tagged by `type` in snake_case.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolResultContent {
+    /// Plain text output.
+    Text {
+        /// The text.
+        text: String,
+    },
+    /// Structured output. Sent as JSON text to providers that only take strings.
+    Json {
+        /// The value.
+        value: Value,
+    },
+    /// Media output, such as a screenshot, for providers that accept media in tool results.
+    Media {
+        /// What kind of media it is.
+        kind: MediaKind,
+        /// Where it comes from.
+        source: MediaSource,
+    },
+}
+
+/// One ordered part of a [`Message`].
+///
+/// Serialized as an object tagged by `type` in snake_case (`{"type": "text", "text": …}`).
+/// `Reasoning` puts the [`ReasoningBlock`] fields beside the tag.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ContentBlock {
+    /// Text.
+    Text {
+        /// The text.
+        text: String,
+        /// Cache breakpoint after this block, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// The model's reasoning. Keep it in history so it can be replayed.
+    Reasoning(ReasoningBlock),
+    /// A tool call made by the model.
+    ToolUse {
+        /// The call id, which the matching [`ContentBlock::ToolResult`] quotes as
+        /// `tool_use_id`.
+        id: String,
+        /// Name of the tool called, as in [`ToolDefinition::name`](crate::ToolDefinition::name).
+        name: String,
+        /// The call's arguments, normally a JSON object. Arguments that were not valid JSON
+        /// are kept verbatim as a JSON string.
+        input: Value,
+        /// Optional provider item id (e.g. OpenAI Responses `fc_*` item id vs call_id).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_item_id: Option<String>,
+    },
+    /// The result of a tool call, sent back to the model.
+    ToolResult {
+        /// The [`ContentBlock::ToolUse`] `id` this answers.
+        tool_use_id: String,
+        /// Whether the tool failed, so the model reads `content` as an error. Defaults to
+        /// `false`.
+        #[serde(default)]
+        is_error: bool,
+        /// The output, in order.
+        content: Vec<ToolResultContent>,
+        /// Cache breakpoint after this block, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// An image, audio clip, video or document.
+    Media {
+        /// What kind of media it is.
+        kind: MediaKind,
+        /// Where it comes from.
+        source: MediaSource,
+        /// Image detail level (`low`, `high` or `auto`). OpenAI sends it as `detail`; the
+        /// Gemini API maps it to `mediaResolution` on Gemini 3 and later; other providers
+        /// ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        /// Cache breakpoint after this block, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// Opaque server-side context compaction item for lossless multi-turn replay.
+    Compaction {
+        /// The compacted context, replayed verbatim.
+        token: OpaqueToken,
+    },
+    /// A provider-native block the IR does not model, kept verbatim: a server tool call or
+    /// result (web search, code execution), an MCP call or listing, an approval request and
+    /// so on.
+    ///
+    /// Keep it in history. Adapters replay it unchanged to the same protocol, which often
+    /// needs it to continue the turn, and drop it with a warning for any other.
+    Opaque {
+        /// The wire protocol that produced the block, named as in
+        /// [`OpaqueToken::protocol`]: `anthropic`, `open_responses`, `gemini` or `bedrock` for
+        /// the built-in adapters. Only an adapter for the same protocol replays it.
+        provider: String,
+        /// The provider's block or output item exactly as received.
+        item: Value,
+    },
+}
+
+impl ContentBlock {
+    /// A [`Text`](Self::Text) block with no cache breakpoint.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            cache_control: None,
+        }
+    }
+
+    /// An [`Opaque`](Self::Opaque) block holding `item` from `provider`.
+    pub fn opaque(provider: impl Into<String>, item: Value) -> Self {
+        Self::Opaque {
+            provider: provider.into(),
+            item,
+        }
+    }
+
+    /// A [`Text`](Self::Text) block followed by the cache breakpoint `cache_control`.
+    pub fn text_cached(text: impl Into<String>, cache_control: CacheControl) -> Self {
+        Self::Text {
+            text: text.into(),
+            cache_control: Some(cache_control),
+        }
+    }
+}
+
+/// One turn of a conversation: a role and its ordered content blocks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Message {
+    /// Who wrote the turn.
+    pub role: Role,
+    /// The turn's content, in order.
+    pub content: Vec<ContentBlock>,
+    /// Participant name, sent as OpenAI Chat's `name` field and used as the function name of a
+    /// Gemini tool response when the call id is unknown. Other protocols ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Application data kept with the message. It is never sent to a provider, but the
+    /// engine's PII policy scans it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Value>,
+}
+
+impl Message {
+    /// A message from `role` with `content`, no name and no metadata.
+    pub fn new(role: Role, content: Vec<ContentBlock>) -> Self {
+        Self {
+            role,
+            content,
+            name: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    /// A [`Role::System`] message holding `text`.
+    pub fn system(text: impl Into<String>) -> Self {
+        Self::new(Role::System, vec![ContentBlock::text(text)])
+    }
+
+    /// A [`Role::Developer`] message holding `text`.
+    pub fn developer(text: impl Into<String>) -> Self {
+        Self::new(Role::Developer, vec![ContentBlock::text(text)])
+    }
+
+    /// A [`Role::User`] message holding `text`.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::new(Role::User, vec![ContentBlock::text(text)])
+    }
+
+    /// A [`Role::Assistant`] message holding `text`.
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self::new(Role::Assistant, vec![ContentBlock::text(text)])
+    }
+
+    /// A [`Role::Tool`] message answering tool call `tool_use_id` with `text`.
+    pub fn tool_result(tool_use_id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self::new(
+            Role::Tool,
+            vec![ContentBlock::ToolResult {
+                tool_use_id: tool_use_id.into(),
+                is_error: false,
+                content: vec![ToolResultContent::Text { text: text.into() }],
+                cache_control: None,
+            }],
+        )
+    }
+
+    /// Puts a cache breakpoint on the last content block. Does nothing when the last block is
+    /// reasoning, a tool call, a compaction item or an opaque block, which cannot carry one, or when the
+    /// message is empty.
+    pub fn with_cache_control(mut self, cache_control: CacheControl) -> Self {
+        if let Some(last) = self.content.last_mut() {
+            match last {
+                ContentBlock::Text {
+                    cache_control: slot,
+                    ..
+                }
+                | ContentBlock::ToolResult {
+                    cache_control: slot,
+                    ..
+                }
+                | ContentBlock::Media {
+                    cache_control: slot,
+                    ..
+                } => *slot = Some(cache_control),
+                ContentBlock::Reasoning(_)
+                | ContentBlock::ToolUse { .. }
+                | ContentBlock::Compaction { .. }
+                | ContentBlock::Opaque { .. } => {}
+            }
+        }
+        self
+    }
+
+    /// Sets [`name`](Self::name).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+}

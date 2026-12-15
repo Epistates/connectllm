@@ -1,0 +1,2699 @@
+//! Regression tests for the gateway security, limits, metering and ledger fixes.
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use bytes::Bytes;
+use common::{mem_ledger, read_body_json, read_body_text};
+use connectllm_core::{
+    BoxFuture, BoxStream, CallContext, ChatModel, ChatRequest, ChatResponse, DiscoveredModel,
+    EmbeddingModel, EmbeddingRequest, EmbeddingResponse, FinishReason, LlmError, Message,
+    ModelCapabilities, ModelDiscovery, ModelPricing, RawHttpRequest, RawHttpResponse,
+    RawHttpStreamResponse, RawTransport, ResponseMeta, StreamEvent, TokenCountModel,
+    TokenCountRequest, TokenCountResponse, Usage, WireProtocol,
+};
+use connectllm_engine::pii::PiiPolicy;
+use connectllm_engine::{Client, EndpointEntry};
+use connectllm_gateway::{
+    AuditLedger, EndpointConfig, GatewayState, LedgerError, LedgerKey, ProviderRegistry,
+    ServerLimits, VerifyMode, VirtualKeyConfig, VirtualKeyStore, build_router, serve,
+    serve_listener,
+};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tower::ServiceExt;
+
+// ---------------------------------------------------------------------------------------------
+// Helpers and mocks
+// ---------------------------------------------------------------------------------------------
+
+fn post_json(uri: &str, body: impl Into<Body>) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(body.into())
+        .unwrap()
+}
+
+fn post_with(uri: &str, headers: &[(&str, &str)], body: impl Into<Body>) -> Request<Body> {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    b.body(body.into()).unwrap()
+}
+
+/// A request body that sends one chunk and then never finishes.
+fn never_ending_body(first: &'static [u8]) -> Body {
+    let s =
+        futures_util::stream::once(
+            async move { Ok::<_, std::io::Error>(Bytes::from_static(first)) },
+        )
+        .chain(futures_util::stream::pending());
+    Body::from_stream(s)
+}
+
+/// Waits for detached ledger writes (from `Drop`) to land.
+async fn wait_for_events(ledger: &AuditLedger, n: u64) {
+    for _ in 0..100 {
+        if ledger.event_count().await.unwrap() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("ledger never reached {n} events");
+}
+
+#[derive(Default)]
+struct Recorded {
+    paths: Vec<String>,
+    headers: Vec<Vec<(String, String)>>,
+    bodies: Vec<Value>,
+    /// The `traceparent` each call's context carried (the HTTP transport sends it as a header).
+    traceparents: Vec<Option<String>>,
+}
+
+type UnaryScript = Box<dyn Fn(&Value) -> (u16, Bytes) + Send + Sync>;
+type StreamScript = Box<dyn Fn(&Value) -> Vec<&'static str> + Send + Sync>;
+
+/// Raw pass-through upstream whose responses are produced by closures.
+struct ScriptedRaw {
+    seen: Mutex<Recorded>,
+    unary: UnaryScript,
+    stream: StreamScript,
+    hang_after_stream: bool,
+}
+
+impl ScriptedRaw {
+    fn new(
+        unary: impl Fn(&Value) -> (u16, Bytes) + Send + Sync + 'static,
+        stream: impl Fn(&Value) -> Vec<&'static str> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            seen: Mutex::new(Recorded::default()),
+            unary: Box::new(unary),
+            stream: Box::new(stream),
+            hang_after_stream: false,
+        }
+    }
+
+    fn record(&self, ctx: &CallContext, req: &RawHttpRequest) -> Value {
+        let body: Value =
+            serde_json::from_slice(req.body.as_deref().unwrap_or_default()).unwrap_or(json!({}));
+        let mut seen = self.seen.lock().unwrap();
+        seen.paths.push(req.relative_path.clone());
+        seen.headers.push(req.headers.clone());
+        seen.bodies.push(body.clone());
+        seen.traceparents.push(ctx.traceparent.clone());
+        body
+    }
+}
+
+impl RawTransport for ScriptedRaw {
+    fn send_raw<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        req: RawHttpRequest,
+    ) -> BoxFuture<'a, Result<RawHttpResponse, LlmError>> {
+        let body = self.record(ctx, &req);
+        let (status, bytes) = (self.unary)(&body);
+        Box::pin(async move {
+            Ok(RawHttpResponse {
+                status,
+                headers: vec![],
+                body: bytes,
+            })
+        })
+    }
+
+    fn send_raw_stream<'a>(
+        &'a self,
+        ctx: &'a CallContext,
+        req: RawHttpRequest,
+    ) -> BoxFuture<'a, Result<RawHttpStreamResponse, LlmError>> {
+        let body = self.record(ctx, &req);
+        let chunks: Vec<Result<Bytes, LlmError>> = (self.stream)(&body)
+            .into_iter()
+            .map(|c| Ok(Bytes::from_static(c.as_bytes())))
+            .collect();
+        let hang = self.hang_after_stream;
+        Box::pin(async move {
+            let base = futures_util::stream::iter(chunks);
+            let stream: BoxStream<'static, Result<Bytes, LlmError>> = if hang {
+                Box::pin(base.chain(futures_util::stream::pending()))
+            } else {
+                Box::pin(base)
+            };
+            Ok(RawHttpStreamResponse {
+                status: 200,
+                headers: vec![],
+                stream,
+            })
+        })
+    }
+}
+
+/// Engine-path chat model that waits, then reports a fixed usage and cost.
+struct SlowChat {
+    delay: Duration,
+    cost: u64,
+    calls: AtomicUsize,
+}
+
+impl ChatModel for SlowChat {
+    fn capabilities(&self, _model: &str) -> Option<ModelCapabilities> {
+        Some(ModelCapabilities::default())
+    }
+
+    fn chat<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        req: ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, LlmError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            Ok({
+                let mut resp = ChatResponse::new(Message::assistant("ok"), FinishReason::Stop);
+                resp.usage = {
+                    let mut usage = Usage::default();
+                    usage.input_tokens = 10;
+                    usage.output_tokens = 10;
+                    usage.cost_microdollars = Some(self.cost);
+                    usage
+                };
+                resp.meta = {
+                    let mut meta = ResponseMeta::default();
+                    meta.resolved_endpoint = "slow".into();
+                    meta.resolved_model = req.model;
+                    meta
+                };
+                resp
+            })
+        })
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _req: ChatRequest,
+    ) -> BoxFuture<'a, Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError>> {
+        Box::pin(async { Err(LlmError::unsupported("stream", "slow", "")) })
+    }
+}
+
+struct FixedEmbed;
+
+impl EmbeddingModel for FixedEmbed {
+    fn embed<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        req: EmbeddingRequest,
+    ) -> BoxFuture<'a, Result<EmbeddingResponse, LlmError>> {
+        Box::pin(async move {
+            Ok({
+                let mut resp = EmbeddingResponse::default();
+                resp.embeddings = req.inputs.iter().map(|_| vec![0.5, 0.5]).collect();
+                resp.dimensions = 2;
+                resp.usage = {
+                    let mut usage = Usage::default();
+                    usage.input_tokens = 7;
+                    usage.cost_microdollars = Some(11);
+                    usage
+                };
+                resp.meta = {
+                    let mut meta = ResponseMeta::default();
+                    meta.resolved_endpoint = "gem".into();
+                    meta.resolved_model = req.model;
+                    meta
+                };
+                resp
+            })
+        })
+    }
+}
+
+struct FixedCount;
+
+impl TokenCountModel for FixedCount {
+    fn count_tokens<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _req: TokenCountRequest,
+    ) -> BoxFuture<'a, Result<TokenCountResponse, LlmError>> {
+        Box::pin(async {
+            Ok({
+                let mut resp = TokenCountResponse::default();
+                resp.input_tokens = 42;
+                resp
+            })
+        })
+    }
+}
+
+struct CountingDiscovery(AtomicUsize);
+
+impl ModelDiscovery for CountingDiscovery {
+    fn list_models<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+    ) -> BoxFuture<'a, Result<Vec<DiscoveredModel>, LlmError>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(vec![{
+                let mut model = DiscoveredModel::default();
+                model.id = "live-1".into();
+                model
+            }])
+        })
+    }
+}
+
+fn anthropic_ok_unary(body: &Value) -> (u16, Bytes) {
+    let out = json!({
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": body["model"],
+        "content": [{ "type": "text", "text": "ok" }],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 12, "output_tokens": 6 }
+    });
+    (200, Bytes::from(serde_json::to_vec(&out).unwrap()))
+}
+
+fn no_stream(_: &Value) -> Vec<&'static str> {
+    Vec::new()
+}
+
+fn raw_endpoint(id: &str, protocol: WireProtocol, raw: Arc<ScriptedRaw>) -> EndpointEntry {
+    let mut ep = EndpointEntry::new(id, protocol);
+    ep.raw = Some(raw);
+    ep.chat = Some(Arc::new(SlowChat {
+        delay: Duration::ZERO,
+        cost: 0,
+        calls: AtomicUsize::new(0),
+    }));
+    ep.zdr = true;
+    ep
+}
+
+fn keyed_state(client: Client, keys: Vec<VirtualKeyConfig>) -> GatewayState {
+    GatewayState::new(client, VirtualKeyStore::new(keys), mem_ledger())
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Authentication before the body is read
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn unauthenticated_deeply_nested_body_is_rejected_without_reading_it() {
+    let client = Client::builder().build();
+    let state = Arc::new(keyed_state(
+        client,
+        vec![VirtualKeyConfig::from_plaintext("k", "vk_secret")],
+    ));
+    let app = build_router(state);
+    // 100k nested arrays, and the body never finishes: parsing (or even reading) it would hang.
+    let nested: &'static [u8] = Box::leak("[".repeat(100_000).into_bytes().into_boxed_slice());
+    for uri in [
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/responses",
+        "/v1/embeddings",
+        "/v1/rerank",
+        "/v1/messages/count_tokens",
+        "/v1/responses/input_tokens",
+        "/v1beta/models/gemini-2.5-pro:generateContent",
+        "/v1beta/models/gemini-2.5-pro:embedContent",
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(never_ending_body(nested))
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(req))
+            .await
+            .unwrap_or_else(|_| panic!("{uri} read the body before authenticating"))
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn body_size_and_read_time_are_limited() {
+    let client = Client::builder().build();
+    let mut state = keyed_state(
+        client,
+        vec![VirtualKeyConfig::from_plaintext("k", "vk_secret")],
+    );
+    state.limits = {
+        let mut limits = ServerLimits::default();
+        limits.max_body_bytes = 1024;
+        limits.body_read_timeout = Duration::from_millis(200);
+        limits
+    };
+    let app = build_router(Arc::new(state));
+
+    let big = format!(r#"{{"model":"m","input":"{}"}}"#, "a".repeat(4096));
+    let resp = app
+        .clone()
+        .oneshot(post_with(
+            "/v1/embeddings",
+            &[("authorization", "Bearer vk_secret")],
+            big,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/embeddings")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer vk_secret")
+        .body(never_ending_body(b"{"))
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(5), app.oneshot(req))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Server timeouts and limits
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn slow_headers_are_cut_off_by_the_header_read_timeout() {
+    let mut state = GatewayState::new(
+        Client::builder().build(),
+        VirtualKeyStore::default(),
+        mem_ledger(),
+    );
+    state.limits.header_read_timeout = Duration::from_millis(200);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_listener(listener, Arc::new(state), async {
+        let _ = stop_rx.await;
+    }));
+
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    conn.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 256];
+    let read = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
+        .await
+        .expect("server kept a slow-header connection open");
+    // Closed (0 bytes), reset, or an error response: anything but a hang.
+    let _ = read;
+
+    // A normal request on a fresh connection still works.
+    let mut ok = tokio::net::TcpStream::connect(addr).await.unwrap();
+    ok.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    ok.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+
+    let _ = stop_tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_request_limit_and_request_timeout_apply() {
+    let raw = Arc::new({
+        let mut r = ScriptedRaw::new(anthropic_ok_unary, |_| {
+            vec![
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n",
+            ]
+        });
+        r.hang_after_stream = true;
+        r
+    });
+    let slow = Arc::new(SlowChat {
+        delay: Duration::from_secs(30),
+        cost: 0,
+        calls: AtomicUsize::new(0),
+    });
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("ant", WireProtocol::AnthropicMessages, raw))
+        .register_endpoint(
+            EndpointEntry::custom("slow", "slow")
+                .with_chat(slow)
+                .with_zdr(true),
+        )
+        .build();
+    let mut state = GatewayState::new(client, VirtualKeyStore::default(), mem_ledger());
+    state.limits.max_concurrent_requests = 1;
+    state.limits.request_timeout = Duration::from_millis(300);
+    let app = build_router(Arc::new(state));
+
+    // A held-open stream occupies the only slot until its body is dropped.
+    let stream_resp = app
+        .clone()
+        .oneshot(post_with(
+            "/v1/messages",
+            &[("x-connectllm-endpoint", "ant")],
+            r#"{"model":"claude-sonnet-4-6","max_tokens":5,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let busy = app
+        .clone()
+        .oneshot(post_json("/v1/chat/completions", "{}"))
+        .await
+        .unwrap();
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(busy.headers().contains_key("retry-after"));
+    drop(stream_resp);
+
+    let timed_out = app
+        .oneshot(post_with(
+            "/v1/chat/completions",
+            &[("x-connectllm-endpoint", "slow")],
+            r#"{"model":"slow-model","messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Keyless mode
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn keyless_mode_rejects_foreign_hosts_and_non_json_posts() {
+    let state = Arc::new(GatewayState::new(
+        Client::builder().build(),
+        VirtualKeyStore::default(),
+        mem_ledger(),
+    ));
+    let app = build_router(state.clone());
+
+    let get = |host: &'static str| {
+        Request::builder()
+            .uri("/v1/models")
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap()
+    };
+    for host in [
+        "evil.example:8080",
+        "attacker.test",
+        "10.0.0.5:8080",
+        "localhost.evil.example",
+    ] {
+        let resp = app.clone().oneshot(get(host)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{host}");
+    }
+    for host in [
+        "localhost:8080",
+        "127.0.0.1:8080",
+        "[::1]:8080",
+        "localhost",
+    ] {
+        let resp = app.clone().oneshot(get(host)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{host}");
+    }
+
+    let text_plain = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header("host", "localhost:8080")
+        .header("content-type", "text/plain")
+        .body(Body::from(r#"{"model":"m","messages":[]}"#))
+        .unwrap();
+    let resp = app.clone().oneshot(text_plain).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let err = serve("0.0.0.0:0".parse().unwrap(), state)
+        .await
+        .unwrap_err();
+    assert!(err.contains("non-loopback"), "{err}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Gemini route
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn gemini_route_validates_model_and_action_and_builds_the_upstream_path() {
+    let raw = Arc::new(ScriptedRaw::new(
+        |_| {
+            (
+                200,
+                Bytes::from_static(br#"{"candidates":[],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}"#),
+            )
+        },
+        |_| {
+            vec![
+                "data: {\"candidates\":[],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2}}\n\n",
+            ]
+        },
+    ));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint(
+            "gem",
+            WireProtocol::GeminiGenerate,
+            raw.clone(),
+        ))
+        .build();
+    let state = Arc::new(GatewayState::new(
+        client,
+        VirtualKeyStore::default(),
+        mem_ledger(),
+    ));
+    let app = build_router(state.clone());
+    let body = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+    let hdr = [("x-connectllm-endpoint", "gem")];
+
+    for (uri, want) in [
+        // `%3F` used to turn a streaming call into a unary one with extra query parameters.
+        (
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent%3Falt=json",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/v1beta/models/gemini-2.5-pro%3Fx=1:generateContent",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("/v1beta/models/..:generateContent", StatusCode::BAD_REQUEST),
+        (
+            "/v1beta/models/a%2Fb:generateContent",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1beta/models/a%5Cb:generateContent",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1beta/models/a%23b:generateContent",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1beta/models/a%25b:generateContent",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1beta/models/a%0Ab:generateContent",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1beta/models/gemini-2.5-pro:batchEmbedContents",
+            StatusCode::NOT_FOUND,
+        ),
+        ("/v1beta/models/gemini-2.5-pro", StatusCode::NOT_FOUND),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(post_with(uri, &hdr, body))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), want, "{uri}");
+    }
+    assert!(
+        raw.seen.lock().unwrap().paths.is_empty(),
+        "rejected calls reached the upstream"
+    );
+
+    let unary = app
+        .clone()
+        .oneshot(post_with(
+            "/v1beta/models/gemini-2.5-pro:generateContent",
+            &hdr,
+            body,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unary.status(), StatusCode::OK);
+    let stream = app
+        .clone()
+        .oneshot(post_with(
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent",
+            &hdr,
+            body,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    let _ = read_body_text(stream).await;
+    let paths = raw.seen.lock().unwrap().paths.clone();
+    assert_eq!(
+        paths,
+        vec![
+            "/models/gemini-2.5-pro:generateContent".to_string(),
+            "/models/gemini-2.5-pro:streamGenerateContent?alt=sse".to_string(),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Pass-through usage
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn openai_streaming_passthrough_without_include_usage_is_still_billed() {
+    let raw = Arc::new(ScriptedRaw::new(
+        |_| (200, Bytes::new()),
+        |body| {
+            let mut chunks = vec![
+                "data: {\"id\":\"c1\",\"model\":\"gpt-5.4-mini\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n",
+            ];
+            if body["stream_options"]["include_usage"] == json!(true) {
+                chunks.push("data: {\"id\":\"c1\",\"model\":\"gpt-5.4-mini\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"total_tokens\":1500}}\n\n");
+            }
+            chunks.push("data: [DONE]\n\n");
+            chunks
+        },
+    ));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("oai", WireProtocol::OpenAiChat, raw.clone()))
+        .build();
+    let state = Arc::new(GatewayState::new(
+        client,
+        VirtualKeyStore::default(),
+        mem_ledger(),
+    ));
+    let app = build_router(state.clone());
+
+    let resp = app
+        .oneshot(post_with(
+            "/v1/chat/completions",
+            &[("x-connectllm-endpoint", "oai")],
+            r#"{"model":"gpt-5.4-mini","stream":true,"stream_options":{"include_usage":false},"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = read_body_text(resp).await;
+    // The forced usage chunk (empty `choices`) is metered but not relayed to a client that
+    // turned usage off; the content and the terminator are.
+    assert!(!text.contains(r#""choices":[]"#), "{text}");
+    assert!(text.contains(r#""content":"hello""#), "{text}");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    assert_eq!(
+        raw.seen.lock().unwrap().bodies[0]["stream_options"]["include_usage"],
+        json!(true)
+    );
+
+    let summary = state.ledger.summary_by_key().await.unwrap();
+    // 1000 input at $0.75/M plus 500 output at $4.50/M = 3000 microdollars.
+    assert_eq!(summary[0].spent_microdollars, 3000);
+
+    // A client that asked for usage gets the usage chunk.
+    let resp = build_router(state.clone())
+        .oneshot(post_with(
+            "/v1/chat/completions",
+            &[("x-connectllm-endpoint", "oai")],
+            r#"{"model":"gpt-5.4-mini","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    let text = read_body_text(resp).await;
+    assert!(
+        text.contains(r#""choices":[],"usage":{"prompt_tokens":1000"#),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn unary_passthrough_with_unreadable_success_body_is_a_billed_protocol_error() {
+    let raw = Arc::new(ScriptedRaw::new(
+        |_| (200, Bytes::from_static(b"<html>not json</html>")),
+        no_stream,
+    ));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("ant", WireProtocol::AnthropicMessages, raw))
+        .build();
+    let state = Arc::new(GatewayState::new(
+        client,
+        VirtualKeyStore::default(),
+        mem_ledger(),
+    ));
+    let app = build_router(state.clone());
+    let resp = app
+        .oneshot(post_with(
+            "/v1/messages",
+            &[("x-connectllm-endpoint", "ant")],
+            r#"{"model":"claude-sonnet-4-6","max_tokens":10,"messages":[{"role":"user","content":"hello there"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let summary = state.ledger.summary_by_key().await.unwrap();
+    assert!(summary[0].spent_microdollars > 0, "{summary:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Budgets
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn concurrent_calls_cannot_overspend_a_budget() {
+    let slow = Arc::new(SlowChat {
+        delay: Duration::from_millis(150),
+        cost: 1000,
+        calls: AtomicUsize::new(0),
+    });
+    let client = Client::builder()
+        .register_endpoint(
+            EndpointEntry::custom("slow", "slow")
+                .with_chat(slow.clone())
+                .with_zdr(true),
+        )
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "vk_tenant");
+    let cap = 5_000;
+    key.max_budget_microdollars = Some(cap);
+    let state = Arc::new(keyed_state(client, vec![key]));
+    let app = build_router(state.clone());
+
+    // claude-sonnet-4-6 at 100 max tokens reserves about 1,500 microdollars per call.
+    let body = r#"{"model":"claude-sonnet-4-6","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}"#;
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let app = app.clone();
+        tasks.push(tokio::spawn(async move {
+            app.oneshot(post_with(
+                "/v1/messages",
+                &[
+                    ("x-api-key", "vk_tenant"),
+                    ("x-connectllm-endpoint", "slow"),
+                ],
+                body,
+            ))
+            .await
+            .unwrap()
+            .status()
+        }));
+    }
+    let mut ok = 0;
+    let mut limited = 0;
+    for t in tasks {
+        match t.await.unwrap() {
+            StatusCode::OK => ok += 1,
+            StatusCode::TOO_MANY_REQUESTS => limited += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    let spent = state.ledger.key_spent_microdollars("tenant").await.unwrap();
+    assert!(spent <= cap, "spent {spent} over cap {cap}");
+    assert!(ok >= 1 && limited >= 1, "ok={ok} limited={limited}");
+    assert_eq!(slow.calls.load(Ordering::SeqCst), ok);
+}
+
+#[tokio::test]
+async fn budgeted_keys_fail_closed_on_unpriced_models_unless_a_fallback_price_exists() {
+    let slow = Arc::new(SlowChat {
+        delay: Duration::ZERO,
+        cost: 5,
+        calls: AtomicUsize::new(0),
+    });
+    let make_client = || {
+        Client::builder()
+            .register_endpoint(
+                EndpointEntry::custom("slow", "slow")
+                    .with_chat(slow.clone())
+                    .with_zdr(true),
+            )
+            .build()
+    };
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "vk_tenant");
+    key.max_budget_microdollars = Some(1_000_000);
+    let body = r#"{"model":"mystery-model-9","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#;
+    let hdr = [
+        ("x-api-key", "vk_tenant"),
+        ("x-connectllm-endpoint", "slow"),
+    ];
+
+    let app = build_router(Arc::new(keyed_state(make_client(), vec![key.clone()])));
+    let resp = app
+        .oneshot(post_with("/v1/messages", &hdr, body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(read_body_text(resp).await.contains("no price"));
+
+    let mut state = keyed_state(make_client(), vec![key]);
+    state.fallback_pricing = Some({
+        let mut pricing = ModelPricing::default();
+        pricing.input_micros_per_1m = 1_000_000;
+        pricing.output_micros_per_1m = 1_000_000;
+        pricing
+    });
+    let app = build_router(Arc::new(state));
+    let resp = app
+        .oneshot(post_with("/v1/messages", &hdr, body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn tpm_limit_uses_the_input_estimate_plus_max_output_tokens() {
+    let client = Client::builder()
+        .register_endpoint(
+            EndpointEntry::custom("slow", "slow")
+                .with_chat(Arc::new(SlowChat {
+                    delay: Duration::ZERO,
+                    cost: 0,
+                    calls: AtomicUsize::new(0),
+                }))
+                .with_zdr(true),
+        )
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "vk_tenant");
+    key.tpm_limit = Some(500);
+    let app = build_router(Arc::new(keyed_state(client, vec![key])));
+    let hdr = [
+        ("x-api-key", "vk_tenant"),
+        ("x-connectllm-endpoint", "slow"),
+    ];
+    let small = r#"{"model":"claude-sonnet-4-6","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}"#;
+    let resp = app
+        .clone()
+        .oneshot(post_with("/v1/messages", &hdr, small))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // The 20 settled tokens plus a 1,000-token output reservation (capped at the 500 limit)
+    // do not fit, so the window must drain first.
+    let big = r#"{"model":"claude-sonnet-4-6","max_tokens":1000,"messages":[{"role":"user","content":"hi"}]}"#;
+    let resp = app
+        .oneshot(post_with("/v1/messages", &hdr, big))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = resp.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn tpm_below_the_default_output_reservation_still_admits_on_a_fresh_window() {
+    let raw = Arc::new(ScriptedRaw::new(
+        |_| {
+            (200, Bytes::from_static(br#"{"model":"local-x","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#))
+        },
+        no_stream,
+    ));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("ep", WireProtocol::OpenAiChat, raw.clone()))
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "fixture");
+    key.tpm_limit = Some(8_000);
+    let app = build_router(Arc::new(keyed_state(client, vec![key])));
+    // No `max_tokens`: the 8,192-token default output reservation exceeds the limit on its own.
+    let res = app
+        .clone()
+        .oneshot(post_with(
+            "/v1/chat/completions",
+            &[("x-api-key", "fixture")],
+            r#"{"model":"local-x","messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::OK,
+        "{}",
+        read_body_text(res).await
+    );
+
+    // An input that alone exceeds the limit can never be admitted: 400, not a retryable 429.
+    let huge = json!({
+        "model": "local-x",
+        "messages": [{"role": "user", "content": "x".repeat(40_000)}],
+    })
+    .to_string();
+    let res = app
+        .oneshot(post_with(
+            "/v1/chat/completions",
+            &[("x-api-key", "fixture")],
+            huge,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(!res.headers().contains_key("retry-after"));
+    let body: Value = serde_json::from_str(&read_body_text(res).await).unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("tpm_limit"),
+        "{body}"
+    );
+    assert_eq!(raw.seen.lock().unwrap().bodies.len(), 1);
+}
+
+#[tokio::test]
+async fn client_disconnect_mid_stream_is_still_billed() {
+    let raw = Arc::new({
+        let mut r = ScriptedRaw::new(anthropic_ok_unary, |_| {
+            vec![
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":1}}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"0123456789012345678901234567890123456789\"}}\n\n",
+            ]
+        });
+        r.hang_after_stream = true;
+        r
+    });
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("ant", WireProtocol::AnthropicMessages, raw))
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "vk_tenant");
+    key.max_budget_microdollars = Some(10_000_000);
+    let state = Arc::new(keyed_state(client, vec![key]));
+    let app = build_router(state.clone());
+
+    let resp = app
+        .oneshot(post_with(
+            "/v1/messages",
+            &[("x-api-key", "vk_tenant"), ("x-connectllm-endpoint", "ant")],
+            r#"{"model":"claude-sonnet-4-6","max_tokens":1000,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    let mut body = resp.into_body().into_data_stream();
+    let mut seen = String::new();
+    while !seen.contains("0123456789") {
+        let chunk = body.next().await.unwrap().unwrap();
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    drop(body);
+
+    wait_for_events(&state.ledger, 1).await;
+    // 1000 input tokens at $3/M = 3000; 40 generated chars ~ 10 output tokens at $15/M = 150.
+    let spent = state.ledger.key_spent_microdollars("tenant").await.unwrap();
+    assert_eq!(spent, 3_150);
+}
+
+#[tokio::test]
+async fn gemini_embed_content_and_token_counts_are_metered_and_audited() {
+    let client = Client::builder()
+        .register_endpoint(
+            EndpointEntry::new("gem", WireProtocol::GeminiGenerate)
+                .with_embeddings(Arc::new(FixedEmbed))
+                .with_token_count(Arc::new(FixedCount))
+                .with_zdr(true),
+        )
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "vk_tenant");
+    key.rpm_limit = Some(3);
+    let state = Arc::new(keyed_state(client, vec![key]));
+    let app = build_router(state.clone());
+    let hdr = [
+        ("x-goog-api-key", "vk_tenant"),
+        ("x-connectllm-endpoint", "gem"),
+    ];
+
+    let resp = app
+        .clone()
+        .oneshot(post_with(
+            "/v1beta/models/text-embedding-004:embedContent",
+            &hdr,
+            r#"{"content":{"parts":[{"text":"embed me"}]}}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(post_with(
+            "/v1/messages/count_tokens",
+            &hdr,
+            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .clone()
+        .oneshot(post_with(
+            "/v1/responses/input_tokens",
+            &hdr,
+            r#"{"model":"gpt-5.4-mini","input":"hi"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // The RPM limit counts token-count calls too.
+    let resp = app
+        .oneshot(post_with(
+            "/v1beta/models/gemini-2.5-pro:countTokens",
+            &hdr,
+            r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    assert_eq!(state.ledger.event_count().await.unwrap(), 3);
+    assert_eq!(
+        state.ledger.key_spent_microdollars("tenant").await.unwrap(),
+        11
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. Ledger
+// ---------------------------------------------------------------------------------------------
+
+fn entry(n: u64, key: &str, cost: u64) -> connectllm_gateway::AuditEntry {
+    let mut entry = connectllm_gateway::AuditEntry::default();
+    entry.timestamp_ms = 1_000 + n;
+    entry.request_id = format!("gw_{n}");
+    entry.key_id = key.into();
+    entry.ingress_dialect = "openai_chat".into();
+    entry.endpoint = "ep".into();
+    entry.model = "m".into();
+    entry.input_tokens = 10;
+    entry.output_tokens = 5;
+    entry.cost_microdollars = cost;
+    entry.latency_ms = 3;
+    entry.status = 200;
+    entry.zdr = true;
+    entry
+}
+
+async fn seeded_ledger(dir: &std::path::Path, key: &LedgerKey) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join("ledger.db");
+    let _ = std::fs::remove_file(&path);
+    let ledger = AuditLedger::open(&path, key.clone()).unwrap();
+    for n in 1..=3 {
+        ledger.record(entry(n, "tenant", 100)).await.unwrap();
+    }
+    path
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("connectllm_{name}_{}", std::process::id()))
+}
+
+#[tokio::test]
+async fn ledger_detects_edited_rows_deleted_rows_and_reset_spend() {
+    let key = LedgerKey::generate().unwrap();
+
+    // Triggers stop plain SQL edits and deletes.
+    let dir = temp_dir("ledger_triggers");
+    let path = seeded_ledger(&dir, &key).await;
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    assert!(
+        raw.execute("UPDATE audit_events SET cost_microdollars = 0", [])
+            .is_err()
+    );
+    assert!(raw.execute("DELETE FROM audit_events", []).is_err());
+    // There is no spend table to reset: spend is the sum of chained events.
+    assert!(raw.execute("DELETE FROM virtual_key_spend", []).is_err());
+    drop(raw);
+    let ledger = AuditLedger::open(&path, key.clone()).unwrap();
+    assert_eq!(ledger.key_spent_microdollars("tenant").await.unwrap(), 300);
+    assert_eq!(
+        ledger.verify(VerifyMode::Full).await.unwrap().event_count,
+        3
+    );
+    drop(ledger);
+
+    // Editing a row (with the triggers dropped) breaks its MAC.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "DROP TRIGGER audit_events_no_update; DROP TRIGGER audit_events_no_delete;
+         UPDATE audit_events SET cost_microdollars = 0 WHERE id = 2;",
+    )
+    .unwrap();
+    drop(raw);
+    let ledger = AuditLedger::open(&path, key.clone()).unwrap();
+    assert!(matches!(
+        ledger.verify(VerifyMode::Full).await,
+        Err(LedgerError::ChainBroken(_))
+    ));
+    drop(ledger);
+
+    // Deleting the newest row is caught by the head row.
+    let path = seeded_ledger(&temp_dir("ledger_delete_newest"), &key).await;
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "DROP TRIGGER audit_events_no_delete; DELETE FROM audit_events WHERE id = 3;",
+    )
+    .unwrap();
+    drop(raw);
+    let ledger = AuditLedger::open(&path, key.clone()).unwrap();
+    assert!(matches!(
+        ledger.verify(VerifyMode::Full).await,
+        Err(LedgerError::ChainBroken(_))
+    ));
+    drop(ledger);
+
+    // Wiping events and resetting the head without the key is caught when the ledger opens.
+    let path = seeded_ledger(&temp_dir("ledger_reset"), &key).await;
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch(
+        "DROP TRIGGER audit_events_no_delete; DELETE FROM audit_events;
+         UPDATE ledger_head SET seq = 0, entry_hash = '0000000000000000000000000000000000000000000000000000000000000000';",
+    )
+    .unwrap();
+    drop(raw);
+    assert!(AuditLedger::open(&path, key.clone()).is_err());
+
+    // A different key cannot open (or extend) the ledger.
+    let path = seeded_ledger(&temp_dir("ledger_wrong_key"), &key).await;
+    assert!(AuditLedger::open(&path, LedgerKey::generate().unwrap()).is_err());
+
+    for name in [
+        "ledger_triggers",
+        "ledger_delete_newest",
+        "ledger_reset",
+        "ledger_wrong_key",
+    ] {
+        let _ = std::fs::remove_dir_all(temp_dir(name));
+    }
+    let _ = dir;
+}
+
+#[tokio::test]
+async fn ledger_refuses_unknown_schema_versions() {
+    let dir = temp_dir("ledger_schema");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.db");
+    let _ = std::fs::remove_file(&path);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("CREATE TABLE audit_events (id INTEGER PRIMARY KEY);")
+        .unwrap();
+    drop(raw);
+    let err = AuditLedger::open(&path, LedgerKey::generate().unwrap())
+        .err()
+        .unwrap();
+    assert!(matches!(err, LedgerError::Schema(_)), "{err}");
+
+    let _ = std::fs::remove_file(&path);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("PRAGMA user_version = 99;").unwrap();
+    drop(raw);
+    assert!(matches!(
+        AuditLedger::open(&path, LedgerKey::generate().unwrap()),
+        Err(LedgerError::Schema(_))
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ledger_write_failure_fails_the_request() {
+    let dir = temp_dir("ledger_write_fail");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.db");
+    let _ = std::fs::remove_file(&path);
+    let key = LedgerKey::generate().unwrap();
+    let ledger = AuditLedger::open(&path, key).unwrap();
+
+    // Another writer takes the next sequence number, so the gateway's append fails.
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute(
+        "INSERT INTO audit_events VALUES (1, 0, 'x', 'x', 'x', 'x', 'x', 0, 0, 0, 0, 0, 0, 200, 0, 0, 'x', 'x', NULL)",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    let raw_up = Arc::new(ScriptedRaw::new(anthropic_ok_unary, no_stream));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("ant", WireProtocol::AnthropicMessages, raw_up))
+        .build();
+    let app = build_router(Arc::new(GatewayState::new(
+        client,
+        VirtualKeyStore::default(),
+        ledger,
+    )));
+    let resp = app
+        .oneshot(post_with(
+            "/v1/messages",
+            &[("x-connectllm-endpoint", "ant")],
+            r#"{"model":"claude-sonnet-4-6","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn admin_ledger_verifies_incrementally_by_default_and_fully_on_request() {
+    let client = Client::builder()
+        .register_endpoint(
+            EndpointEntry::custom("slow", "slow")
+                .with_chat(Arc::new(SlowChat {
+                    delay: Duration::ZERO,
+                    cost: 1,
+                    calls: AtomicUsize::new(0),
+                }))
+                .with_zdr(true),
+        )
+        .build();
+    let mut admin = VirtualKeyConfig::from_plaintext("admin", "vk_admin");
+    admin.is_admin = true;
+    let app = build_router(Arc::new(keyed_state(client, vec![admin])));
+    let hdr = [
+        ("authorization", "Bearer vk_admin"),
+        ("x-connectllm-endpoint", "slow"),
+    ];
+    let chat = r#"{"model":"claude-sonnet-4-6","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#;
+    let get = |uri: &str| {
+        Request::builder()
+            .uri(uri)
+            .header("authorization", "Bearer vk_admin")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    for _ in 0..2 {
+        app.clone()
+            .oneshot(post_with("/v1/messages", &hdr, chat))
+            .await
+            .unwrap();
+    }
+    let first: Value = serde_json::from_str(
+        &read_body_text(app.clone().oneshot(get("/v1/admin/ledger")).await.unwrap()).await,
+    )
+    .unwrap();
+    assert_eq!(first["chain_valid"], true);
+    assert_eq!(first["newly_verified"], 2);
+    app.clone()
+        .oneshot(post_with("/v1/messages", &hdr, chat))
+        .await
+        .unwrap();
+    let second: Value = serde_json::from_str(
+        &read_body_text(app.clone().oneshot(get("/v1/admin/ledger")).await.unwrap()).await,
+    )
+    .unwrap();
+    assert_eq!(second["newly_verified"], 1);
+    assert_eq!(second["event_count"], 3);
+    let full: Value = serde_json::from_str(
+        &read_body_text(
+            app.oneshot(get("/v1/admin/ledger?verify=full"))
+                .await
+                .unwrap(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert_eq!(full["newly_verified"], 3);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 8. /metrics and /v1/models
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn metrics_need_admin_or_metrics_token_and_bound_model_labels() {
+    let local = Arc::new(SlowChat {
+        delay: Duration::ZERO,
+        cost: 0,
+        calls: AtomicUsize::new(0),
+    });
+    let client = Client::builder()
+        .register_endpoint(
+            EndpointEntry::custom("local", "local")
+                .with_chat(local)
+                .with_local(true)
+                .with_zdr(true),
+        )
+        .build();
+    let mut admin = VirtualKeyConfig::from_plaintext("admin", "vk_admin");
+    admin.is_admin = true;
+    let user = VirtualKeyConfig::from_plaintext("user", "vk_user");
+    let mut state = keyed_state(client, vec![admin, user]);
+    let token_digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"metrics-token-123");
+    state.metrics_token_sha256 = Some(
+        token_digest
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    );
+    let app = build_router(Arc::new(state));
+
+    let resp = app
+        .clone()
+        .oneshot(post_with(
+            "/v1/chat/completions",
+            &[("authorization", "Bearer vk_user")],
+            format!(
+                r#"{{"model":"attacker-{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+                "x".repeat(300)
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let get = |auth: Option<&str>| {
+        let mut b = Request::builder().uri("/metrics");
+        if let Some(a) = auth {
+            b = b.header("authorization", a);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    assert_eq!(
+        app.clone().oneshot(get(None)).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(get(Some("Bearer vk_user")))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(get(Some("Bearer vk_admin")))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let resp = app
+        .oneshot(get(Some("Bearer metrics-token-123")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let prom = read_body_text(resp).await;
+    assert!(prom.contains(r#"model="other""#), "{prom}");
+    assert!(!prom.contains("attacker-"), "{prom}");
+}
+
+#[tokio::test]
+async fn live_model_listing_is_rate_limited() {
+    let discovery = Arc::new(CountingDiscovery(AtomicUsize::new(0)));
+    let client = Client::builder()
+        .with_discovery_ttl(Duration::ZERO)
+        .register_endpoint(EndpointEntry::custom("disc", "disc").with_discovery(discovery.clone()))
+        .build();
+    let state = Arc::new(GatewayState::new(
+        client,
+        VirtualKeyStore::default(),
+        mem_ledger(),
+    ));
+    let app = build_router(state);
+    let get = || {
+        Request::builder()
+            .uri("/v1/models?live=true")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let mut tasks = Vec::new();
+    for _ in 0..5 {
+        let app = app.clone();
+        tasks.push(tokio::spawn(async move {
+            app.oneshot(get()).await.unwrap().status()
+        }));
+    }
+    for t in tasks {
+        assert_eq!(t.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!(discovery.0.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 9. Trace context, 10. registry, 14. anthropic-beta
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn passthrough_forwards_traceparent_and_only_allowlisted_betas() {
+    let raw = Arc::new(ScriptedRaw::new(anthropic_ok_unary, no_stream));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint(
+            "ant",
+            WireProtocol::AnthropicMessages,
+            raw.clone(),
+        ))
+        .build();
+    let mut state = GatewayState::new(client, VirtualKeyStore::default(), mem_ledger());
+    state.anthropic_beta_allowlist = vec!["interleaved-thinking-2025-05-14".into()];
+    let app = build_router(Arc::new(state));
+    let parent_trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let resp = app
+        .oneshot(post_with(
+            "/v1/messages",
+            &[
+                ("x-connectllm-endpoint", "ant"),
+                ("anthropic-beta", "context-1m-2025-08-07, interleaved-thinking-2025-05-14"),
+                ("traceparent", &format!("00-{parent_trace}-00f067aa0ba902b7-01")),
+            ],
+            r#"{"model":"claude-sonnet-4-6","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen = raw.seen.lock().unwrap();
+    let headers = seen.headers[0].clone();
+    let get = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        get("anthropic-beta").as_deref(),
+        Some("interleaved-thinking-2025-05-14")
+    );
+    // The client's own traceparent is not copied; the context carries the gateway's.
+    assert_eq!(get("traceparent"), None);
+    let tp = seen.traceparents[0].clone().unwrap();
+    assert!(tp.starts_with(&format!("00-{parent_trace}-")), "{tp}");
+    assert!(
+        !tp.contains("00f067aa0ba902b7"),
+        "upstream must see the gateway span as parent: {tp}"
+    );
+}
+
+#[test]
+fn registry_keeps_a_custom_factorys_flags_unless_the_config_sets_them() {
+    struct ZdrFactory;
+    impl connectllm_gateway::EndpointFactory for ZdrFactory {
+        fn build(
+            &self,
+            ep: &EndpointConfig,
+            builder: connectllm_engine::ClientBuilder,
+        ) -> Result<connectllm_engine::ClientBuilder, LlmError> {
+            Ok(builder
+                .register_endpoint(EndpointEntry::custom(&ep.id, "zdr_custom").with_zdr(true)))
+        }
+    }
+    let mut registry = ProviderRegistry::new();
+    registry.register("zdr_custom", Arc::new(ZdrFactory));
+    let endpoint = |id: &str, zdr| {
+        let mut endpoint = EndpointConfig::default();
+        endpoint.id = id.into();
+        endpoint.protocol = "zdr_custom".into();
+        endpoint.zdr = zdr;
+        endpoint
+    };
+    let client = registry
+        .apply_endpoints(
+            &[endpoint("kept", None), endpoint("overridden", Some(false))],
+            Client::builder(),
+        )
+        .unwrap()
+        .build();
+    assert!(client.endpoints()["kept"].zdr);
+    assert!(!client.endpoints()["overridden"].zdr);
+}
+
+#[test]
+fn registry_respects_explicit_zdr_false_for_bedrock_and_vertex() {
+    let endpoints = vec![
+        {
+            let mut endpoint = EndpointConfig::default();
+            endpoint.id = "bedrock".into();
+            endpoint.protocol = "bedrock_converse".into();
+            endpoint.region = Some("us-east-1".into());
+            endpoint.zdr = Some(false);
+            endpoint
+        },
+        {
+            let mut endpoint = EndpointConfig::default();
+            endpoint.id = "bedrock-default".into();
+            endpoint.protocol = "bedrock_converse".into();
+            endpoint.region = Some("us-east-1".into());
+            endpoint
+        },
+        {
+            let mut endpoint = EndpointConfig::default();
+            endpoint.id = "vertex".into();
+            endpoint.protocol = "vertex_generate".into();
+            endpoint.project = Some("p".into());
+            endpoint.zdr = Some(false);
+            endpoint
+        },
+    ];
+    let builder = Client::builder().with_transport_config({
+        let mut config = connectllm_engine::transport::TransportConfig::default();
+        config.connect_timeout = Duration::from_secs(3);
+        config
+    });
+    let client = ProviderRegistry::with_builtins()
+        .apply_endpoints(&endpoints, builder)
+        .unwrap()
+        .build();
+    assert!(!client.endpoints()["bedrock"].zdr);
+    assert!(!client.endpoints()["bedrock-default"].zdr);
+    assert!(!client.endpoints()["vertex"].zdr);
+}
+
+#[tokio::test]
+async fn pii_in_fields_the_parser_drops_still_pins_passthrough() {
+    let raw = Arc::new(ScriptedRaw::new(anthropic_ok_unary, no_stream));
+    let mut ep = raw_endpoint("ant", WireProtocol::AnthropicMessages, raw.clone());
+    ep.zdr = false;
+    let client = Client::builder().register_endpoint(ep).build();
+    let mut state = GatewayState::new(client, VirtualKeyStore::default(), mem_ledger());
+    state.pii_policy = PiiPolicy::Block;
+    let app = build_router(Arc::new(state));
+    let resp = app
+        .oneshot(post_with(
+            "/v1/messages",
+            &[("x-connectllm-endpoint", "ant")],
+            r#"{"model":"claude-sonnet-4-6","max_tokens":10,"metadata":{"note":"ssn 123-45-6789"},"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(raw.seen.lock().unwrap().paths.is_empty());
+}
+
+#[test]
+fn otlp_exporter_outside_a_runtime_is_an_error_not_a_silent_no_op() {
+    let err = connectllm_gateway::OtlpExporter::new(
+        "http://127.0.0.1:4318/v1/traces",
+        Vec::new(),
+        connectllm_engine::transport::TransportConfig::default(),
+    )
+    .err()
+    .expect("no runtime must be reported");
+    assert!(err.contains("Tokio runtime"), "{err}");
+}
+
+#[tokio::test]
+async fn audit_first_error_preserves_lifetime_spend() {
+    let raw = Arc::new(ScriptedRaw::new(anthropic_ok_unary, no_stream));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("ep", WireProtocol::AnthropicMessages, raw))
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "test");
+    key.max_budget_microdollars = Some(1000);
+    let state = keyed_state(client, vec![key]);
+    state.ledger.record(entry(1, "tenant", 1000)).await.unwrap();
+    let app = build_router(Arc::new(state));
+    for (model, expected) in [("unpriced-fixture", 403), ("claude-sonnet-4-6", 429)] {
+        let body =
+            json!({"model":model,"max_tokens":10,"messages":[{"role":"user","content":"hi"}]});
+        let res = app
+            .clone()
+            .oneshot(post_with(
+                "/v1/messages",
+                &[("x-api-key", "test")],
+                body.to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), expected, "{model}");
+    }
+}
+
+#[tokio::test]
+async fn audit_embedding_respects_local_suffix() {
+    let client = Client::builder()
+        .register_endpoint(
+            EndpointEntry::custom("gem", "mock").with_embeddings(Arc::new(FixedEmbed)),
+        )
+        .build();
+    let app = build_router(Arc::new(keyed_state(client, vec![])));
+    let res = app
+        .oneshot(post_json(
+            "/v1/embeddings",
+            r#"{"model":"m:local","input":"hi"}"#,
+        ))
+        .await
+        .unwrap();
+    assert!(res.status().is_client_error(), "{}", res.status());
+}
+
+#[tokio::test]
+async fn audit_ledger_rejects_or_verifies_boundary_values() {
+    let ledger = mem_ledger();
+    if ledger.record(entry(1, "tenant", u64::MAX)).await.is_ok() {
+        ledger.verify(VerifyMode::Full).await.unwrap();
+    }
+}
+
+#[test]
+fn audit_remote_vllm_requires_explicit_local_trust() {
+    let mut ep = EndpointConfig::default();
+    ep.id = "remote".into();
+    ep.protocol = "vllm_native".into();
+    ep.base_url = "https://inference.example.com".into();
+    ep.zdr = Some(false);
+    let client = ProviderRegistry::with_builtins()
+        .apply_endpoints(&[ep], Client::builder())
+        .unwrap()
+        .build();
+    let entry = &client.endpoints()["remote"];
+    assert!(
+        !entry.local && !entry.zdr,
+        "local={}, zdr={}",
+        entry.local,
+        entry.zdr
+    );
+}
+
+#[tokio::test]
+async fn audit_unrecognized_endpoint_is_not_a_metric_label() {
+    let state = Arc::new(keyed_state(Client::builder().build(), vec![]));
+    let app = build_router(state.clone());
+    let res = app
+        .oneshot(post_with(
+            "/v1/chat/completions",
+            &[("x-connectllm-endpoint", "unused-fixture")],
+            r#"{"model":"m","messages":[]}"#,
+        ))
+        .await
+        .unwrap();
+    assert!(res.status().is_client_error());
+    assert!(!state.metrics.render_prometheus().contains("unused-fixture"));
+}
+
+#[tokio::test]
+async fn audit_chat_passthrough_eof_is_not_success() {
+    let raw = Arc::new(ScriptedRaw::new(
+        |_| (200, Bytes::new()),
+        |_| vec!["data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"],
+    ));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("ep", WireProtocol::OpenAiChat, raw))
+        .build();
+    let state = Arc::new(keyed_state(client, vec![]));
+    let res = build_router(state.clone())
+        .oneshot(post_json(
+            "/v1/chat/completions",
+            r#"{"model":"gpt-5.4-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert!(res.headers().contains_key("x-connectllm-passthrough"));
+    let _body = read_body_text(res).await;
+    let metrics = state.metrics.render_prometheus();
+    assert!(metrics.contains("status=\"502\""), "{metrics}");
+}
+
+#[tokio::test]
+async fn audit_gemini_adapter_without_usage_keeps_nonzero_estimate() {
+    use connectllm_engine::auth::NoAuthSigner;
+    let upstream = axum::Router::new()
+        .fallback(|| async { axum::Json(json!({"embedding":{"values":[0.2,0.4]}})) });
+    let addr = common::spawn_upstream(upstream).await;
+    let client = Client::builder()
+        .with_gemini(
+            "gem",
+            format!("http://{addr}"),
+            Arc::new(NoAuthSigner::localhost()),
+        )
+        .unwrap()
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "fixture");
+    key.max_budget_microdollars = Some(1000);
+    let mut state = keyed_state(client, vec![key]);
+    let mut rates = ModelPricing::default();
+    rates.input_micros_per_1m = 1_000_000;
+    state.fallback_pricing = Some(rates);
+    let state = Arc::new(state);
+    let res = build_router(state.clone())
+        .oneshot(post_with(
+            "/v1beta/models/text-embedding-004:embedContent",
+            &[("x-api-key", "fixture")],
+            r#"{"content":{"parts":[{"text":"abcdefgh"}]}}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(state.ledger.key_spent_microdollars("tenant").await.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn diligence_native_stream_with_partial_usage() {
+    let raw = Arc::new(ScriptedRaw::new(
+        |_| (200, Bytes::new()),
+        |_| {
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello world\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4}}\n\n",
+                "data: [DONE]\n\n",
+            ]
+        },
+    ));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("ep", WireProtocol::OpenAiChat, raw))
+        .build();
+    let state = Arc::new(keyed_state(client, vec![]));
+    let resp = build_router(state.clone())
+        .oneshot(post_json(
+            "/v1/chat/completions",
+            r#"{"model":"gpt-5.4-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(read_body_text(resp).await.contains("hello world"));
+    let spent = state.ledger.summary_by_key().await.unwrap()[0].spent_microdollars;
+    assert!(spent > 3, "only prompt billed {spent}");
+}
+
+#[tokio::test]
+async fn diligence_billable_gateway_with_catalog_local_model() {
+    let raw = Arc::new(ScriptedRaw::new(
+        |_| {
+            (
+                200,
+                Bytes::from_static(
+                    br#"{"model":"qwen3:8b","usage":{"prompt_tokens":10,"completion_tokens":10}}"#,
+                ),
+            )
+        },
+        no_stream,
+    ));
+    let client = Client::builder()
+        .register_endpoint(
+            raw_endpoint("paid", WireProtocol::OpenAiChat, raw.clone()).with_billing(true),
+        )
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "fixture");
+    key.max_budget_microdollars = Some(1);
+    let mut state = keyed_state(client, vec![key]);
+    let mut rates = ModelPricing::default();
+    rates.input_micros_per_1m = 1_000_000;
+    rates.output_micros_per_1m = 1_000_000;
+    state.fallback_pricing = Some(rates);
+    let state = Arc::new(state);
+    let res = build_router(state.clone())
+        .oneshot(post_with(
+            "/v1/chat/completions",
+            &[("x-api-key", "fixture")],
+            r#"{"model":"qwen3:8b","messages":[{"role":"user","content":"hello"}]}"#,
+        ))
+        .await
+        .unwrap();
+    let spend = state.ledger.key_spent_microdollars("tenant").await.unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "spend={spend}, calls={}",
+        raw.seen.lock().unwrap().paths.len()
+    );
+}
+
+#[tokio::test]
+async fn diligence_malformed_embedding_preserves_reported_spend() {
+    use connectllm_engine::auth::NoAuthSigner;
+    let upstream = axum::Router::new().fallback(|| async {
+        axum::Json(json!({
+            "model":"text-embedding-3-large","data":[{"index":0,"embedding":[]}],
+            "usage":{"prompt_tokens":100, "total_tokens":100}
+        }))
+    });
+    let addr = common::spawn_upstream(upstream).await;
+    let client = Client::builder()
+        .with_openai_chat(
+            "ep",
+            format!("http://{addr}"),
+            Arc::new(NoAuthSigner::localhost()),
+        )
+        .unwrap()
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "fixture");
+    key.max_budget_microdollars = Some(1000);
+    let state = Arc::new(keyed_state(client, vec![key]));
+    let res = build_router(state.clone())
+        .oneshot(post_with(
+            "/v1/embeddings",
+            &[("x-api-key", "fixture")],
+            r#"{"model":"text-embedding-3-large","input":"abcdefgh"}"#,
+        ))
+        .await
+        .unwrap();
+    assert!(res.status().is_server_error(), "{:?}", res.status());
+    let spend = state.ledger.key_spent_microdollars("tenant").await.unwrap();
+    let holds = state.ledger.pending_spend().await.unwrap();
+    assert_eq!(spend, 13);
+    assert!(holds.is_empty());
+}
+
+#[tokio::test]
+async fn paid_imported_model_uses_fallback_for_native_and_translated_chat() {
+    use connectllm_engine::{auth::NoAuthSigner, catalog::Catalog};
+    let upstream = axum::Router::new().fallback(|axum::Json(body):axum::Json<serde_json::Value>| async move {
+        if body["stream"]==true {
+            ([( "content-type","text/event-stream")],concat!(
+                "data: {\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+                "data: [DONE]\n\n"
+            ).to_string())
+        }else{
+            ([("content-type","application/json")],json!({"model":"fixture","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":3,"completion_tokens":2}}).to_string())
+        }
+    });
+    let addr = common::spawn_upstream(upstream).await;
+    let mut catalog = Catalog::builtin();
+    let mut instance = connectllm_core::LocalModelInstance::default();
+    instance.id = "fixture".into();
+    catalog.overlay_live_models("local", &[instance]);
+    assert!(catalog.billable_price("fixture").is_none());
+    for native in [true, false] {
+        let client = Client::builder()
+            .with_catalog(Arc::new(catalog.clone()))
+            .with_openai_chat(
+                "paid",
+                format!("http://{addr}"),
+                Arc::new(NoAuthSigner::localhost()),
+            )
+            .unwrap()
+            .set_endpoint_billing("paid", Some(true))
+            .unwrap()
+            .build();
+        let mut key = VirtualKeyConfig::from_plaintext("tenant", "fixture");
+        key.max_budget_microdollars = Some(1000);
+        let mut state = keyed_state(client, vec![key]);
+        state.enable_passthrough = native;
+        let mut rate = ModelPricing::default();
+        rate.input_micros_per_1m = 1_000_000;
+        rate.output_micros_per_1m = 2_000_000;
+        state.fallback_pricing = Some(rate);
+        let state = Arc::new(state);
+        for stream in [false, true] {
+            let req = json!({"model":"fixture","messages":[{"role":"user","content":"hi"}],"stream":stream,"max_tokens":8});
+            let res = build_router(state.clone())
+                .oneshot(post_with(
+                    "/v1/chat/completions",
+                    &[("x-api-key", "fixture"), ("x-connectllm-endpoint", "paid")],
+                    req.to_string(),
+                ))
+                .await
+                .unwrap();
+            if res.status() != StatusCode::OK {
+                panic!(
+                    "native {native} stream {stream} failed {}",
+                    read_body_text(res).await
+                );
+            }
+            assert_eq!(
+                res.headers().contains_key("x-connectllm-passthrough"),
+                native
+            );
+            assert!(read_body_text(res).await.contains("ok"));
+            assert_eq!(
+                state.ledger.key_spent_microdollars("tenant").await.unwrap(),
+                if stream { 14 } else { 7 }
+            );
+        }
+    }
+}
+
+/// Engine-path chat model whose upstream rejects the gateway's own credentials.
+struct ExpiredUpstream;
+
+impl ChatModel for ExpiredUpstream {
+    fn capabilities(&self, _model: &str) -> Option<ModelCapabilities> {
+        Some(ModelCapabilities::default())
+    }
+
+    fn chat<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _req: ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, LlmError>> {
+        Box::pin(async { Err(LlmError::auth_expired("upstream key revoked")) })
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _req: ChatRequest,
+    ) -> BoxFuture<'a, Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError>> {
+        Box::pin(async { Err(LlmError::auth_expired("upstream key revoked")) })
+    }
+}
+
+#[tokio::test]
+async fn error_bodies_use_each_dialects_sdk_shape() {
+    let client = Client::builder()
+        .register_endpoint(
+            EndpointEntry::custom("expired", "expired")
+                .with_chat(Arc::new(ExpiredUpstream))
+                .with_zdr(true),
+        )
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "vk_tenant");
+    key.max_budget_microdollars = Some(0);
+    let free = VirtualKeyConfig::from_plaintext("free", "vk_free");
+    let app = build_router(Arc::new(keyed_state(client, vec![key, free])));
+    let call = |uri: &'static str, key: &'static str, body: &'static str| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(post_with(
+                    uri,
+                    &[("x-api-key", key), ("x-connectllm-endpoint", "expired")],
+                    body,
+                ))
+                .await
+                .unwrap();
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body: Value = serde_json::from_str(&read_body_text(resp).await).unwrap();
+            (status, headers, body)
+        }
+    };
+    let chat = r#"{"model":"claude-sonnet-4-6","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#;
+    let gemini = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+
+    // Unknown key, per dialect.
+    let (status, _, body) = call("/v1/chat/completions", "nope", chat).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "invalid_api_key");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(body["error"]["param"].is_null());
+    let (status, _, body) = call("/v1/messages", "nope", chat).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "authentication_error");
+    let (status, _, body) = call(
+        "/v1beta/models/gemini-2.5-pro:generateContent",
+        "nope",
+        gemini,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], 401);
+    assert_eq!(body["error"]["status"], "UNAUTHENTICATED");
+
+    // Budget exhaustion is a 429 that SDKs are told not to retry.
+    let (status, headers, body) = call("/v1/messages", "vk_tenant", chat).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(headers["x-should-retry"], "false");
+    assert!(!headers.contains_key("retry-after"));
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    let (_, _, body) = call("/v1/chat/completions", "vk_tenant", chat).await;
+    assert_eq!(body["error"]["type"], "insufficient_quota");
+
+    // The upstream rejecting the gateway's credentials is a bad gateway, not the caller's 401.
+    let (status, headers, body) = call("/v1/messages", "vk_free", chat).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(headers["x-should-retry"], "false");
+    assert_eq!(body["error"]["type"], "api_error");
+    let (status, _, body) = call(
+        "/v1beta/models/claude-sonnet-4-6:generateContent",
+        "vk_free",
+        gemini,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["status"], "UNAVAILABLE");
+}
+
+#[tokio::test]
+async fn one_process_writes_a_ledger_and_others_can_only_read_it() {
+    let dir = temp_dir("ledger_lock");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("audit.db");
+    let key = LedgerKey::generate().unwrap();
+    let ledger = AuditLedger::open(&path, key.clone()).unwrap();
+    // Ledgers opened again in this process share the lock.
+    let again = AuditLedger::open(&path, key.clone()).unwrap();
+    drop(again);
+
+    // Simulate another process: a second handle on the lock file.
+    drop(ledger);
+    let other = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("audit.db.lock"))
+        .unwrap();
+    // The writer thread releases the lock after its last queued write.
+    for _ in 0..200 {
+        if other.try_lock().is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let err = AuditLedger::open(&path, key.clone()).err().unwrap();
+    assert!(matches!(err, LedgerError::Locked(_)), "{err}");
+    assert!(err.to_string().contains("one gateway per ledger"), "{err}");
+    // Read-only inspection works while the writer holds the lock.
+    let reader = AuditLedger::open_read_only(&path, key.clone()).unwrap();
+    assert_eq!(
+        reader.verify(VerifyMode::Full).await.unwrap().event_count,
+        0
+    );
+    assert!(reader.pending_spend().await.unwrap().is_empty());
+    other.unlock().unwrap();
+    drop(other);
+    AuditLedger::open(&path, key).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Writes a raw HTTP/1.1 POST and returns the connection.
+async fn raw_post(
+    addr: std::net::SocketAddr,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> tokio::net::TcpStream {
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut req = format!(
+        "POST {uri} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    conn.write_all(req.as_bytes()).await.unwrap();
+    conn
+}
+
+#[tokio::test]
+async fn shutdown_cancels_and_settles_a_stream_still_in_flight() {
+    let raw = Arc::new({
+        let mut r = ScriptedRaw::new(anthropic_ok_unary, |_| {
+            vec![
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":1}}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"0123456789012345678901234567890123456789\"}}\n\n",
+            ]
+        });
+        r.hang_after_stream = true;
+        r
+    });
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("ant", WireProtocol::AnthropicMessages, raw))
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "vk_tenant");
+    key.max_budget_microdollars = Some(10_000_000);
+    let mut state = keyed_state(client, vec![key]);
+    state.limits.shutdown_drain = Duration::from_millis(200);
+    let state = Arc::new(state);
+    let ledger = state.ledger.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_listener(listener, state.clone(), async {
+        let _ = stop_rx.await;
+    }));
+
+    let mut conn = raw_post(
+        addr,
+        "/v1/messages",
+        &[("x-api-key", "vk_tenant"), ("x-connectllm-endpoint", "ant")],
+        r#"{"model":"claude-sonnet-4-6","max_tokens":1000,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+    )
+    .await;
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !String::from_utf8_lossy(&seen).contains("0123456789") {
+        let n = conn.read(&mut buf).await.unwrap();
+        assert!(n > 0, "stream closed early");
+        seen.extend_from_slice(&buf[..n]);
+    }
+    // The hold for the full estimate is durable while the stream runs.
+    assert_eq!(ledger.pending_spend().await.unwrap().len(), 1);
+
+    stop_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), conn.read_to_end(&mut seen))
+        .await
+        .expect("the cancelled stream never ended")
+        .unwrap();
+    let text = String::from_utf8_lossy(&seen);
+    assert!(text.contains("event: error"), "{text}");
+    assert!(text.contains("overloaded_error"), "{text}");
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("shutdown hung")
+        .unwrap()
+        .unwrap();
+
+    // Settled at the usage seen (1000 input at $3/M plus ~10 output at $15/M), hold retired.
+    assert_eq!(ledger.event_count().await.unwrap(), 1);
+    assert!(ledger.pending_spend().await.unwrap().is_empty());
+    assert_eq!(
+        ledger.key_spent_microdollars("tenant").await.unwrap(),
+        3_150
+    );
+    ledger.verify(VerifyMode::Full).await.unwrap();
+    assert!(
+        state
+            .metrics
+            .render_prometheus()
+            .contains(r#"status="503""#)
+    );
+}
+
+#[tokio::test]
+async fn per_key_concurrency_is_capped_until_the_stream_ends() {
+    let raw = Arc::new({
+        let mut r = ScriptedRaw::new(anthropic_ok_unary, |_| {
+            vec![
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n",
+            ]
+        });
+        r.hang_after_stream = true;
+        r
+    });
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint("ant", WireProtocol::AnthropicMessages, raw))
+        .build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "vk_tenant");
+    key.max_concurrent = Some(1);
+    let other = VirtualKeyConfig::from_plaintext("other", "vk_other");
+    let state = Arc::new(keyed_state(client, vec![key, other]));
+    let app = build_router(state.clone());
+    let call = |key: &'static str, stream: bool| {
+        let app = app.clone();
+        let body = if stream {
+            r#"{"model":"claude-sonnet-4-6","max_tokens":5,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#
+        } else {
+            r#"{"model":"claude-sonnet-4-6","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}"#
+        };
+        async move {
+            app.oneshot(post_with(
+                "/v1/messages",
+                &[("x-api-key", key), ("x-connectllm-endpoint", "ant")],
+                body,
+            ))
+            .await
+            .unwrap()
+        }
+    };
+    let held = call("vk_tenant", true).await;
+    assert_eq!(held.status(), StatusCode::OK);
+    let refused = call("vk_tenant", false).await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    assert!(read_body_text(refused).await.contains("max_concurrent"));
+    // Other keys are unaffected.
+    assert_eq!(call("vk_other", false).await.status(), StatusCode::OK);
+    drop(held);
+    wait_for_events(&state.ledger, 2).await;
+    assert_eq!(call("vk_tenant", false).await.status(), StatusCode::OK);
+}
+
+/// A pass-through upstream that streams large OpenAI Chat chunks forever.
+struct Firehose;
+
+impl RawTransport for Firehose {
+    fn send_raw<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _req: RawHttpRequest,
+    ) -> BoxFuture<'a, Result<RawHttpResponse, LlmError>> {
+        Box::pin(async { Err(LlmError::unsupported("unary", "firehose", "")) })
+    }
+
+    fn send_raw_stream<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _req: RawHttpRequest,
+    ) -> BoxFuture<'a, Result<RawHttpStreamResponse, LlmError>> {
+        let frame = Bytes::from(format!(
+            "data: {}\n\n",
+            json!({"model":"gpt-5.4-mini","choices":[{"index":0,"delta":{"content":"x".repeat(32 * 1024)}}]})
+        ));
+        Box::pin(async move {
+            let stream: BoxStream<'static, Result<Bytes, LlmError>> = Box::pin(
+                futures_util::stream::repeat_with(move || Ok(frame.clone())).then(|chunk| async {
+                    tokio::task::yield_now().await;
+                    chunk
+                }),
+            );
+            Ok(RawHttpStreamResponse {
+                status: 200,
+                headers: vec![],
+                stream,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_disconnected_and_billed_as_abandoned() {
+    let mut ep = EndpointEntry::new("fire", WireProtocol::OpenAiChat);
+    ep.raw = Some(Arc::new(Firehose));
+    ep.zdr = true;
+    let client = Client::builder().register_endpoint(ep).build();
+    let mut state = keyed_state(
+        client,
+        vec![VirtualKeyConfig::from_plaintext("tenant", "vk_tenant")],
+    );
+    state.limits.response_write_timeout = Duration::from_millis(300);
+    state.limits.max_concurrent_requests = 1;
+    let state = Arc::new(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_listener(listener, state.clone(), async {
+        let _ = stop_rx.await;
+    }));
+
+    let body =
+        r#"{"model":"gpt-5.4-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let hdr = [
+        ("x-api-key", "vk_tenant"),
+        ("x-connectllm-endpoint", "fire"),
+    ];
+    // Never read: the socket buffers fill and the gateway's writes stall.
+    let stalled = raw_post(addr, "/v1/chat/completions", &hdr, body).await;
+    for _ in 0..500 {
+        if state.ledger.event_count().await.unwrap() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.ledger.event_count().await.unwrap(), 1);
+    assert!(
+        state
+            .metrics
+            .render_prometheus()
+            .contains(r#"status="499""#)
+    );
+    // The only request slot was released: a new request is admitted.
+    let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    probe
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nx-api-key: vk_tenant\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = String::new();
+    probe.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    drop(stalled);
+
+    let _ = stop_tx.send(());
+    server.await.unwrap().unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Anthropic refusal fallbacks and context management
+// ---------------------------------------------------------------------------------------------
+
+/// The `anthropic-beta` header and body of each request an upstream received.
+type Seen = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
+/// The documented response when Claude Fable declines and Claude Opus 4.8 answers, unary or as
+/// a stream with a fallback before any output.
+fn fallback_upstream(seen: Seen) -> axum::Router {
+    axum::Router::new().fallback(
+        move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                let beta = headers
+                    .get("anthropic-beta")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let stream = body["stream"] == json!(true);
+                seen.lock().unwrap().push((beta, body));
+                let fallback = json!({"type":"fallback","from":{"model":"claude-fable-5-2"},
+                    "to":{"model":"claude-opus-4-8"},
+                    "trigger":{"type":"refusal","category":"cyber"}});
+                let iterations = json!([
+                    {"type":"message","model":"claude-fable-5-2","input_tokens":535,
+                     "output_tokens":0},
+                    {"type":"fallback_message","model":"claude-opus-4-8","input_tokens":412,
+                     "output_tokens":264}]);
+                if stream {
+                    let events = [
+                        json!({"type":"message_start","message":{"id":"msg_1","type":"message",
+                            "role":"assistant","model":"claude-opus-4-8","content":[],
+                            "usage":{"input_tokens":412,"output_tokens":1}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":fallback}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"content_block_start","index":1,
+                            "content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":1,
+                            "delta":{"type":"text_delta","text":"Hi!"}}),
+                        json!({"type":"content_block_stop","index":1}),
+                        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+                            "usage":{"output_tokens":264,"iterations":iterations}}),
+                        json!({"type":"message_stop"}),
+                    ];
+                    let sse: String = events
+                        .iter()
+                        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+                        .collect();
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                } else {
+                    axum::response::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"id":"msg_1","type":"message","role":"assistant",
+                                "model":"claude-opus-4-8",
+                                "content":[fallback,{"type":"text","text":"Hi!"}],
+                                "stop_reason":"end_turn",
+                                "usage":{"input_tokens":412,"output_tokens":264,
+                                         "iterations":iterations}})
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }
+        },
+    )
+}
+
+#[tokio::test]
+async fn anthropic_fallbacks_reach_the_upstream_and_bill_each_attempt_at_its_model() {
+    use connectllm_engine::auth::NoAuthSigner;
+    // Fable's declined attempt at $8 in; Opus 4.8's answer at $5 in and $25 out.
+    let billed = 535 * 8 + 412 * 5 + 264 * 25;
+    let mut charged = 0;
+    for native in [true, false] {
+        for stream in [false, true] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let addr = common::spawn_upstream(fallback_upstream(seen.clone())).await;
+            let client = Client::builder()
+                .with_anthropic(
+                    "ant",
+                    format!("http://{addr}"),
+                    Arc::new(NoAuthSigner::localhost()),
+                )
+                .unwrap()
+                .build();
+            let mut key = VirtualKeyConfig::from_plaintext("tenant", "fixture");
+            key.max_budget_microdollars = Some(10_000_000);
+            let mut state = keyed_state(client, vec![key]);
+            state.enable_passthrough = native;
+            state.anthropic_beta_allowlist = vec!["server-side-fallback-2026-07-01".into()];
+            let state = Arc::new(state);
+            let body = json!({"model":"claude-fable-5-2","max_tokens":100,"stream":stream,
+                "messages":[{"role":"user","content":"hi"}],
+                "fallbacks":[{"model":"claude-opus-4-8"}]});
+            let res = build_router(state.clone())
+                .oneshot(post_with(
+                    "/v1/messages",
+                    &[
+                        ("x-api-key", "fixture"),
+                        ("anthropic-beta", "server-side-fallback-2026-07-01"),
+                    ],
+                    body.to_string(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::OK,
+                "native={native} stream={stream}"
+            );
+            let text = read_body_text(res).await;
+            assert!(text.contains("\"fallback\""), "{text}");
+            if !stream {
+                let message: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(message["model"], "claude-opus-4-8");
+                assert_eq!(
+                    message["usage"]["iterations"][1]["type"],
+                    "fallback_message"
+                );
+            }
+            let (beta, sent) = seen.lock().unwrap()[0].clone();
+            assert_eq!(beta.as_deref(), Some("server-side-fallback-2026-07-01"));
+            assert_eq!(sent["fallbacks"], json!([{"model":"claude-opus-4-8"}]));
+            let spent = state.ledger.key_spent_microdollars("tenant").await.unwrap();
+            assert_eq!(spent, billed, "native={native} stream={stream}");
+            charged += spent;
+        }
+    }
+    assert_eq!(charged, billed * 4);
+}
+
+#[tokio::test]
+async fn anthropic_context_management_for_another_api_is_refused_in_the_anthropic_shape() {
+    use connectllm_engine::auth::NoAuthSigner;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    // Model listings may be fetched; no chat request may be sent.
+    let upstream = axum::Router::new().fallback(move |method: Method| {
+        if method == Method::POST {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        async {
+            axum::Json(json!({"object": "list", "data": [{"id": "gpt-5.4", "object": "model"}]}))
+        }
+    });
+    let addr = common::spawn_upstream(upstream).await;
+    let client = Client::builder()
+        .with_openai_chat(
+            "oai",
+            format!("http://{addr}"),
+            Arc::new(NoAuthSigner::localhost()),
+        )
+        .unwrap()
+        .build();
+    let state = Arc::new(keyed_state(
+        client,
+        vec![VirtualKeyConfig::from_plaintext("tenant", "fixture")],
+    ));
+    for extra in [
+        json!({"context_management":{"edits":[{"type":"clear_tool_uses_20250919"}]}}),
+        json!({"compaction":{"type":"summarize"}}),
+        json!({"fallbacks":"default"}),
+    ] {
+        let mut body = json!({"model":"gpt-5.4","max_tokens":100,
+            "messages":[{"role":"user","content":"hi"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let res = build_router(state.clone())
+            .oneshot(post_with(
+                "/v1/messages",
+                &[("x-api-key", "fixture")],
+                body.to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED, "{extra}");
+        let error: Value = serde_json::from_str(&read_body_text(res).await).unwrap();
+        assert_eq!(error["type"], "error", "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unsupported"),
+            "{error}"
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// Native stream that sends `chunks` and then fails with a transport error, or just ends.
+struct BrokenStream {
+    chunks: Vec<&'static str>,
+    fail: bool,
+}
+
+impl RawTransport for BrokenStream {
+    fn send_raw<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _req: RawHttpRequest,
+    ) -> BoxFuture<'a, Result<RawHttpResponse, LlmError>> {
+        Box::pin(async { Err(LlmError::transient("unary not scripted")) })
+    }
+
+    fn send_raw_stream<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _req: RawHttpRequest,
+    ) -> BoxFuture<'a, Result<RawHttpStreamResponse, LlmError>> {
+        let mut chunks: Vec<Result<Bytes, LlmError>> = self
+            .chunks
+            .iter()
+            .map(|c| Ok(Bytes::from_static(c.as_bytes())))
+            .collect();
+        if self.fail {
+            chunks.push(Err(LlmError::transient("connection reset by peer")));
+        }
+        Box::pin(async move {
+            Ok(RawHttpStreamResponse {
+                status: 200,
+                headers: vec![],
+                stream: Box::pin(futures_util::stream::iter(chunks)),
+            })
+        })
+    }
+}
+
+/// The `(event name, data)` of each SSE frame in `body`.
+fn sse_frames(body: &str) -> Vec<(Option<String>, Value)> {
+    body.split("\n\n")
+        .filter(|f| !f.trim().is_empty())
+        .map(|f| {
+            let name = f
+                .lines()
+                .find_map(|l| l.strip_prefix("event: "))
+                .map(str::to_string);
+            let data = f.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+            (name, serde_json::from_str(data).unwrap_or(json!(data)))
+        })
+        .collect()
+}
+
+/// A pass-through stream cut off mid-way ends with the same terminal frames a translated stream
+/// gets: for Responses an `error` event and `response.failed` that continue the upstream's
+/// numbering and carry its response id and items; for the other APIs an `error` event in
+/// their error shape.
+#[tokio::test]
+async fn passthrough_streams_cut_off_mid_way_end_in_the_dialects_error_frames() {
+    const RESPONSES: &[&str] = &[
+        "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_up\",\"object\":\"response\",\"created_at\":7,\"status\":\"in_progress\",\"model\":\"gpt-5.4-mini\",\"output\":[]}}\n\n",
+        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"sequence_number\":1,\"output_index\":0,\"item\":{\"id\":\"msg_up\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":2,\"item_id\":\"msg_up\",\"output_index\":0,\"content_index\":0,\"delta\":\"par\"}\n\n",
+    ];
+    let cases: [(&str, WireProtocol, &str, Vec<&'static str>); 4] = [
+        (
+            "/v1/responses",
+            WireProtocol::OpenResponses,
+            r#"{"model":"gpt-5.4-mini","stream":true,"input":"hi"}"#,
+            RESPONSES.to_vec(),
+        ),
+        (
+            "/v1/chat/completions",
+            WireProtocol::OpenAiChat,
+            r#"{"model":"gpt-5.4-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            vec![
+                "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"par\"}}]}\n\n",
+            ],
+        ),
+        (
+            "/v1/messages",
+            WireProtocol::AnthropicMessages,
+            r#"{"model":"claude-opus-4-8","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#,
+            vec![
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-8\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+            ],
+        ),
+        (
+            "/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse",
+            WireProtocol::GeminiGenerate,
+            r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            vec![
+                "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"par\"}]}}]}\n\n",
+            ],
+        ),
+    ];
+    for (uri, protocol, body, chunks) in cases {
+        for fail in [true, false] {
+            let mut ep = EndpointEntry::new("ep", protocol);
+            ep.raw = Some(Arc::new(BrokenStream {
+                chunks: chunks.clone(),
+                fail,
+            }));
+            ep.chat = Some(Arc::new(SlowChat {
+                delay: Duration::ZERO,
+                cost: 0,
+                calls: AtomicUsize::new(0),
+            }));
+            let client = Client::builder().register_endpoint(ep).build();
+            let state = Arc::new(keyed_state(client, vec![]));
+            let res = build_router(state)
+                .oneshot(post_json(uri, body.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{uri}");
+            assert!(
+                res.headers().contains_key("x-connectllm-passthrough"),
+                "{uri}"
+            );
+            let text = read_body_text(res).await;
+            let frames = sse_frames(&text);
+            let relayed = chunks.len();
+            assert!(
+                frames.len() > relayed,
+                "{uri} fail={fail}: no error frame in {text}"
+            );
+            let (name, error) = &frames[relayed];
+            assert_eq!(name.as_deref(), Some("error"), "{uri}: {text}");
+            if protocol == WireProtocol::OpenResponses {
+                assert_eq!(frames.len(), relayed + 2, "{text}");
+                assert_eq!(error["type"], "error");
+                assert_eq!(error["sequence_number"], 3);
+                assert!(error["code"].is_string() && error["message"].is_string());
+                let (name, failed) = &frames[relayed + 1];
+                assert_eq!(name.as_deref(), Some("response.failed"));
+                assert_eq!(failed["type"], "response.failed");
+                assert_eq!(failed["sequence_number"], 4);
+                let response = &failed["response"];
+                assert_eq!(response["id"], "resp_up");
+                assert_eq!(response["created_at"], 7);
+                assert_eq!(response["model"], "gpt-5.4-mini");
+                assert_eq!(response["status"], "failed");
+                assert_eq!(response["output"][0]["id"], "msg_up");
+                assert_eq!(response["error"]["code"], error["code"]);
+            } else {
+                assert_eq!(frames.len(), relayed + 1, "{text}");
+                match protocol {
+                    WireProtocol::AnthropicMessages => {
+                        assert_eq!(error["type"], "error");
+                        assert!(error["error"]["type"].is_string());
+                    }
+                    WireProtocol::GeminiGenerate => {
+                        assert!(error["error"]["code"].is_number());
+                        assert!(error["error"]["status"].is_string());
+                    }
+                    _ => assert!(error["error"]["message"].is_string()),
+                }
+            }
+        }
+    }
+}
+
+/// `background: true` is refused with a Responses-shaped 400 before any upstream call, even when
+/// the request could be passed through: the gateway serves neither retrieving nor cancelling
+/// the response, and the queued reply carries no usage to bill.
+#[tokio::test]
+async fn background_responses_are_refused_before_reaching_the_upstream() {
+    let mut ep = EndpointEntry::new("ep", WireProtocol::OpenResponses);
+    ep.raw = Some(Arc::new(BrokenStream {
+        chunks: vec![],
+        fail: true,
+    }));
+    let chat = Arc::new(SlowChat {
+        delay: Duration::ZERO,
+        cost: 0,
+        calls: AtomicUsize::new(0),
+    });
+    ep.chat = Some(chat.clone());
+    let client = Client::builder().register_endpoint(ep).build();
+    let state = Arc::new(keyed_state(client, vec![]));
+    let app = build_router(state);
+    for stream in [false, true] {
+        let body = json!({"model": "gpt-5.4-mini", "input": "hi", "background": true,
+                          "stream": stream});
+        let res = app
+            .clone()
+            .oneshot(post_json("/v1/responses", body.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let error = read_body_json(res).await;
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("`background`"),
+            "{error}"
+        );
+    }
+    assert_eq!(chat.calls.load(Ordering::SeqCst), 0);
+}

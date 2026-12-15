@@ -1,0 +1,118 @@
+[package]
+name = "connectllm-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/connectllm-engine"
+description = "Embeddable zero-hop LLM execution engine with interceptors, hardened transport, protocol adapters, and VCR replay."
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["openai", "anthropic", "gemini", "local"]
+# OpenAI Responses and Chat Completions, Azure OpenAI, and the OpenAI-compatible hosted
+# providers in `Provider` (Groq, DeepSeek, Together, Fireworks, xAI).
+openai = []
+# Anthropic Messages.
+anthropic = ["dep:jiff"]
+# Google Gemini (AI Studio).
+gemini = []
+# The Google Gemini Interactions API (`/interactions`), opt-in next to `generateContent`.
+gemini-interactions = ["gemini"]
+# Google Vertex AI: Gemini models with GCP credentials.
+vertex = ["gemini", "gcp-auth"]
+# AWS Bedrock: Converse, EventStream, embeddings and rerank.
+bedrock = ["aws-auth"]
+# AWS SigV4 signing and the AWS credential chain (env, profiles, SSO, STS, IMDS, containers,
+# credential_process).
+aws-auth = ["dep:jiff", "dep:quick-xml", "dep:zeroize", "tokio/process"]
+# GCP Application Default Credentials: user, service-account, federated (workload and
+# workforce identity) and impersonated credentials, and the metadata server.
+gcp-auth = ["dep:jiff", "dep:rustls-pki-types", "dep:zeroize", "tokio/process"]
+# The Azure Entra ID token source.
+azure-auth = ["dep:rustls", "dep:zeroize"]
+# Local runtimes: Ollama, LM Studio, llama.cpp and vLLM lifecycles and discovery.
+local = []
+# Provider batch APIs, the local batch spool, and the S3 and GCS blob stagers.
+batch = []
+# The Hugging Face hub cache scanner.
+hf-cache = []
+# VCR cassette record and replay.
+vcr = []
+# `TowerChatService`: the client as a `tower::Service`.
+tower = ["dep:tower"]
+
+[dependencies]
+connectllm-core = { version = "=0.1.0", path = "../connectllm-core" }
+async-stream.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+http.workspace = true
+httpdate.workspace = true
+jiff = { workspace = true, optional = true }
+percent-encoding.workspace = true
+quick-xml = { workspace = true, optional = true }
+regex.workspace = true
+reqwest = { workspace = true, default-features = false, features = ["json", "query", "rustls", "stream"] }
+rustls = { workspace = true, optional = true, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "sync", "time"] }
+tokio-util.workspace = true
+tower = { workspace = true, optional = true }
+tracing.workspace = true
+url.workspace = true
+zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+# Integration tests that need non-default features run only when those features are on;
+# `cargo test --all-features` runs every one.
+
+[[test]]
+name = "api_coverage"
+required-features = ["openai", "anthropic", "gemini", "local", "bedrock", "batch"]
+
+[[test]]
+name = "budget_and_chain"
+required-features = ["vcr"]
+
+[[test]]
+name = "hf_cache_and_token_count"
+required-features = ["openai", "anthropic", "gemini", "local", "vertex", "hf-cache"]
+
+[[test]]
+name = "live_smoke"
+required-features = ["openai", "anthropic", "gemini", "local", "bedrock", "vertex"]
+
+[[test]]
+name = "local_batch_spool"
+required-features = ["batch"]
+
+[[test]]
+name = "model_discovery"
+required-features = ["openai", "anthropic", "gemini", "local", "bedrock", "vertex"]
+
+[[test]]
+name = "pipeline_and_security"
+required-features = ["gcp-auth", "vcr"]
+
+[[test]]
+name = "vcr_recording"
+required-features = ["vcr"]
+
+[lints]
+workspace = true

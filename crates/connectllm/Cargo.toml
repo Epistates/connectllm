@@ -1,0 +1,63 @@
+[package]
+name = "connectllm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/connectllm"
+description = "One Rust client for hosted and local LLMs: OpenAI, Anthropic, Gemini, Vertex AI, Bedrock and local runtimes behind one request model."
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+# Each feature turns on the `connectllm-engine` feature of the same name; see its manifest.
+[features]
+default = ["openai", "anthropic", "gemini", "local"]
+openai = ["connectllm-engine/openai"]
+anthropic = ["connectllm-engine/anthropic"]
+gemini = ["connectllm-engine/gemini"]
+gemini-interactions = ["connectllm-engine/gemini-interactions"]
+vertex = ["connectllm-engine/vertex"]
+bedrock = ["connectllm-engine/bedrock"]
+aws-auth = ["connectllm-engine/aws-auth"]
+gcp-auth = ["connectllm-engine/gcp-auth"]
+azure-auth = ["connectllm-engine/azure-auth"]
+local = ["connectllm-engine/local"]
+batch = ["connectllm-engine/batch"]
+hf-cache = ["connectllm-engine/hf-cache"]
+vcr = ["connectllm-engine/vcr"]
+tower = ["connectllm-engine/tower"]
+
+[dependencies]
+connectllm-core = { version = "=0.1.0", path = "../connectllm-core" }
+connectllm-engine = { version = "=0.1.0", path = "../connectllm-engine", default-features = false }
+
+[dev-dependencies]
+rusqlite = { workspace = true, features = ["bundled"] }
+serde_json.workspace = true
+futures-util.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[[example]]
+name = "lmstudio_demo"
+required-features = ["openai", "anthropic", "local"]
+
+[[example]]
+name = "local_models"
+required-features = ["local"]
+
+[[example]]
+name = "sdk_chat"
+required-features = ["openai", "local"]
+
+[[example]]
+name = "sdk_stream"
+required-features = ["openai", "local"]
+
+[lints]
+workspace = true

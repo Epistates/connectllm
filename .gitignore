@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+.DS_Store
+.env
+.env.*
+.strategy/
+.connectllm/
+.claude/
+
+.worktrees/

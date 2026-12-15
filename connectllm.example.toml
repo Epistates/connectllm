@@ -1,0 +1,194 @@
+# ConnectLLM Gateway Example Configuration
+# Usage:
+#   connectllm serve --config connectllm.example.toml
+#
+# Generate hashed virtual keys with:
+#   connectllm keygen --id app-prod
+
+# Without [[virtual_keys]] the gateway refuses to bind a non-loopback address, answers only
+# loopback Host values, and requires `Content-Type: application/json` on POSTs.
+bind = "127.0.0.1:8080"
+ledger_path = ".connectllm/ledger.db" # one gateway per ledger: locked via `<ledger_path>.lock`
+
+# HMAC-SHA256 key for the ledger chain (hex, at least 32 bytes). CONNECTLLM_LEDGER_KEY takes
+# precedence. Without either, a key is generated at `<ledger_path>.key`; keep it somewhere else
+# (a secrets manager, another volume) if the ledger must be tamper-evident.
+# ledger_key_path = "/run/secrets/connectllm-ledger.key"
+
+# Pre-egress PII & secret routing policy:
+# "disabled" | "pin_to_local_only" | "pin_to_local_or_zdr" | "block"
+pii_policy = "pin_to_local_or_zdr"
+
+# Automatically forced true when any [[virtual_keys]] are configured.
+require_auth = false
+enable_passthrough = true
+require_native_chat = false # set true to reject chat requests that need translation
+
+# Server limits.
+max_body_bytes = 8388608          # 8 MiB request bodies
+body_read_timeout_secs = 30       # time to receive the body after the headers
+header_read_timeout_secs = 15     # time to receive request headers (also idle keep-alive)
+request_timeout_secs = 300        # time to the response head (streams: until the first byte)
+max_concurrent_requests = 256     # streams count until they end; excess gets 503
+max_connections = 1024
+response_write_timeout_secs = 120 # a client that stops reading is disconnected (stream billed as 499)
+# shutdown_drain_secs = 300       # in-flight time after SIGTERM before calls are cancelled and
+#                                 # settled; defaults to request_timeout_secs
+
+# Upstream transport for every endpoint, Bedrock and Vertex included.
+# upstream_proxy_url = "http://proxy.internal:3128"
+# upstream_ca_path = "/etc/ssl/internal-ca.pem"
+upstream_connect_timeout_secs = 10
+upstream_timeout_secs = 120
+
+# GET /metrics needs an admin key or this bearer token (SHA-256 hex) when keys are configured.
+# metrics_token_sha256 = "..."
+
+# /v1/models?live=true refreshes upstream listings at most this often.
+live_models_min_interval_secs = 10
+
+# Price for models missing from the catalog. Without it, keys with a budget get 403 for
+# unpriced remote models.
+# fallback_pricing = { input_micros_per_1m = 5000000, output_micros_per_1m = 25000000 }
+
+# anthropic-beta values forwarded on pass-through. Empty (the default) forwards none, because
+# betas can switch on paid features the cost model doesn't price.
+# anthropic_beta_allowlist = ["interleaved-thinking-2025-05-14"]
+
+# Optional Ed25519-signed model catalog override:
+# catalog_path = "catalog.signed.json"
+# catalog_pubkey_path = "catalog.pub"
+
+# Optional default pinned endpoint when callers do not send x-connectllm-endpoint:
+# default_endpoint = "ollama"
+
+# Optional EWMA routing telemetry snapshot (restored on start, saved on graceful shutdown):
+# ewma_state_path = ".connectllm/ewma.json"
+
+# Optional non-blocking OTLP/HTTP JSON trace exporter (GenAI semantic attributes):
+# otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+# otlp_allowed_hosts = ["127.0.0.1"]
+
+[[endpoints]]
+id = "ollama"
+protocol = "ollama_native"
+base_url = "http://127.0.0.1:11434"
+allowed_hosts = ["127.0.0.1", "localhost"]
+local = true
+zdr = true  # explicit retention assertion for this deployment
+billable = false # independent of local and zdr, defaults to charging remote endpoints
+
+# [[endpoints]]
+# id = "llamacpp"
+# protocol = "llamacpp_native"
+# base_url = "http://127.0.0.1:8081"
+# allowed_hosts = ["127.0.0.1", "localhost"]
+# local = true
+# zdr = true
+
+# [[endpoints]]
+# id = "vllm"
+# protocol = "vllm_native"
+# base_url = "http://127.0.0.1:8000"
+# allowed_hosts = ["127.0.0.1", "localhost"]
+# local = true
+# zdr = true
+
+# [[endpoints]]
+# id = "openai"
+# protocol = "open_responses"
+# base_url = "https://api.openai.com/v1"
+# auth_env = "OPENAI_API_KEY"
+# allowed_hosts = ["api.openai.com"]
+# zdr = false
+
+# [[endpoints]]
+# id = "internal-llm"
+# protocol = "openai_chat"
+# base_url = "https://llm.internal.example/v1"
+# auth_env = "INTERNAL_LLM_KEY"
+# # gen_ai.provider.name in traces; defaults to the well-known value for the host
+# # (x_ai, deepseek, groq, azure.ai.openai, ...) or `openai`.
+# otel_provider_name = "internal"
+
+# [[endpoints]]
+# id = "anthropic"
+# protocol = "anthropic_messages"
+# base_url = "https://api.anthropic.com"
+# auth_env = "ANTHROPIC_API_KEY"
+# auth_header = "x-api-key"
+# allowed_hosts = ["api.anthropic.com"]
+# zdr = false
+
+# [[endpoints]]
+# id = "gemini"
+# # The Gemini Interactions API; `gemini_generate` with a `/v1beta` base URL is the
+# # generateContent API. Interactions are not stored unless a request asks for it.
+# protocol = "gemini_interactions"
+# base_url = "https://generativelanguage.googleapis.com/v1"
+# auth_env = "GEMINI_API_KEY"
+# auth_header = "x-goog-api-key"
+# zdr = false
+
+# [[endpoints]]
+# id = "bedrock"
+# protocol = "bedrock_converse"
+# region = "us-east-1"
+# # Optional AWS CLI / SSO profile from ~/.aws/config & ~/.aws/credentials:
+# # aws_profile = "prod-sso"
+# # aws_use_imds = false
+# # aws_allow_credential_process = false
+# # Optional Bedrock API key bearer token env var (uses SigV4 if omitted):
+# # auth_env = "AWS_BEARER_TOKEN_BEDROCK"
+# # Optional custom VPC PrivateLink / GovCloud / China endpoints:
+# # base_url = "https://bedrock-runtime.us-east-1.amazonaws.com"
+# # control_base_url = "https://bedrock.us-east-1.amazonaws.com"
+# # agent_runtime_base_url = "https://bedrock-agent-runtime.us-east-1.amazonaws.com"
+# # allowed_hosts = ["bedrock-runtime.us-east-1.amazonaws.com", "bedrock.us-east-1.amazonaws.com", "bedrock-agent-runtime.us-east-1.amazonaws.com"]
+# # Optional IAM service role ARN for Bedrock Batch jobs:
+# # role_arn = "arn:aws:iam::123456789012:role/BedrockBatchRole"
+# zdr = false # opt in only after reviewing retention, logging and staging
+
+# [[endpoints]]
+# id = "vertex"
+# protocol = "vertex_generate"
+# project = "my-gcp-project"
+# location = "us-central1" # "global" -> https://aiplatform.googleapis.com; "us"/"eu" -> https://aiplatform.{us,eu}.rep.googleapis.com
+# # gcp_use_metadata = false
+# # base_url = "https://us-central1-aiplatform.googleapis.com"
+# # allowed_hosts = ["us-central1-aiplatform.googleapis.com"]
+# zdr = false # opt in only after reviewing retention, logging and staging
+
+# [[endpoints]]
+# id = "azure"
+# protocol = "azure_openai"
+# base_url = "https://my-resource.openai.azure.com" # or https://my-resource.services.ai.azure.com
+# # The v1 API (/openai/v1, Responses for chat). Without `deployment`, each request's model
+# # names the deployment; with it, every request goes to that deployment.
+# deployment = "gpt-6-luna"
+# # chat_api = "chat_completions" # for Foundry deployments without the Responses API
+# # api_version = "2024-10-21"    # legacy /openai/deployments API instead (needs `deployment`)
+# auth_env = "AZURE_OPENAI_API_KEY"
+# auth_header = "api-key"
+# allowed_hosts = ["my-resource.openai.azure.com"]
+# zdr = true
+
+# [[endpoints]]
+# id = "rerank"
+# protocol = "rerank"
+# base_url = "https://api.cohere.com/v2"
+# rerank_path = "/rerank"
+# auth_env = "COHERE_API_KEY"
+# allowed_hosts = ["api.cohere.com"]
+# zdr = false
+
+# [[virtual_keys]]
+# id = "admin-dev"
+# key_sha256 = "replace_with_output_of_connectllm_keygen"
+# is_admin = true
+# max_budget_microdollars = 10000000
+# rpm_limit = 120
+# tpm_limit = 500000      # output reservations are capped at this; larger inputs get 400
+# max_concurrent = 16     # calls in flight for this key; excess gets 429 with Retry-After
+# require_zdr = false
+# require_local = false

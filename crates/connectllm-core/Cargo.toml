@@ -1,0 +1,29 @@
+[package]
+name = "connectllm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories = ["api-bindings", "data-structures"]
+documentation = "https://docs.rs/connectllm-core"
+description = "Zero-HTTP core IR, error taxonomy, capabilities, and object-safe traits for ConnectLLM."
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+http.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio-util.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

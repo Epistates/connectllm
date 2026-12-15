@@ -1,0 +1,33 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_01","model":"gpt-5.4-mini"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_01","type":"reasoning"}}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_01","delta":"Checking input."}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"rs_01","type":"reasoning","encrypted_content":"enc_abc_123"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_01","type":"message"}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_01","delta":"Result "}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_01","delta":"ready"}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":2,"item":{"id":"fc_01","type":"function_call","call_id":"call_99","name":"score_row"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_01","delta":"{\"score\":5}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"fc_01","type":"function_call"}}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_01","status":"completed","usage":{"input_tokens":120,"output_tokens":35,"input_tokens_details":{"cached_tokens":64},"output_tokens_details":{"reasoning_tokens":15}}}}
+
