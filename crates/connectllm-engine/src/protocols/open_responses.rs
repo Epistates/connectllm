@@ -1306,7 +1306,9 @@ impl OpenResponsesStreamDecoder {
         let mut out = Vec::new();
         self.decode_frames(tail.into_iter().collect(), &mut out);
         if !self.meta.is_finished() {
-            let err = self.meta.truncated("`response.completed`");
+            let err = self
+                .meta
+                .truncated("`response.completed`", &Usage::default());
             self.meta.fail(err, &mut out);
         }
         out

@@ -1319,6 +1319,11 @@ impl OpenAiChatStreamDecoder {
         out
     }
 
+    /// A transport error that cut the stream, carrying the usage seen so far.
+    pub(crate) fn interrupted(&self, err: LlmError) -> LlmError {
+        self.meta.interrupted(err, &self.usage)
+    }
+
     /// Ends the stream. `MessageEnd` is emitted only if `[DONE]` or a `finish_reason` was seen;
     /// otherwise the stream was cut off and an error is returned instead.
     pub(crate) fn finish(&mut self) -> Vec<Result<StreamEvent, LlmError>> {
@@ -1331,7 +1336,9 @@ impl OpenAiChatStreamDecoder {
         if self.finish_reason.is_some() {
             self.emit_end(&mut out);
         } else {
-            let err = self.meta.truncated("`[DONE]` or a `finish_reason`");
+            let err = self
+                .meta
+                .truncated("`[DONE]` or a `finish_reason`", &self.usage);
             self.meta.fail(err, &mut out);
         }
         out
@@ -1659,7 +1666,7 @@ impl ChatModel for OpenAiChatAdapter {
                             }
                         }
                         Err(err) => {
-                            yield Err(err);
+                            yield Err(decoder.interrupted(err));
                             return;
                         }
                     }

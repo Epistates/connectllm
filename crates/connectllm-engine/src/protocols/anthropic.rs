@@ -1377,6 +1377,11 @@ impl AnthropicStreamDecoder {
         out
     }
 
+    /// A transport error that cut the stream, carrying the usage seen so far.
+    pub(crate) fn interrupted(&self, err: LlmError) -> LlmError {
+        self.meta.interrupted(err, &self.usage)
+    }
+
     /// Ends the stream; without a `message_stop` event the stream was cut off and an error is
     /// returned instead of `MessageEnd`.
     pub(crate) fn finish(&mut self) -> Vec<Result<StreamEvent, LlmError>> {
@@ -1384,7 +1389,7 @@ impl AnthropicStreamDecoder {
         let mut out = Vec::new();
         self.decode_frames(tail.into_iter().collect(), &mut out);
         if !self.meta.is_finished() {
-            let err = self.meta.truncated("`message_stop`");
+            let err = self.meta.truncated("`message_stop`", &self.usage);
             self.meta.fail(err, &mut out);
         }
         out
@@ -1798,7 +1803,7 @@ impl ChatModel for AnthropicAdapter {
                             }
                         }
                         Err(err) => {
-                            yield Err(err);
+                            yield Err(decoder.interrupted(err));
                             return;
                         }
                     }

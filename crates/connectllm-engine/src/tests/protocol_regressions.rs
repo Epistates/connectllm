@@ -1585,3 +1585,44 @@ fn minimal_effort_maps_to_each_providers_least_reasoning() {
         "LOW"
     );
 }
+
+fn seen_usage(err: &LlmError) -> Option<&connectllm_core::Usage> {
+    err.provenance().and_then(|p| p.usage.as_ref())
+}
+
+#[test]
+fn a_stream_cut_off_after_message_start_reports_the_usage_already_seen() {
+    let start = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":120,\"output_tokens\":3}}}\n\n";
+    let delta = b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+
+    // The server closes the stream cleanly before `message_stop`.
+    let mut dec = AnthropicStreamDecoder::new("a".into(), "claude".into(), None, Vec::new());
+    let mut events = dec.push_bytes(start);
+    events.extend(dec.push_bytes(delta));
+    events.extend(dec.finish());
+    let err = assert_terminal_error(&events);
+    let usage = seen_usage(err).expect("usage from message_start");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (120, 3));
+
+    // The connection drops: the transport's error carries the same usage.
+    let mut dec = AnthropicStreamDecoder::new("a".into(), "claude".into(), None, Vec::new());
+    dec.push_bytes(start);
+    let err = dec.interrupted(LlmError::transient("connection reset"));
+    assert_eq!(seen_usage(&err).map(|u| u.input_tokens), Some(120));
+
+    // Nothing was seen yet, so there is no usage to report.
+    let dec = AnthropicStreamDecoder::new("a".into(), "claude".into(), None, Vec::new());
+    assert!(seen_usage(&dec.interrupted(LlmError::transient("reset"))).is_none());
+}
+
+#[test]
+fn a_gemini_stream_cut_off_reports_the_usage_of_its_last_chunk() {
+    let chunk = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":40,\"candidatesTokenCount\":2}}\n\n";
+    let mut dec =
+        GeminiStreamDecoder::new("gemini".into(), "gemini-2.5-flash".into(), None, Vec::new());
+    let mut events = dec.push_bytes(chunk);
+    events.extend(dec.finish());
+    let err = assert_terminal_error(&events);
+    let usage = seen_usage(err).expect("usage from the chunk");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (40, 2));
+}

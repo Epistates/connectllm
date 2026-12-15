@@ -2087,6 +2087,11 @@ impl GeminiStreamDecoder {
         out
     }
 
+    /// A transport error that cut the stream, carrying the usage seen so far.
+    pub(crate) fn interrupted(&self, err: LlmError) -> LlmError {
+        self.meta.interrupted(err, &self.usage)
+    }
+
     /// Ends the stream. `MessageEnd` is emitted only if a candidate carried a `finishReason`;
     /// otherwise the stream was cut off and an error is returned instead.
     pub(crate) fn finish(&mut self) -> Vec<Result<StreamEvent, LlmError>> {
@@ -2112,7 +2117,9 @@ impl GeminiStreamDecoder {
                 }
             }
             None => {
-                let err = self.meta.truncated("a candidate `finishReason`");
+                let err = self
+                    .meta
+                    .truncated("a candidate `finishReason`", &self.usage);
                 self.meta.fail(err, &mut out);
             }
         }
@@ -2555,7 +2562,7 @@ impl ChatModel for GeminiAdapter {
                                 for item in decoder.take_pending() {
                                     yield item;
                                 }
-                                yield Err(err);
+                                yield Err(decoder.interrupted(err));
                                 return;
                             }
                             // A hop that stopped with CONTINUATION goes on in a follow-up
@@ -2608,7 +2615,7 @@ impl ChatModel for GeminiAdapter {
                             for item in decoder.take_pending() {
                                 yield item;
                             }
-                            yield Err(err);
+                            yield Err(decoder.interrupted(err));
                             return;
                         }
                     }

@@ -1452,7 +1452,7 @@ impl ChatModel for BedrockConverseAdapter {
                             }
                         }
                         Err(err) => {
-                            yield Err(err);
+                            yield Err(decoder.interrupted(err));
                             return;
                         }
                     }
@@ -2717,6 +2717,11 @@ impl BedrockConverseStreamDecoder {
         out
     }
 
+    /// A transport error that cut the stream, carrying the usage seen so far.
+    pub(crate) fn interrupted(&self, err: LlmError) -> LlmError {
+        self.meta.interrupted(err, &self.usage)
+    }
+
     /// Ends the stream. A cut-off EventStream frame or a stream that ended before
     /// `messageStop` yields an error instead of `MessageEnd`.
     pub(crate) fn finish(&mut self) -> Vec<Result<StreamEvent, LlmError>> {
@@ -2727,12 +2732,12 @@ impl BedrockConverseStreamDecoder {
         if !self.decoder.is_empty() {
             let err = self
                 .meta
-                .truncated("the last EventStream frame was complete");
+                .truncated("the last EventStream frame was complete", &self.usage);
             self.meta.fail(err, &mut out);
         } else if self.finish_reason.is_some() {
             self.emit_end(&mut out);
         } else {
-            let err = self.meta.truncated("`messageStop`");
+            let err = self.meta.truncated("`messageStop`", &self.usage);
             self.meta.fail(err, &mut out);
         }
         out

@@ -1186,6 +1186,11 @@ impl InteractionsStreamDecoder {
         self.late_warnings.push(warning);
     }
 
+    /// A transport error that cut the stream, carrying the usage seen so far.
+    pub(crate) fn interrupted(&self, err: LlmError) -> LlmError {
+        self.meta.interrupted(err, &self.usage())
+    }
+
     /// Ends the stream. A hop left waiting for a continuation the adapter did not make ends
     /// with [`FinishReason::Length`]; a stream without `interaction.completed` was cut off.
     pub(crate) fn finish(&mut self) -> Vec<Result<StreamEvent, LlmError>> {
@@ -1203,7 +1208,9 @@ impl InteractionsStreamDecoder {
             let usage = self.usage();
             self.end(FinishReason::Length, usage, None, &mut out);
         } else {
-            let err = self.meta.truncated("`interaction.completed`");
+            let err = self
+                .meta
+                .truncated("`interaction.completed`", &self.usage());
             self.meta.fail(err, &mut out);
         }
         out
@@ -1704,7 +1711,7 @@ impl ChatModel for GeminiInteractionsAdapter {
                                 }
                             }
                             Err(err) => {
-                                yield Err(err);
+                                yield Err(decoder.interrupted(err));
                                 return;
                             }
                         }
@@ -1750,7 +1757,7 @@ impl ChatModel for GeminiInteractionsAdapter {
                             decoder.begin_continuation();
                         }
                         Err(err) => {
-                            yield Err(err);
+                            yield Err(decoder.interrupted(err));
                             return;
                         }
                     }

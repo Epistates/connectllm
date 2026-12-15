@@ -699,15 +699,33 @@ impl StreamMeta {
         }
     }
 
-    /// The error to yield when the byte stream ends before the provider's terminal event.
-    pub(crate) fn truncated(&self, terminal: &str) -> LlmError {
-        LlmError::Transient {
-            message: format!(
-                "{} stream from {} ended before {terminal}; the response is incomplete",
-                self.protocol, self.endpoint_id
-            ),
-            provenance: self.provenance(),
+    /// The error to yield when the byte stream ends before the provider's terminal event. It
+    /// carries `usage`, the counts seen before the stream stopped, so they are not lost.
+    pub(crate) fn truncated(&self, terminal: &str, usage: &Usage) -> LlmError {
+        self.interrupted(
+            LlmError::Transient {
+                message: format!(
+                    "{} stream from {} ended before {terminal}; the response is incomplete",
+                    self.protocol, self.endpoint_id
+                ),
+                provenance: self.provenance(),
+            },
+            usage,
+        )
+    }
+
+    /// Attaches the `usage` seen so far to `err`, a failure that cut the stream short (the
+    /// transport dropping the connection, or the stream ending early), so that accounting and
+    /// budgets see the tokens the provider had already counted. Usage the error already
+    /// carries is kept; an error without provenance, or with no usage seen, is unchanged.
+    pub(crate) fn interrupted(&self, mut err: LlmError, usage: &Usage) -> LlmError {
+        if !usage.missing()
+            && let Some(provenance) = err.provenance_mut()
+            && provenance.usage.is_none()
+        {
+            provenance.usage = Some(usage.clone());
         }
+        err
     }
 
     /// Classifies a provider error object received mid-stream (see [`classify_stream_error`]).
