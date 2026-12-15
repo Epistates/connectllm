@@ -708,6 +708,52 @@ mod gcp {
         assert_eq!(token.expires_in, Some(Duration::from_secs(100)));
     }
 
+    #[tokio::test]
+    async fn a_rejected_static_access_token_falls_back_to_the_other_sources() {
+        let server = token_server();
+        let dir = TempDirGuard::new("gcp_static_token");
+        let adc = json!({
+            "type": "authorized_user", "client_id": "cid", "client_secret": "cs",
+            "refresh_token": "rt", "token_uri": format!("{}/token", server.base_url)
+        });
+        let env = |name: &str| (name == "GOOGLE_OAUTH_ACCESS_TOKEN").then(|| "static-token".into());
+        let src = source(&adc, &dir);
+        let first = src.fetch_with_env(false, &env).await.unwrap();
+        assert_eq!(first.token.expose_secret(), "static-token");
+        assert!(requests(&server).is_empty());
+
+        // Google answered 401: the signer forces a refresh, which uses the ADC file ...
+        let refreshed = src.fetch_with_env(true, &env).await.unwrap();
+        assert_eq!(refreshed.token.expose_secret(), "oauth-token");
+        // ... and later fetches no longer return the rejected static token.
+        let later = src.fetch_with_env(false, &env).await.unwrap();
+        assert_eq!(later.token.expose_secret(), "oauth-token");
+        // A new value in the variable is tried again.
+        let renewed =
+            |name: &str| (name == "GOOGLE_OAUTH_ACCESS_TOKEN").then(|| "new-token".into());
+        let token = src.fetch_with_env(false, &renewed).await.unwrap();
+        assert_eq!(token.token.expose_secret(), "new-token");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_static_access_token_with_no_other_source_says_so() {
+        let src = GcpAdcTokenSource::new(super::super::dummy_transport())
+            .with_adc_path("/nonexistent/adc.json");
+        let env = |name: &str| (name == "GOOGLE_OAUTH_ACCESS_TOKEN").then(|| "static-token".into());
+        let err = src.fetch_with_env(true, &env).await.unwrap_err();
+        assert!(matches!(err, LlmError::AuthExpired { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains("GOOGLE_OAUTH_ACCESS_TOKEN was rejected"),
+            "{message}"
+        );
+        assert!(
+            message.contains("GOOGLE_APPLICATION_CREDENTIALS"),
+            "{message}"
+        );
+        assert!(!message.contains("static-token"), "{message}");
+    }
+
     #[test]
     fn the_gcloud_file_follows_cloudsdk_config_and_the_platform() {
         let env = |name: &str| (name == "CLOUDSDK_CONFIG").then(|| "/cfg".to_string());

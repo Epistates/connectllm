@@ -182,8 +182,10 @@ fn non_blank(value: String) -> Option<String> {
 /// GCP Application Default Credentials: an access token for the `cloud-platform` scope.
 ///
 /// Each fetch tries, in order:
-/// 1. `GOOGLE_OAUTH_ACCESS_TOKEN`, when set and not blank and the caller is not forcing a
-///    refresh.
+/// 1. `GOOGLE_OAUTH_ACCESS_TOKEN`, when set and not blank and Google has not rejected that
+///    value. A refresh forced by a `401` sets the token aside, since a static token cannot
+///    be refreshed, and the sources below serve every later fetch until the variable
+///    changes. With none of them configured the error says the token was rejected.
 /// 2. The ADC JSON file: the path given to [`with_adc_path`](Self::with_adc_path), else
 ///    `GOOGLE_APPLICATION_CREDENTIALS`, else the gcloud file
 ///    (`$CLOUDSDK_CONFIG/application_default_credentials.json`, or under
@@ -234,6 +236,10 @@ pub struct GcpAdcTokenSource {
     /// rotated token lives here for the life of the source; a file with a new refresh token
     /// (after a fresh sign-in) starts over.
     rotated_refresh_tokens: Mutex<HashMap<[u8; 32], SecretString>>,
+    /// The SHA-256 of the `GOOGLE_OAUTH_ACCESS_TOKEN` value Google last rejected. A static
+    /// token cannot be refreshed, so once it is rejected the other credential sources serve
+    /// every fetch until the variable holds a different value.
+    rejected_env_token: Mutex<Option<[u8; 32]>>,
     /// Also allow loopback hosts for Google token endpoints, for tests with local fakes.
     pub(crate) loopback_endpoints: bool,
 }
@@ -250,6 +256,7 @@ impl GcpAdcTokenSource {
             adc_path: None,
             metadata_url: None,
             rotated_refresh_tokens: Mutex::new(HashMap::new()),
+            rejected_env_token: Mutex::new(None),
             loopback_endpoints: false,
         };
         if env_meta {
@@ -485,8 +492,24 @@ impl GcpAdcTokenSource {
         env: Env<'_>,
     ) -> Result<AccessToken, LlmError> {
         let quota_override = env("GOOGLE_CLOUD_QUOTA_PROJECT").and_then(non_blank);
-        if !force_refresh && let Some(tok) = env("GOOGLE_OAUTH_ACCESS_TOKEN").and_then(non_blank) {
-            return with_quota_project(AccessToken::new(tok), quota_override);
+        // A forced refresh means Google rejected the last token. A static environment token
+        // cannot be refreshed, so it is set aside until the variable changes and the other
+        // sources (ADC file, metadata server) take over.
+        let mut static_token_rejected = false;
+        if let Some(tok) = env("GOOGLE_OAUTH_ACCESS_TOKEN").and_then(non_blank) {
+            let digest = crate::crypto::sha256(tok.as_bytes());
+            let mut rejected = self
+                .rejected_env_token
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if force_refresh {
+                *rejected = Some(digest);
+            }
+            static_token_rejected = *rejected == Some(digest);
+            drop(rejected);
+            if !static_token_rejected {
+                return with_quota_project(AccessToken::new(tok), quota_override);
+            }
         }
 
         if let Some(bytes) = self.read_adc(env).await? {
@@ -523,6 +546,17 @@ impl GcpAdcTokenSource {
             return with_quota_project(parse_oauth_access_token(&resp)?, quota_override);
         }
 
+        if static_token_rejected {
+            return Err(LlmError::AuthExpired {
+                message: "GOOGLE_OAUTH_ACCESS_TOKEN was rejected (it has expired or been revoked) \
+                    and no other GCP credential source is configured; set a fresh token, \
+                    point GOOGLE_APPLICATION_CREDENTIALS at a credentials file, run \
+                    `gcloud auth application-default login`, or enable the metadata server \
+                    with CONNECTLLM_GCP_METADATA=1"
+                    .into(),
+                provenance: Box::new(ErrorProvenance::for_endpoint("gcp-adc")),
+            });
+        }
         Err(LlmError::AuthExpired {
             message: "no GCP access token, ADC credentials file or metadata server available"
                 .into(),
