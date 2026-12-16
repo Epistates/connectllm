@@ -5,6 +5,15 @@ All notable changes to ConnectLLM are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Gemini streams that send a thought signature on a later part with empty text, after text that
+  already carries a signature or after a tool call, no longer move the signature to the part
+  after it on replay. The part is kept as its own part, so the signature stays where Gemini put
+  it.
+
 ## [0.1.0] - 2026-12-14
 
 First release. All five crates share one version and depend on each other's exact version.

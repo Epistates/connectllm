@@ -2328,6 +2328,19 @@ impl GeminiStreamDecoder {
                 out.push(Ok(StreamEvent::ToolUseEnd { block_index: idx }));
             } else if let Some(t) = part.get("text").and_then(Value::as_str) {
                 if let Some(sig) = signature {
+                    if t.is_empty() && !self.text.is_some_and(|open| !open.signed) {
+                        // An empty part with its own signature and no unsigned text before it
+                        // to trail is a part of its own. Keep it whole, so replay does not
+                        // move the signature to the part after it.
+                        self.meta.mark_first_token();
+                        let idx = self.alloc_other_block();
+                        out.push(Ok(StreamEvent::OpaqueBlock {
+                            block_index: idx,
+                            provider: "gemini".into(),
+                            item: part.clone(),
+                        }));
+                        continue;
+                    }
                     self.sign_text(sig, out);
                 }
                 if t.is_empty() {

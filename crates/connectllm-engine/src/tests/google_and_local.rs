@@ -247,6 +247,49 @@ fn gemini_signatures_stay_on_their_parts_across_text_calls_and_code() {
     assert_eq!(replayed_parts(model, &unary), parts);
 }
 
+/// A signature on an empty text part that follows already signed text, or a call, is a part of
+/// its own. Replay keeps it there and does not move it to the part after it.
+#[test]
+fn gemini_streamed_empty_signed_part_stays_a_part_of_its_own() {
+    let model = "gemini-4-neon";
+    let chunks = [
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"A","thoughtSignature":"sig_1"}]}}]}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"sig_2"}]}}]}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"c1","name":"f","args":{}}}]}}]}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"sig_3"}]}}]}"#,
+        r#"{"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"After."}]}}]}"#,
+    ];
+    let streamed = decode_stream(model, &chunks);
+    let parts = replayed_parts(model, &streamed);
+    assert_eq!(
+        parts,
+        vec![
+            json!({"text": "A", "thoughtSignature": "sig_1"}),
+            json!({"text": "", "thoughtSignature": "sig_2"}),
+            json!({"functionCall": {"id": "c1", "name": "f", "args": {}}}),
+            json!({"text": "", "thoughtSignature": "sig_3"}),
+            json!({"text": "After."}),
+        ]
+    );
+
+    // The unary response with the same parts replays identically.
+    let unary_parts: Vec<Value> = chunks
+        .iter()
+        .flat_map(|c| {
+            serde_json::from_str::<Value>(c).unwrap()["candidates"][0]["content"]["parts"]
+                .as_array()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    let body = json!({"candidates": [{"finishReason": "STOP",
+        "content": {"role": "model", "parts": unary_parts}}]});
+    let unary = gemini()
+        .parse_response(model, body.to_string().as_bytes(), None, 0, Vec::new())
+        .unwrap();
+    assert_eq!(replayed_parts(model, &unary), parts);
+}
+
 // ---- Gemini thinking levels ----
 
 fn thinking_level(
