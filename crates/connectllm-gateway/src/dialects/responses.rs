@@ -272,6 +272,7 @@ fn input_item(
                     name,
                     input: args,
                     provider_item_id: str_field(item, "id"),
+                    extra: Default::default(),
                 }],
             );
         }
@@ -635,6 +636,7 @@ pub(super) fn render_open_responses(resp: &ChatResponse) -> Value {
                 name,
                 input,
                 provider_item_id,
+                ..
             } => function_call_item(
                 &function_call_id(provider_item_id.as_deref(), item_id("fc", &id, index)),
                 "completed",

@@ -36,6 +36,8 @@ mod api_coverage;
     feature = "batch"
 ))]
 mod aws_and_providers;
+#[cfg(feature = "anthropic")]
+mod citations;
 #[cfg(all(feature = "anthropic", feature = "bedrock"))]
 mod claude_rules;
 #[cfg(all(

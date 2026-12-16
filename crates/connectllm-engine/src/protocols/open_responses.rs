@@ -231,6 +231,7 @@ impl OpenResponsesAdapter {
                     ContentBlock::Text {
                         text,
                         cache_control,
+                        ..
                     } => {
                         // Assistant `output_text` parts take no breakpoint; the implicit one
                         // still caches the prefix.
@@ -276,6 +277,7 @@ impl OpenResponsesAdapter {
                         name,
                         input,
                         provider_item_id,
+                        ..
                     } => {
                         flush_message(&mut input_items, role_str, &mut msg_parts);
                         let mut fc = json!({
@@ -828,6 +830,7 @@ impl OpenResponsesAdapter {
                             name,
                             input,
                             provider_item_id: item_id,
+                            extra: Default::default(),
                         });
                     }
                     "compaction" => {
@@ -1386,6 +1389,7 @@ fn citation_event(block_index: usize, annotation: &Value) -> Option<StreamEvent>
         title,
         url,
         span,
+        citation: None,
     })
 }
 

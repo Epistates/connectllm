@@ -80,6 +80,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_response_bytes` and handed over as one chunk. A proxy can forward a 400 context-length
   error or a 429 unchanged. An error body over the limit still fails the call. Code that matched
   on the error from `send_raw_stream` must now check `status`.
+- `ContentBlock::Text` has two new fields, `citations` and `extra`, and `ContentBlock::ToolUse`
+  has a new field, `extra`. Code that builds either variant with a struct literal must add them
+  (`ContentBlock::text(..)` and `Default::default()`), and a pattern that names every field needs
+  `..`. `StreamEvent::Citation` has a new `citation` field and `StreamEvent` has a new variant,
+  `BlockExtra`. The serialized forms are unchanged when the fields are empty, and older JSON
+  without them still reads.
+
 ### Changed
 
 - The gateway's pass-through always forwards `anthropic-beta` values starting with
@@ -97,6 +104,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Anthropic text blocks that carry `citations` (web search, web fetch, search results, document
+  citations) lost them on decode, in the IR and on encode, and so did any other field the IR
+  does not model on a text block and `caller` on a `tool_use` block. Resending such an assistant
+  turn differs from what the API returned, which invalidates the thinking after it on models
+  with preserved thinking. They now survive every Anthropic path: unary and batch decode, stream
+  decode (`citations_delta`, and the fields on `content_block_start`), encode, and the gateway's
+  Anthropic ingress and egress (unary and streamed) in translation mode. New
+  `ContentBlock::Text::citations` (a `Vec<Citation>`, new `Citation` type in `connectllm-core`
+  with the wire object's `type`, `title`, `url`, `cited_text` and the rest in `extra`) and
+  `extra` fields on `Text` and `ToolUse` hold them; `StreamEvent::Citation::citation` carries
+  the whole citation and `StreamEvent::BlockExtra` the other fields of a streamed block, and
+  `StreamAccumulator` folds both into the response, so a streamed Anthropic response no longer
+  parks its citations in `raw.stream_events`. Only the protocol that issued a citation replays
+  it. A `citations` that is `null` or empty is kept as it came. OpenAI annotations and Gemini
+  grounding are still `StreamEvent::Citation` events only.
 - Gemini streams that send a thought signature on a later part with empty text, after text that
   already carries a signature or after a tool call, no longer move the signature to the part
   after it on replay. The part is kept as its own part, so the signature stays where Gemini put

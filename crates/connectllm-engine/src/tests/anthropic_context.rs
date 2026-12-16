@@ -634,6 +634,7 @@ fn what_a_declined_model_left_before_a_fallback_is_not_sent_back() {
                         name: "lookup".into(),
                         input: json!({}),
                         provider_item_id: None,
+                        extra: Default::default(),
                     },
                     ContentBlock::opaque("anthropic", fallback.clone()),
                     ContentBlock::text("The answer."),

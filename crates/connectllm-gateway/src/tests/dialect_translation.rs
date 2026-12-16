@@ -1037,3 +1037,110 @@ fn anthropic_thinking_blocks_with_empty_text_render_with_their_signature_in_orde
         .collect();
     assert_eq!(signatures, ["sig-empty", "sig-empty"]);
 }
+
+fn cited_assistant_content() -> Value {
+    json!([
+        {"type": "text", "text": "Serde is a framework", "citations": [
+            {"type": "web_search_result_location", "url": "https://docs.rs/serde",
+             "title": "serde", "encrypted_index": "Eo8B", "cited_text": "Serde"}]},
+        {"type": "text", "text": "No citations.", "citations": null},
+        {"type": "text", "text": "Extra.", "future_field": {"k": true}},
+        {"type": "tool_use", "id": "toolu_1", "name": "run", "input": {"a": 1},
+         "caller": {"type": "code_execution_20250825", "tool_id": "srvtoolu_9"}}
+    ])
+}
+
+#[test]
+fn anthropic_ingress_and_egress_keep_citations_and_unmodelled_fields() {
+    let parsed = anthropic_messages_value(&json!({
+        "model": "m", "max_tokens": 10,
+        "messages": [
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": cited_assistant_content()}
+        ]
+    }))
+    .unwrap();
+    let assistant = parsed.request.messages[1].clone();
+    // Egress renders what ingress read: the client's own turn comes back unchanged.
+    let response = ChatResponse::new(assistant, FinishReason::ToolCalls);
+    let rendered = render_response(IngressDialect::AnthropicMessages, &response);
+    assert_eq!(rendered["content"], cited_assistant_content());
+}
+
+#[test]
+fn anthropic_stream_egress_sends_citations_and_block_fields() {
+    let citation = json!({"type": "char_location", "cited_text": "x", "document_index": 0,
+                          "document_title": null, "start_char_index": 0, "end_char_index": 1});
+    let events = vec![
+        StreamEvent::MessageStart {
+            endpoint: "e".into(),
+            model: "m".into(),
+            provider_request_id: None,
+        },
+        StreamEvent::BlockExtra {
+            block_index: 0,
+            extra: json!({"future_field": 1}).as_object().unwrap().clone(),
+        },
+        StreamEvent::TextDelta {
+            block_index: 0,
+            text: "x".into(),
+            logprob: None,
+        },
+        StreamEvent::Citation {
+            block_index: 0,
+            title: None,
+            url: None,
+            span: Some((0, 1)),
+            citation: connectllm_core::Citation::from_wire("anthropic", &citation),
+        },
+        // Another protocol's citation has no place on this wire.
+        StreamEvent::Citation {
+            block_index: 0,
+            title: None,
+            url: Some("https://x.test".into()),
+            span: None,
+            citation: Some(connectllm_core::Citation::new(
+                "open_responses",
+                "url_citation",
+            )),
+        },
+        StreamEvent::BlockExtra {
+            block_index: 1,
+            extra: json!({"caller": {"type": "direct"}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+        StreamEvent::ToolUseStart {
+            block_index: 1,
+            id: "toolu_1".into(),
+            name: "run".into(),
+            provider_item_id: None,
+        },
+        StreamEvent::ToolUseInputDelta {
+            block_index: 1,
+            partial_json: "{}".into(),
+        },
+        StreamEvent::ToolUseEnd { block_index: 1 },
+        StreamEvent::MessageEnd {
+            finish_reason: FinishReason::ToolCalls,
+            usage: Usage::default(),
+            meta: ResponseMeta::default(),
+        },
+    ];
+    let frames = frames(IngressDialect::AnthropicMessages, &events);
+    let starts: Vec<&Value> = frames
+        .iter()
+        .filter(|(name, _)| name.as_deref() == Some("content_block_start"))
+        .map(|(_, v)| &v["content_block"])
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["future_field"], 1);
+    assert_eq!(starts[1]["caller"], json!({"type": "direct"}));
+    let cited: Vec<&Value> = frames
+        .iter()
+        .filter(|(_, v)| v["delta"]["type"] == "citations_delta")
+        .map(|(_, v)| &v["delta"]["citation"])
+        .collect();
+    assert_eq!(cited, [&citation]);
+}

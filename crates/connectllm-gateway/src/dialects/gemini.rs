@@ -186,6 +186,7 @@ pub(crate) fn gemini_generate_value(
                     name,
                     input: fc.get("args").cloned().unwrap_or(json!({})),
                     provider_item_id: None,
+                    extra: Default::default(),
                 });
             } else if let Some(fr) = p.get("functionResponse") {
                 let name = fr.get("name").and_then(Value::as_str).unwrap_or_default();

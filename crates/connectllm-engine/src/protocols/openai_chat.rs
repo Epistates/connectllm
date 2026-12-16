@@ -310,6 +310,7 @@ impl OpenAiChatAdapter {
                     ContentBlock::Text {
                         text,
                         cache_control,
+                        ..
                     } => {
                         let mut part = json!({ "type": "text", "text": text });
                         if let Some(bp) = breakpoint_of(cache_control) {
@@ -685,6 +686,7 @@ impl OpenAiChatAdapter {
                     name,
                     input,
                     provider_item_id: None,
+                    extra: Default::default(),
                 });
             }
         }

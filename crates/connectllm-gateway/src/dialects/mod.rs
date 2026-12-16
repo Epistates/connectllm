@@ -208,6 +208,8 @@ pub(super) fn drop_opaque(provider: &str, dialect: IngressDialect) {
 
 /// A tool call whose arguments are complete.
 pub(super) struct BufferedTool {
+    /// The call's `block_index` in the engine's stream.
+    pub source: usize,
     pub id: String,
     pub name: String,
     /// The arguments, always a JSON object.
@@ -301,6 +303,7 @@ impl ToolBuffer {
                         return None;
                     }
                     done.push(BufferedTool {
+                        source: tool.source,
                         id: tool.id,
                         name: tool.name,
                         args,

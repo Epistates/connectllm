@@ -15,11 +15,12 @@ use crate::time::parse_rfc3339_epoch_secs;
 use crate::transport::{HttpTransport, RawHttpEndpoint, extract_request_id, forward_raw_transport};
 use connectllm_core::{
     AuthSigner, BoxFuture, BoxStream, BuiltinTool, CacheControl, CacheTtl, CallContext,
-    CapabilityLevel, ChatModel, ChatRequest, ChatResponse, ClearAt, ContentBlock, DiscoveredModel,
-    ErrorProvenance, FinishReason, InputTransformation, LlmError, MediaKind, MediaSource, Message,
-    ModelCapabilities, ModelDiscovery, OpaqueToken, RawHttpRequest, ReasoningBlock, ResponseMeta,
-    Role, StreamEvent, TokenCountInput, TokenCountModel, TokenCountRequest, TokenCountResponse,
-    ToolChoice, ToolResultContent, Usage, UsageIteration, WireProtocol,
+    CapabilityLevel, ChatModel, ChatRequest, ChatResponse, Citation, ClearAt, ContentBlock,
+    DiscoveredModel, ErrorProvenance, FinishReason, InputTransformation, LlmError, MediaKind,
+    MediaSource, Message, ModelCapabilities, ModelDiscovery, OpaqueToken, RawHttpRequest,
+    ReasoningBlock, ResponseMeta, Role, StreamEvent, TokenCountInput, TokenCountModel,
+    TokenCountRequest, TokenCountResponse, ToolChoice, ToolResultContent, Usage, UsageIteration,
+    WireProtocol,
 };
 use futures_util::StreamExt;
 use http::Method;
@@ -350,6 +351,7 @@ impl AnthropicAdapter {
                         if let ContentBlock::Text {
                             text,
                             cache_control,
+                            ..
                         } = block
                         {
                             let mut obj = json!({ "type": "text", "text": text });
@@ -372,8 +374,20 @@ impl AnthropicAdapter {
                             ContentBlock::Text {
                                 text,
                                 cache_control,
+                                citations,
+                                extra,
                             } => {
-                                let mut obj = json!({ "type": "text", "text": text });
+                                // Whatever the API returned beside the text goes back with it:
+                                // an assistant turn that differs from the response invalidates
+                                // the thinking after it on models with preserved thinking.
+                                let mut obj = extra.clone();
+                                obj.insert("type".into(), json!("text"));
+                                obj.insert("text".into(), json!(text));
+                                let cited = Citation::list_to_wire("anthropic", citations);
+                                if !cited.is_empty() {
+                                    obj.insert("citations".into(), Value::Array(cited));
+                                }
+                                let mut obj = Value::Object(obj);
                                 if let Some(cc) = cache_control {
                                     obj["cache_control"] = encode_cache_control(cc);
                                 }
@@ -400,14 +414,19 @@ impl AnthropicAdapter {
                                 }
                             }
                             ContentBlock::ToolUse {
-                                id, name, input, ..
+                                id,
+                                name,
+                                input,
+                                extra,
+                                ..
                             } => {
-                                content_arr.push(json!({
-                                    "type": "tool_use",
-                                    "id": id,
-                                    "name": name,
-                                    "input": input,
-                                }));
+                                // `caller` and any other field the API returned beside the call.
+                                let mut obj = extra.clone();
+                                obj.insert("type".into(), json!("tool_use"));
+                                obj.insert("id".into(), json!(id));
+                                obj.insert("name".into(), json!(name));
+                                obj.insert("input".into(), input.clone());
+                                content_arr.push(Value::Object(obj));
                             }
                             ContentBlock::ToolResult {
                                 tool_use_id,
@@ -875,7 +894,24 @@ impl AnthropicAdapter {
                 match item.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         if let Some(t) = item.get("text").and_then(Value::as_str) {
-                            blocks.push(ContentBlock::text(t));
+                            let mut extra =
+                                ContentBlock::extra_from_wire(item, &["type", "text", "citations"]);
+                            let citations = item
+                                .get("citations")
+                                .map(|c| Citation::list_from_wire("anthropic", c))
+                                .unwrap_or_default();
+                            // A `citations` that is null or empty is kept as it came.
+                            if citations.is_empty()
+                                && let Some(c) = item.get("citations")
+                            {
+                                extra.insert("citations".into(), c.clone());
+                            }
+                            blocks.push(ContentBlock::Text {
+                                text: t.to_string(),
+                                cache_control: None,
+                                citations,
+                                extra,
+                            });
                         }
                     }
                     Some("thinking") => {
@@ -929,6 +965,10 @@ impl AnthropicAdapter {
                                 name,
                                 input,
                                 provider_item_id: None,
+                                extra: ContentBlock::extra_from_wire(
+                                    item,
+                                    &["type", "id", "name", "input"],
+                                ),
                             });
                         }
                     }
@@ -1011,6 +1051,7 @@ impl AnthropicAdapter {
             let ContentBlock::Text {
                 text,
                 cache_control,
+                ..
             } = block
             else {
                 continue;
@@ -1570,6 +1611,16 @@ impl AnthropicStreamDecoder {
                                         .insert(idx, "emulated_tool_use".to_string());
                                 } else {
                                     self.block_types.insert(idx, ctype.to_string());
+                                    let extra = ContentBlock::extra_from_wire(
+                                        cb,
+                                        &["type", "id", "name", "input"],
+                                    );
+                                    if !extra.is_empty() {
+                                        out.push(Ok(StreamEvent::BlockExtra {
+                                            block_index: idx,
+                                            extra,
+                                        }));
+                                    }
                                     out.push(Ok(StreamEvent::ToolUseStart {
                                         block_index: idx,
                                         id,
@@ -1590,6 +1641,20 @@ impl AnthropicStreamDecoder {
                             }
                             "text" | "thinking" => {
                                 self.block_types.insert(idx, ctype.to_string());
+                                if ctype == "text" {
+                                    // `citations` starts as an empty list and arrives as
+                                    // `citations_delta`s, so it is not an extra here.
+                                    let extra = ContentBlock::extra_from_wire(
+                                        cb,
+                                        &["type", "text", "citations"],
+                                    );
+                                    if !extra.is_empty() {
+                                        out.push(Ok(StreamEvent::BlockExtra {
+                                            block_index: idx,
+                                            extra,
+                                        }));
+                                    }
+                                }
                             }
                             // Server tool calls and results, MCP blocks and anything newer:
                             // never client tool events, which would make a caller run them.
@@ -1799,6 +1864,7 @@ fn citation_event(block_index: usize, citation: &Value) -> StreamEvent {
         title: text("title").or_else(|| text("document_title")),
         url: text("url"),
         span: index("start_char_index").zip(index("end_char_index")),
+        citation: Citation::from_wire("anthropic", citation),
     }
 }
 

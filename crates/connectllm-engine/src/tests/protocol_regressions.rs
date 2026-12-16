@@ -678,6 +678,7 @@ fn gemini_function_response_name_comes_from_the_nearest_earlier_call() {
                 name: name.into(),
                 input: json!({}),
                 provider_item_id: None,
+                extra: Default::default(),
             }],
         )
     };
@@ -910,6 +911,7 @@ fn chat_and_responses_replay_unparseable_tool_arguments_verbatim() {
                 name: "weather".into(),
                 input: Value::String(truncated.into()),
                 provider_item_id: None,
+                extra: Default::default(),
             }],
         )],
     );

@@ -90,6 +90,7 @@ pub(crate) fn openai_chat_value(val: &Value) -> Result<ParsedIngressRequest, Str
                     name,
                     input,
                     provider_item_id: None,
+                    extra: Default::default(),
                 });
             }
         }

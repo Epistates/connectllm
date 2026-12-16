@@ -573,6 +573,7 @@ fn provider_count_tokens_request_and_response_conformance() {
                     name: "fn_a".into(),
                     input: json!({"x":1}),
                     provider_item_id: None,
+                    extra: Default::default(),
                 }],
             ),
             Message::tool_result("c1", "ok"),

@@ -266,6 +266,7 @@ fn cache_breakpoints_map_to_prompt_cache_breakpoint_on_current_openai_models() {
                     name: "f".into(),
                     input: json!({}),
                     provider_item_id: None,
+                    extra: Default::default(),
                 }],
             ),
             Message::new(
@@ -838,6 +839,7 @@ fn deepseek_history(with_tools: bool) -> ChatRequest {
                         name: "weather".into(),
                         input: json!({}),
                         provider_item_id: None,
+                        extra: Default::default(),
                     },
                 ],
             ),

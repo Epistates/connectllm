@@ -124,6 +124,7 @@ async fn pii_outside_text_blocks_is_caught() {
             name: "send".into(),
             input: serde_json::json!({"to": "alice@example.com"}),
             provider_item_id: None,
+            extra: Default::default(),
         }],
     );
     assert_blocked(ChatRequest::new("m", vec![Message::user("hi"), tool_call])).await;

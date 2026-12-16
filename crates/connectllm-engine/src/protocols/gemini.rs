@@ -1326,6 +1326,7 @@ impl GeminiAdapter {
                         name,
                         input: args,
                         provider_item_id: None,
+                        extra: Default::default(),
                     });
                 } else if let Some(text) = part.get("text").and_then(Value::as_str) {
                     if let Some(s) = sig {
@@ -2065,6 +2066,7 @@ impl GeminiStreamDecoder {
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     span,
+                    citation: None,
                 }));
             }
         }

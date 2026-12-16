@@ -337,6 +337,7 @@ impl BedrockConverseAdapter {
                         if let ContentBlock::Text {
                             text,
                             cache_control,
+                            ..
                         } = block
                         {
                             system_blocks.push(json!({ "text": text }));
@@ -358,6 +359,7 @@ impl BedrockConverseAdapter {
                             ContentBlock::Text {
                                 text,
                                 cache_control,
+                                ..
                             } => {
                                 content_blocks.push(json!({ "text": text }));
                                 if let Some(cc) = cache_control {
@@ -916,6 +918,7 @@ impl BedrockConverseAdapter {
                             name,
                             input,
                             provider_item_id: None,
+                            extra: Default::default(),
                         });
                     }
                 }

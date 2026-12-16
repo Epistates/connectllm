@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 /// Who wrote a [`Message`]. Serialized in snake_case.
@@ -255,6 +255,113 @@ pub enum ToolResultContent {
     },
 }
 
+/// A source reference attached to a span of generated text: a web result, a document passage
+/// or a search result.
+///
+/// Anthropic returns these in the `citations` of a text block (web search, web fetch, search
+/// results and document citations). They must go back exactly as received: models with
+/// preserved thinking invalidate the thinking after an assistant turn that differs from what
+/// the API returned. So the fields no one reads (`document_index`, `start_char_index`,
+/// `encrypted_index` and whatever Anthropic adds next) stay in [`extra`](Self::extra) and are
+/// written back verbatim. Only the protocol that issued a citation replays it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Citation {
+    /// The protocol that issued the citation: `anthropic` for the built-in adapters.
+    pub protocol: String,
+    /// The citation's `type` on the wire, such as `web_search_result_location`,
+    /// `char_location` or `search_result_location`.
+    pub kind: String,
+    /// The source's title, when the provider sends one as `title`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The source's URL, when the provider sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The passage cited, when the provider sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cited_text: Option<String>,
+    /// Every other field of the wire object, unchanged.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extra: Map<String, Value>,
+}
+
+impl Citation {
+    /// A citation of `kind` issued by `protocol`, with no other fields.
+    pub fn new(protocol: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            protocol: protocol.into(),
+            kind: kind.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Reads a provider's citation object. Fields that are strings land in the typed fields
+    /// and every other field, including a typed one that is not a string, in
+    /// [`extra`](Self::extra), so [`to_wire`](Self::to_wire) gives the object back unchanged.
+    /// `None` when `wire` is not an object.
+    pub fn from_wire(protocol: impl Into<String>, wire: &Value) -> Option<Self> {
+        fn take(fields: &mut Map<String, Value>, key: &str) -> Option<String> {
+            if !fields.get(key)?.is_string() {
+                return None;
+            }
+            match fields.remove(key) {
+                Some(Value::String(s)) => Some(s),
+                _ => None,
+            }
+        }
+        let mut fields = wire.as_object()?.clone();
+        let kind = take(&mut fields, "type").unwrap_or_default();
+        let title = take(&mut fields, "title");
+        let url = take(&mut fields, "url");
+        let cited_text = take(&mut fields, "cited_text");
+        Some(Self {
+            protocol: protocol.into(),
+            kind,
+            title,
+            url,
+            cited_text,
+            extra: fields,
+        })
+    }
+
+    /// The citations in a wire `citations` array. Anything that is not an object is skipped.
+    pub fn list_from_wire(protocol: &str, wire: &Value) -> Vec<Self> {
+        wire.as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|c| Self::from_wire(protocol, c))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The wire objects of the citations in `list` that `protocol` issued. A protocol replays
+    /// only its own citations.
+    pub fn list_to_wire(protocol: &str, list: &[Self]) -> Vec<Value> {
+        list.iter()
+            .filter(|c| c.protocol == protocol)
+            .map(Self::to_wire)
+            .collect()
+    }
+
+    /// The wire object: `type`, the typed fields that are set and [`extra`](Self::extra).
+    pub fn to_wire(&self) -> Value {
+        let mut obj = self.extra.clone();
+        obj.insert("type".into(), Value::String(self.kind.clone()));
+        for (key, value) in [
+            ("title", &self.title),
+            ("url", &self.url),
+            ("cited_text", &self.cited_text),
+        ] {
+            if let Some(v) = value {
+                obj.insert(key.into(), Value::String(v.clone()));
+            }
+        }
+        Value::Object(obj)
+    }
+}
+
 /// One ordered part of a [`Message`].
 ///
 /// Serialized as an object tagged by `type` in snake_case (`{"type": "text", "text": …}`).
@@ -270,6 +377,16 @@ pub enum ContentBlock {
         /// Cache breakpoint after this block, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
+        /// Sources the text cites, in order. Keep them: Anthropic expects an assistant turn
+        /// back exactly as it sent it. A protocol other than the one that issued a citation
+        /// drops it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        citations: Vec<Citation>,
+        /// Fields of the provider's text block that the IR does not model, unchanged, so a
+        /// field a provider adds later survives a round trip. The shape is the issuing
+        /// protocol's (today only the Anthropic adapters set it); other protocols ignore it.
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        extra: Map<String, Value>,
     },
     /// The model's reasoning. Keep it in history so it can be replayed.
     Reasoning(ReasoningBlock),
@@ -286,6 +403,11 @@ pub enum ContentBlock {
         /// Optional provider item id (e.g. OpenAI Responses `fc_*` item id vs call_id).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_item_id: Option<String>,
+        /// Fields of the provider's tool call block that the IR does not model, unchanged:
+        /// Anthropic's `caller` (programmatic tool calling) and anything it adds later. The
+        /// shape is the issuing protocol's; only the Anthropic adapters set and read it.
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        extra: Map<String, Value>,
     },
     /// The result of a tool call, sent back to the model.
     ToolResult {
@@ -343,6 +465,8 @@ impl ContentBlock {
         Self::Text {
             text: text.into(),
             cache_control: None,
+            citations: Vec::new(),
+            extra: Map::new(),
         }
     }
 
@@ -359,6 +483,32 @@ impl ContentBlock {
         Self::Text {
             text: text.into(),
             cache_control: Some(cache_control),
+            citations: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+
+    /// The fields of the wire block `wire` that are not in `known`: what to keep in the `extra`
+    /// of a [`Text`](Self::Text) or [`ToolUse`](Self::ToolUse) block so it replays unchanged.
+    /// Empty when `wire` is not an object.
+    pub fn extra_from_wire(wire: &Value, known: &[&str]) -> Map<String, Value> {
+        wire.as_object()
+            .map(|obj| {
+                obj.iter()
+                    .filter(|(key, _)| !known.contains(&key.as_str()))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A [`Text`](Self::Text) block citing `citations`.
+    pub fn text_with_citations(text: impl Into<String>, citations: Vec<Citation>) -> Self {
+        Self::Text {
+            text: text.into(),
+            cache_control: None,
+            citations,
+            extra: Map::new(),
         }
     }
 }

@@ -681,6 +681,7 @@ impl LmStudioLifecycle {
                             name,
                             input,
                             provider_item_id: server_label.map(|s| format!("mcp:{s}")),
+                            extra: Default::default(),
                         });
                         if let Some(tool_out) = item.get("output").filter(|v| !v.is_null()) {
                             let content = match tool_out {

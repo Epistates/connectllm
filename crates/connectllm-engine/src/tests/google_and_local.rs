@@ -385,6 +385,7 @@ fn call(id: &str, name: &str) -> ContentBlock {
         name: name.into(),
         input: json!({}),
         provider_item_id: None,
+        extra: Default::default(),
     }
 }
 

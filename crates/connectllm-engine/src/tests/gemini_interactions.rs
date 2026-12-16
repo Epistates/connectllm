@@ -51,6 +51,7 @@ fn call(id: &str, name: &str, input: Value) -> ContentBlock {
         name: name.into(),
         input,
         provider_item_id: None,
+        extra: Default::default(),
     }
 }
 

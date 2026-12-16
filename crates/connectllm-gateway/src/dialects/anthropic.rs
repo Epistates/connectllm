@@ -8,13 +8,14 @@ use super::{
     str_field,
 };
 use connectllm_core::{
-    BuiltinTool, ChatRequest, ChatResponse, ClearAt, CompactionRequest, ContentBlock, ContextEdit,
-    ContextTrigger, FallbackModel, FinishReason, InputTransformation, McpServerConfig, MediaKind,
-    MediaSource, Message, OpaqueToken, PrefixMismatchBehavior, ReasoningBlock, ReasoningConfig,
-    ReasoningEffort, RefusalFallbacks, ResponseMeta, Role, StreamEvent, ThinkingKeep, ToolChoice,
-    ToolDefinition, ToolResultContent, Usage,
+    BuiltinTool, ChatRequest, ChatResponse, Citation, ClearAt, CompactionRequest, ContentBlock,
+    ContextEdit, ContextTrigger, FallbackModel, FinishReason, InputTransformation, McpServerConfig,
+    MediaKind, MediaSource, Message, OpaqueToken, PrefixMismatchBehavior, ReasoningBlock,
+    ReasoningConfig, ReasoningEffort, RefusalFallbacks, ResponseMeta, Role, StreamEvent,
+    ThinkingKeep, ToolChoice, ToolDefinition, ToolResultContent, Usage,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 
 /// The protocol name of Anthropic opaque blocks and signatures.
 const PROTOCOL: &str = "anthropic";
@@ -43,6 +44,8 @@ pub(crate) fn anthropic_messages_value(val: &Value) -> Result<ParsedIngressReque
                 blocks.push(ContentBlock::Text {
                     text: required_str(item, "text", "system block")?.to_string(),
                     cache_control: parse_cache_control(item.get("cache_control")),
+                    citations: Vec::new(),
+                    extra: Default::default(),
                 });
             }
             if !blocks.is_empty() {
@@ -407,10 +410,30 @@ fn content_block(item: &Value) -> Result<ContentBlock, String> {
         .and_then(Value::as_str)
         .ok_or("content block is missing its `type`")?;
     Ok(match ty {
-        "text" => ContentBlock::Text {
-            text: required_str(item, "text", "text block")?.to_string(),
-            cache_control: parse_cache_control(item.get("cache_control")),
-        },
+        "text" => {
+            // Citations and any other field the client got from the API and sends back:
+            // an assistant turn that differs from the response invalidates the thinking
+            // after it on models with preserved thinking.
+            let mut extra = ContentBlock::extra_from_wire(
+                item,
+                &["type", "text", "citations", "cache_control"],
+            );
+            let citations = item
+                .get("citations")
+                .map(|c| Citation::list_from_wire(PROTOCOL, c))
+                .unwrap_or_default();
+            if citations.is_empty()
+                && let Some(c) = item.get("citations")
+            {
+                extra.insert("citations".into(), c.clone());
+            }
+            ContentBlock::Text {
+                text: required_str(item, "text", "text block")?.to_string(),
+                cache_control: parse_cache_control(item.get("cache_control")),
+                citations,
+                extra,
+            }
+        }
         "thinking" => ContentBlock::Reasoning(reasoning_block(item, "signature", false)),
         "redacted_thinking" => ContentBlock::Reasoning(reasoning_block(item, "data", true)),
         "tool_use" => ContentBlock::ToolUse {
@@ -418,6 +441,7 @@ fn content_block(item: &Value) -> Result<ContentBlock, String> {
             name: required_str(item, "name", "tool_use block")?.into(),
             input: item.get("input").cloned().unwrap_or(json!({})),
             provider_item_id: None,
+            extra: ContentBlock::extra_from_wire(item, &["type", "id", "name", "input"]),
         },
         "tool_result" => {
             let id = required_str(item, "tool_use_id", "tool_result block")?;
@@ -641,8 +665,26 @@ fn thinking_block(rb: &ReasoningBlock) -> Option<Value> {
     }))
 }
 
-fn tool_use_block(id: &str, name: &str, input: &Value) -> Value {
-    json!({"type": "tool_use", "id": id, "name": name, "input": input})
+/// A `tool_use` block: the call and the provider fields kept beside it (`caller`).
+fn tool_use_block(id: &str, name: &str, input: &Value, extra: &Map<String, Value>) -> Value {
+    let mut obj = extra.clone();
+    obj.insert("type".into(), json!("tool_use"));
+    obj.insert("id".into(), json!(id));
+    obj.insert("name".into(), json!(name));
+    obj.insert("input".into(), input.clone());
+    Value::Object(obj)
+}
+
+/// A `text` block: the text, its Anthropic citations and the provider fields kept beside it.
+fn text_block(text: &str, citations: &[Citation], extra: &Map<String, Value>) -> Value {
+    let mut obj = extra.clone();
+    obj.insert("type".into(), json!("text"));
+    obj.insert("text".into(), json!(text));
+    let cited = Citation::list_to_wire(PROTOCOL, citations);
+    if !cited.is_empty() {
+        obj.insert("citations".into(), Value::Array(cited));
+    }
+    Value::Object(obj)
 }
 
 pub(super) fn render_anthropic_messages(resp: &ChatResponse) -> Value {
@@ -650,12 +692,19 @@ pub(super) fn render_anthropic_messages(resp: &ChatResponse) -> Value {
     for block in &resp.message.content {
         match block {
             ContentBlock::Reasoning(rb) => content.extend(thinking_block(rb)),
-            ContentBlock::Text { text, .. } => {
-                content.push(json!({ "type": "text", "text": text }));
-            }
+            ContentBlock::Text {
+                text,
+                citations,
+                extra,
+                ..
+            } => content.push(text_block(text, citations, extra)),
             ContentBlock::ToolUse {
-                id, name, input, ..
-            } => content.push(tool_use_block(id, name, input)),
+                id,
+                name,
+                input,
+                extra,
+                ..
+            } => content.push(tool_use_block(id, name, input, extra)),
             ContentBlock::Opaque { provider, item } if provider == PROTOCOL => {
                 content.push(item.clone());
             }
@@ -809,6 +858,8 @@ pub(super) struct AnthropicSse {
     open: Option<OpenBlock>,
     next_index: u32,
     tools: ToolBuffer,
+    /// Provider fields for blocks that have not opened yet, by the engine's block index.
+    extras: HashMap<usize, Map<String, Value>>,
 }
 
 impl AnthropicSse {
@@ -819,6 +870,7 @@ impl AnthropicSse {
             open: None,
             next_index: 0,
             tools: ToolBuffer::default(),
+            extras: HashMap::new(),
         }
     }
 
@@ -882,7 +934,10 @@ impl AnthropicSse {
         }
         let start = match kind {
             BlockKind::Thinking => json!({"type": "thinking", "thinking": "", "signature": ""}),
-            BlockKind::Text => json!({"type": "text", "text": ""}),
+            BlockKind::Text => {
+                let extra = self.extras.remove(&source).unwrap_or_default();
+                text_block("", &[], &extra)
+            }
         };
         let index = self.open_block(start, frames);
         self.open = Some(OpenBlock {
@@ -911,7 +966,11 @@ impl AnthropicSse {
     }
 
     fn tool(&mut self, tool: BufferedTool, frames: &mut Vec<String>) {
-        let index = self.open_block(tool_use_block(&tool.id, &tool.name, &json!({})), frames);
+        let extra = self.extras.remove(&tool.source).unwrap_or_default();
+        let index = self.open_block(
+            tool_use_block(&tool.id, &tool.name, &json!({}), &extra),
+            frames,
+        );
         if !tool.raw_args.is_empty() {
             frames.push(Self::delta(
                 index,
@@ -988,6 +1047,23 @@ impl AnthropicSse {
                 frames.push(Self::delta(
                     index,
                     json!({"type": "text_delta", "text": text}),
+                ));
+            }
+            StreamEvent::BlockExtra { block_index, extra } => {
+                self.extras
+                    .entry(*block_index)
+                    .or_default()
+                    .extend(extra.clone());
+            }
+            StreamEvent::Citation {
+                block_index,
+                citation: Some(citation),
+                ..
+            } if citation.protocol == PROTOCOL => {
+                let index = self.streaming_block(BlockKind::Text, *block_index, &mut frames);
+                frames.push(Self::delta(
+                    index,
+                    json!({"type": "citations_delta", "citation": citation.to_wire()}),
                 ));
             }
             StreamEvent::OpaqueBlock { provider, item, .. } => {

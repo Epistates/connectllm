@@ -870,6 +870,7 @@ fn push_step_blocks(step: &Value, blocks: &mut Vec<ContentBlock>, saw_tool_call:
                 name: step["name"].as_str().unwrap_or("").to_string(),
                 input: step.get("arguments").cloned().unwrap_or_else(|| json!({})),
                 provider_item_id: None,
+                extra: Default::default(),
             });
         }
         "user_input" | "function_result" => {}
@@ -887,6 +888,7 @@ fn extend_blocks(blocks: &mut Vec<ContentBlock>, hop: Vec<ContentBlock>) {
                 ContentBlock::Text {
                     text: next,
                     cache_control: None,
+                    ..
                 },
             ) => text.push_str(&next),
             (_, first) => blocks.push(first),

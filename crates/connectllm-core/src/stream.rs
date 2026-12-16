@@ -1,9 +1,9 @@
 use crate::{
-    ChatResponse, ContentBlock, FinishReason, LlmError, Message, OpaqueToken, ReasoningBlock,
-    ResponseMeta, Role, TokenLogProb, Usage,
+    ChatResponse, Citation, ContentBlock, FinishReason, LlmError, Message, OpaqueToken,
+    ReasoningBlock, ResponseMeta, Role, TokenLogProb, Usage,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 // `MessageEnd` carries the full usage and response metadata once per stream; boxing it would
@@ -79,6 +79,17 @@ pub enum StreamEvent {
         url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         span: Option<(usize, usize)>,
+        /// The whole citation, when the protocol's citations are carried in the IR (Anthropic
+        /// `citations_delta`). [`StreamAccumulator`] adds it to the text block's `citations`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        citation: Option<Citation>,
+    },
+    /// Provider fields of the block at `block_index` that the IR does not model, sent once
+    /// when the block opens, before its deltas. [`StreamAccumulator`] puts them in the
+    /// `extra` of the text block or tool call at that index (Anthropic `caller`).
+    BlockExtra {
+        block_index: usize,
+        extra: Map<String, Value>,
     },
     UsageUpdate {
         usage: Usage,
@@ -148,6 +159,9 @@ impl PartialBlock {
 pub struct StreamAccumulator {
     blocks: BTreeMap<usize, Vec<PartialBlock>>,
     pending_tool_json: BTreeMap<usize, String>,
+    /// Citations and extra fields by block index, applied to the block when the response is built.
+    citations: BTreeMap<usize, Vec<Citation>>,
+    extras: BTreeMap<usize, Map<String, Value>>,
     auxiliary: Vec<StreamEvent>,
     logprobs: Vec<TokenLogProb>,
     usage: Usage,
@@ -313,6 +327,21 @@ impl StreamAccumulator {
                 }
             }
             StreamEvent::ToolUseEnd { .. } | StreamEvent::ReasoningStart { .. } => {}
+            StreamEvent::Citation {
+                block_index,
+                citation: Some(citation),
+                ..
+            } => self
+                .citations
+                .entry(*block_index)
+                .or_default()
+                .push(citation.clone()),
+            StreamEvent::BlockExtra { block_index, extra } => {
+                self.extras
+                    .entry(*block_index)
+                    .or_default()
+                    .extend(extra.clone());
+            }
             StreamEvent::BuiltInToolEvent { .. } | StreamEvent::Citation { .. } => {
                 self.auxiliary.push(event.clone())
             }
@@ -386,9 +415,27 @@ impl StreamAccumulator {
 
         let mut problem = None;
         let mut content = Vec::with_capacity(self.blocks.len());
-        for block in self.blocks.into_values().flatten() {
+        let mut citations = self.citations;
+        let mut extras = self.extras;
+        for (index, block) in self
+            .blocks
+            .into_iter()
+            .flat_map(|(index, slot)| slot.into_iter().map(move |block| (index, block)))
+        {
             match block {
-                PartialBlock::Text(text) => content.push(ContentBlock::text(text)),
+                PartialBlock::Text(text) => {
+                    let mut block = ContentBlock::text(text);
+                    if let ContentBlock::Text {
+                        citations: slot_citations,
+                        extra: slot_extra,
+                        ..
+                    } = &mut block
+                    {
+                        *slot_citations = citations.remove(&index).unwrap_or_default();
+                        *slot_extra = extras.remove(&index).unwrap_or_default();
+                    }
+                    content.push(block);
+                }
                 PartialBlock::Reasoning {
                     text,
                     summary,
@@ -435,6 +482,7 @@ impl StreamAccumulator {
                         name,
                         input,
                         provider_item_id,
+                        extra: extras.remove(&index).unwrap_or_default(),
                     });
                 }
                 PartialBlock::Compaction(token) => content.push(ContentBlock::Compaction { token }),

@@ -53,6 +53,7 @@ fn open_responses_roundtrips_encrypted_reasoning_and_parses_stream() {
                         name: "score".into(),
                         input: json!({"v": 1}),
                         provider_item_id: Some("fc_1".into()),
+                        extra: Default::default(),
                     },
                 ],
             ),
@@ -597,12 +598,14 @@ fn anthropic_merges_consecutive_tool_result_user_messages() {
                         name: "get_weather".into(),
                         input: json!({"city": "NYC"}),
                         provider_item_id: None,
+                        extra: Default::default(),
                     },
                     ContentBlock::ToolUse {
                         id: "toolu_2".into(),
                         name: "get_weather".into(),
                         input: json!({"city": "SF"}),
                         provider_item_id: None,
+                        extra: Default::default(),
                     },
                 ],
             ),
@@ -675,6 +678,7 @@ fn gemini_function_response_uses_resolved_tool_name() {
                     name: "lookup_weather".into(),
                     input: json!({"city": "Boston"}),
                     provider_item_id: None,
+                    extra: Default::default(),
                 }],
             ),
             Message::tool_result("call_42", "55F"),
@@ -899,6 +903,7 @@ fn gemini_coalescing_tool_ids_stream_signatures_models_prefix_and_thoughts_cost(
                         name: "alpha".into(),
                         input: json!({"x": 1}),
                         provider_item_id: Some("fc_should_not_pass".into()),
+                        extra: Default::default(),
                     },
                     ContentBlock::Reasoning({
                         let mut block = ReasoningBlock::default();
@@ -910,6 +915,7 @@ fn gemini_coalescing_tool_ids_stream_signatures_models_prefix_and_thoughts_cost(
                         name: "beta".into(),
                         input: json!({"y": 2}),
                         provider_item_id: None,
+                        extra: Default::default(),
                     },
                 ],
             ),
@@ -1215,6 +1221,7 @@ data: [DONE]
                 name: "fn".into(),
                 input: json!({}),
                 provider_item_id: Some("tsig_gemini".into()),
+                extra: Default::default(),
             }],
         )],
     );
@@ -1246,10 +1253,14 @@ fn anthropic_spec_conformance_headers_cache_thinking_and_stream_errors() {
                         cache.ttl = CacheTtl::Default;
                         cache
                     }),
+                    citations: Vec::new(),
+                    extra: Default::default(),
                 },
                 ContentBlock::Text {
                     text: "5m cache".into(),
                     cache_control: Some(CacheControl::ephemeral_5m()),
+                    citations: Vec::new(),
+                    extra: Default::default(),
                 },
                 ContentBlock::Media {
                     kind: MediaKind::Document,
@@ -1454,6 +1465,7 @@ fn open_responses_and_gemini_spec_conformance_additions() {
                     name: "render_chart".into(),
                     input: json!({}),
                     provider_item_id: None,
+                    extra: Default::default(),
                 }],
             ),
             Message::new(
