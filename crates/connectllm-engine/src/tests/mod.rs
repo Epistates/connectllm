@@ -38,6 +38,8 @@ mod api_coverage;
 mod aws_and_providers;
 #[cfg(feature = "bedrock")]
 mod bedrock_fidelity;
+#[cfg(feature = "bedrock")]
+mod bedrock_invoke;
 #[cfg(all(feature = "anthropic", feature = "openai"))]
 mod block_extras;
 #[cfg(feature = "anthropic")]
@@ -76,7 +78,12 @@ mod google_and_local;
     feature = "hf-cache"
 ))]
 mod hf_cache_and_token_count;
-#[cfg(all(feature = "anthropic", feature = "openai", feature = "bedrock"))]
+#[cfg(all(
+    feature = "openai",
+    feature = "anthropic",
+    feature = "gemini-interactions",
+    feature = "local"
+))]
 mod in_place_system;
 #[cfg(all(
     feature = "openai",

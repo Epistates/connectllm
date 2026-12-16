@@ -18,8 +18,8 @@ pub struct EndpointConfig {
     pub id: String,
     /// Factory name. The built-ins are `open_responses`, `openai_chat`, `anthropic_messages`,
     /// `gemini_generate`, `gemini_interactions`, `vllm_native`, `ollama_native`,
-    /// `lmstudio_native`, `llamacpp_native`, `bedrock_converse`, `azure_openai`, `rerank` and
-    /// `vertex_generate`.
+    /// `lmstudio_native`, `llamacpp_native`, `bedrock_converse`, `bedrock_invoke`,
+    /// `azure_openai`, `rerank` and `vertex_generate`.
     pub protocol: String,
     /// Upstream base URL. Bedrock and Vertex derive it from the region or location when empty.
     #[serde(default)]
@@ -37,7 +37,7 @@ pub struct EndpointConfig {
     /// default to loopback only.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
-    /// AWS region for `bedrock_converse`. Defaults to the profile's or environment's region,
+    /// AWS region for `bedrock_converse` and `bedrock_invoke`. Defaults to the profile's or environment's region,
     /// then `us-east-1`.
     #[serde(default)]
     pub region: Option<String>,
@@ -150,7 +150,10 @@ impl EndpointConfig {
             (azure, "azure_openai"),
             (self.rerank_path.is_some(), "rerank"),
         ] {
-            if configured && self.protocol != expected {
+            // `bedrock_invoke` is Bedrock with Claude chat sent through InvokeModel.
+            let is_expected = self.protocol == expected
+                || (expected == "bedrock_converse" && self.protocol == "bedrock_invoke");
+            if configured && !is_expected {
                 return Err(format!(
                     "endpoint `{}` has options specific to `{expected}`",
                     self.id

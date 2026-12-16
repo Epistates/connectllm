@@ -284,9 +284,9 @@ fn default_json_schema_level(protocol: WireProtocol) -> CapabilityLevel {
         | WireProtocol::VertexGenerate
         | WireProtocol::LlamaCppNative
         | WireProtocol::VllmNative => CapabilityLevel::Native,
-        WireProtocol::AnthropicMessages | WireProtocol::BedrockConverse => {
-            CapabilityLevel::Emulated
-        }
+        WireProtocol::AnthropicMessages
+        | WireProtocol::BedrockConverse
+        | WireProtocol::BedrockInvoke => CapabilityLevel::Emulated,
         WireProtocol::OllamaNative | WireProtocol::LmStudioNative | WireProtocol::Custom => {
             CapabilityLevel::BestEffort
         }

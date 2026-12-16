@@ -38,9 +38,11 @@ impl ProviderRegistry {
     /// `anthropic_messages`, `gemini_generate`, `gemini_interactions` and `vllm_native` (signed
     /// with [`signer_for_endpoint`]); `ollama_native`, `lmstudio_native` and `llamacpp_native`
     /// (no auth, loopback only unless `allowed_hosts` is set); `bedrock_converse`,
+    /// `bedrock_invoke`,
     /// `azure_openai`, `rerank` and `vertex_generate`.
     ///
-    /// `bedrock_converse` uses `auth_env` when set, then a Bedrock API key from the environment
+    /// `bedrock_invoke` is the same endpoint with Claude chat sent through InvokeModel (see
+    /// [`BedrockInvokeAdapter`](connectllm_engine::protocols::BedrockInvokeAdapter)); it takes the same options. `bedrock_converse` uses `auth_env` when set, then a Bedrock API key from the environment
     /// unless the block asks for AWS credentials (`aws_profile`, `aws_use_imds` or
     /// `aws_allow_credential_process`), and otherwise SigV4 with the default AWS credential
     /// chain. `vertex_generate` uses GCP Application Default Credentials.
@@ -80,7 +82,11 @@ impl ProviderRegistry {
         for (protocol, preset) in local {
             reg.register(protocol, Arc::new(LocalRuntimeFactory(preset)));
         }
-        reg.register("bedrock_converse", Arc::new(BedrockFactory));
+        reg.register(
+            "bedrock_converse",
+            Arc::new(BedrockFactory { invoke: false }),
+        );
+        reg.register("bedrock_invoke", Arc::new(BedrockFactory { invoke: true }));
         reg.register("azure_openai", Arc::new(AzureOpenAiFactory));
         reg.register("rerank", Arc::new(RerankFactory));
         reg.register("vertex_generate", Arc::new(VertexFactory));
@@ -256,7 +262,10 @@ impl EndpointFactory for RerankFactory {
     }
 }
 
-struct BedrockFactory;
+/// `bedrock_converse`, or with `invoke` set `bedrock_invoke`.
+struct BedrockFactory {
+    invoke: bool,
+}
 impl EndpointFactory for BedrockFactory {
     fn build(
         &self,
@@ -316,6 +325,18 @@ impl EndpointFactory for BedrockFactory {
             },
         };
 
+        if self.invoke {
+            return builder.with_bedrock_invoke_custom(
+                &ep.id,
+                region,
+                runtime_url,
+                control_url,
+                agent_runtime_url,
+                signer,
+                ep.role_arn.clone(),
+                None,
+            );
+        }
         builder.with_bedrock_custom(
             &ep.id,
             region,

@@ -1744,6 +1744,45 @@ fn registry_respects_explicit_zdr_false_for_bedrock_and_vertex() {
     assert!(!client.endpoints()["vertex"].zdr);
 }
 
+#[test]
+fn registry_builds_bedrock_invoke_with_the_same_options_as_converse() {
+    let mut invoke = EndpointConfig::default();
+    invoke.id = "claude".into();
+    invoke.protocol = "bedrock_invoke".into();
+    invoke.region = Some("eu-west-1".into());
+    invoke.role_arn = Some("arn:aws:iam::123456789012:role/batch".into());
+    let config = |protocol: &str| -> connectllm_gateway::GatewayConfig {
+        serde_json::from_value(json!({"endpoints": [{
+            "id": "ep", "protocol": protocol, "region": "eu-west-1"}]}))
+        .unwrap()
+    };
+    assert!(config("bedrock_invoke").validate().is_ok());
+    assert!(config("bedrock_converse").validate().is_ok());
+    // AWS options still belong to Bedrock alone.
+    assert!(config("openai_chat").validate().is_err());
+    let mut converse = invoke.clone();
+    converse.id = "converse".into();
+    converse.protocol = "bedrock_converse".into();
+
+    let builder = Client::builder();
+    let client = ProviderRegistry::with_builtins()
+        .apply_endpoints(&[invoke, converse], builder)
+        .unwrap()
+        .build();
+    assert_eq!(
+        client.endpoints()["claude"].protocol,
+        WireProtocol::BedrockInvoke
+    );
+    assert_eq!(
+        client.endpoints()["converse"].protocol,
+        WireProtocol::BedrockConverse
+    );
+    // Same endpoint otherwise: embeddings, discovery and pass-through are there too.
+    let entry = &client.endpoints()["claude"];
+    assert!(entry.chat.is_some() && entry.embeddings.is_some() && entry.discovery.is_some());
+    assert!(entry.raw.is_some());
+}
+
 #[tokio::test]
 async fn pii_in_fields_the_parser_drops_still_pins_passthrough() {
     let raw = Arc::new(ScriptedRaw::new(anthropic_ok_unary, no_stream));

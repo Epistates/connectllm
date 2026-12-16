@@ -28,8 +28,9 @@ gemini = []
 gemini-interactions = ["gemini"]
 # Google Vertex AI: Gemini models with GCP credentials.
 vertex = ["gemini", "gcp-auth"]
-# AWS Bedrock: Converse, EventStream, embeddings and rerank.
-bedrock = ["aws-auth"]
+# AWS Bedrock: Converse, InvokeModel for Claude models (which uses the Anthropic Messages
+# encoder), EventStream, embeddings and rerank.
+bedrock = ["aws-auth", "anthropic"]
 # AWS SigV4 signing and the AWS credential chain (env, profiles, SSO, STS, IMDS, containers,
 # credential_process).
 aws-auth = ["dep:jiff", "dep:quick-xml", "dep:zeroize", "tokio/process"]

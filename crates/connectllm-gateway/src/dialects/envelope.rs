@@ -42,7 +42,8 @@ pub(crate) fn mentions_envelope(body: &[u8]) -> bool {
 pub(crate) fn token_protocol(protocol: WireProtocol) -> Option<&'static str> {
     match protocol {
         WireProtocol::OpenResponses => Some("open_responses"),
-        WireProtocol::AnthropicMessages => Some("anthropic"),
+        // InvokeModel returns the Messages API's own thinking signatures.
+        WireProtocol::AnthropicMessages | WireProtocol::BedrockInvoke => Some("anthropic"),
         WireProtocol::GeminiGenerate | WireProtocol::VertexGenerate => Some("gemini"),
         WireProtocol::BedrockConverse => Some("bedrock"),
         _ => None,

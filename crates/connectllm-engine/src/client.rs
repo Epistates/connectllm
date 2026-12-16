@@ -22,8 +22,6 @@ use crate::interceptor::{
 use crate::pii::{PiiKind, PiiPolicy, PiiScanner};
 #[cfg(feature = "anthropic")]
 use crate::protocols::AnthropicAdapter;
-#[cfg(feature = "bedrock")]
-use crate::protocols::BedrockConverseAdapter;
 #[cfg(feature = "gemini")]
 use crate::protocols::GeminiAdapter;
 #[cfg(feature = "gemini-interactions")]
@@ -32,6 +30,8 @@ use crate::protocols::GeminiInteractionsAdapter;
 use crate::protocols::OpenResponsesAdapter;
 #[cfg(feature = "vertex")]
 use crate::protocols::VertexAdapter;
+#[cfg(feature = "bedrock")]
+use crate::protocols::{BedrockConverseAdapter, BedrockInvokeAdapter};
 use crate::protocols::{HttpRerankAdapter, InProcessBackend, InProcessModelAdapter};
 #[cfg(feature = "local")]
 use crate::protocols::{LlamaCppLifecycle, LmStudioLifecycle, OllamaLifecycle, VllmLifecycle};
@@ -327,6 +327,24 @@ impl EndpointEntry {
         #[cfg(feature = "batch")]
         let entry = entry.with_batch(adapter.clone());
         entry.with_raw(adapter)
+    }
+
+    /// The endpoint a Bedrock InvokeModel adapter serves: Claude chat through InvokeModel, and
+    /// everything else (embeddings, rerank, token counting, discovery, pass-through and, with
+    /// the `batch` feature, batch) through the Converse adapter it wraps.
+    #[cfg(feature = "bedrock")]
+    fn bedrock_invoke(id: String, adapter: Arc<BedrockInvokeAdapter>) -> Self {
+        let converse = adapter.converse().clone();
+        let entry = Self::new(id, WireProtocol::BedrockInvoke)
+            .with_chat(adapter)
+            .with_transport_chat()
+            .with_embeddings(converse.clone())
+            .with_rerank(converse.clone())
+            .with_token_count(converse.clone())
+            .with_discovery(converse.clone());
+        #[cfg(feature = "batch")]
+        let entry = entry.with_batch(converse.clone());
+        entry.with_raw(converse)
     }
 
     /// The endpoint a Vertex AI adapter serves: chat, embeddings, token counting, discovery,
@@ -1426,7 +1444,7 @@ fn catalog_family_served_by(entry: &CatalogModelEntry, ep: &EndpointEntry) -> bo
         | WireProtocol::VertexGenerate => {
             matches!(family, "gemini" | "google" | "vertex")
         }
-        WireProtocol::BedrockConverse => family == "bedrock",
+        WireProtocol::BedrockConverse | WireProtocol::BedrockInvoke => family == "bedrock",
         WireProtocol::OpenResponses | WireProtocol::OpenAiChat => {
             !entry.capabilities.local
                 && !matches!(
@@ -2477,12 +2495,13 @@ impl Client {
             .catalog
             .resolve(model)
             .is_some_and(|entry| entry.capabilities.preserved_thinking);
-        // Only the Messages API takes them in place; Converse never does.
-        if self
-            .endpoints
-            .get(endpoint)
-            .is_some_and(|e| e.protocol == WireProtocol::AnthropicMessages)
-        {
+        // Only the Messages API and InvokeModel take them in place; Converse never does.
+        if self.endpoints.get(endpoint).is_some_and(|e| {
+            matches!(
+                e.protocol,
+                WireProtocol::AnthropicMessages | WireProtocol::BedrockInvoke
+            )
+        }) {
             caps.mid_conversation_system |= self
                 .catalog
                 .resolve(model)
@@ -4251,17 +4270,42 @@ impl ClientBuilder {
         stager: Option<Arc<dyn BlobStager>>,
     ) -> Result<Self, LlmError> {
         let id = id.into();
-        let mut adapter =
-            BedrockConverseAdapter::new(id.clone(), region, self.http_transport()?, signer)
-                .with_base_urls(runtime_base_url, control_base_url)
-                .with_agent_runtime_base_url(agent_runtime_base_url);
+        let adapter = self.bedrock_converse(
+            &id,
+            region.into(),
+            runtime_base_url.into(),
+            control_base_url.into(),
+            agent_runtime_base_url.into(),
+            signer,
+            role_arn,
+            stager,
+        )?;
+        Ok(self.register_endpoint(EndpointEntry::bedrock(id, Arc::new(adapter))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "bedrock")]
+    fn bedrock_converse(
+        &mut self,
+        id: &str,
+        region: String,
+        runtime_base_url: String,
+        control_base_url: String,
+        agent_runtime_base_url: String,
+        signer: Arc<dyn AuthSigner>,
+        role_arn: Option<String>,
+        stager: Option<Arc<dyn BlobStager>>,
+    ) -> Result<BedrockConverseAdapter, LlmError> {
+        let mut adapter = BedrockConverseAdapter::new(id, region, self.http_transport()?, signer)
+            .with_base_urls(runtime_base_url, control_base_url)
+            .with_agent_runtime_base_url(agent_runtime_base_url);
         if let Some(arn) = role_arn {
             adapter = adapter.with_role_arn(arn);
         }
         if let Some(s) = stager {
             adapter = adapter.with_blob_stager(s);
         }
-        Ok(self.register_endpoint(EndpointEntry::bedrock(id, Arc::new(adapter))))
+        Ok(adapter)
     }
 
     /// Registers Bedrock with the API key in `AWS_BEARER_TOKEN_BEDROCK` when it is set, and
@@ -4273,14 +4317,31 @@ impl ClientBuilder {
         region: impl Into<String>,
     ) -> Result<Self, LlmError> {
         let region = region.into();
+        let signer = self.bedrock_default_signer(&region)?;
+        self.with_bedrock(id, region, signer, None, None)
+    }
+
+    #[cfg(feature = "bedrock")]
+    fn bedrock_default_signer(&mut self, region: &str) -> Result<Arc<dyn AuthSigner>, LlmError> {
         if let Some(api_key) = BedrockConverseAdapter::api_key_from_env() {
-            return self.with_bedrock_api_key(id, region, api_key);
+            return Ok(Self::bedrock_api_key_signer(region, api_key));
         }
         let creds = DefaultAwsCredentials::new()
-            .with_region(&region)
+            .with_region(region)
             .with_transport(self.http_transport()?);
-        let signer = Arc::new(AwsSigV4Signer::bedrock(region.clone(), Arc::new(creds)));
-        self.with_bedrock(id, region, signer, None, None)
+        Ok(Arc::new(AwsSigV4Signer::bedrock(
+            region.to_string(),
+            Arc::new(creds),
+        )))
+    }
+
+    #[cfg(feature = "bedrock")]
+    fn bedrock_api_key_signer(
+        region: &str,
+        api_key: impl Into<SecretString>,
+    ) -> Arc<dyn AuthSigner> {
+        let policy = TrustedHostPolicy::https_hosts(BedrockConverseAdapter::default_hosts(region));
+        Arc::new(BearerAuthSigner::new(api_key, policy))
     }
 
     /// Registers Bedrock in `region` with a Bedrock API key, sent as a bearer token only to the
@@ -4293,9 +4354,97 @@ impl ClientBuilder {
         api_key: impl Into<SecretString>,
     ) -> Result<Self, LlmError> {
         let region = region.into();
-        let policy = TrustedHostPolicy::https_hosts(BedrockConverseAdapter::default_hosts(&region));
-        let signer = Arc::new(BearerAuthSigner::new(api_key, policy));
+        let signer = Self::bedrock_api_key_signer(&region, api_key);
         self.with_bedrock(id, region, signer, None, None)
+    }
+
+    /// Registers AWS Bedrock like [`with_bedrock`](Self::with_bedrock), with Claude chat sent
+    /// through InvokeModel (`BedrockInvokeAdapter`) instead of Converse. Choose it for Claude
+    /// models when a conversation needs system messages in the middle, tool changes or
+    /// `thinking.block_binding`, which Converse cannot carry. Embeddings, rerank, token
+    /// counting, discovery, batch and pass-through are the same as on a Converse endpoint, and
+    /// its protocol is [`WireProtocol::BedrockInvoke`]. Models that are not Claude need a
+    /// Converse endpoint.
+    #[cfg(feature = "bedrock")]
+    pub fn with_bedrock_invoke(
+        self,
+        id: impl Into<String>,
+        region: impl Into<String>,
+        signer: Arc<dyn AuthSigner>,
+        role_arn: Option<String>,
+        stager: Option<Arc<dyn BlobStager>>,
+    ) -> Result<Self, LlmError> {
+        let region = region.into();
+        let [runtime, control, agent_runtime] =
+            BedrockConverseAdapter::default_hosts(&region).map(|host| format!("https://{host}"));
+        self.with_bedrock_invoke_custom(
+            id,
+            region,
+            runtime,
+            control,
+            agent_runtime,
+            signer,
+            role_arn,
+            stager,
+        )
+    }
+
+    /// Like [`with_bedrock_invoke`](Self::with_bedrock_invoke), with explicit runtime,
+    /// control-plane and agent-runtime base URLs. `signer` must allow all three hosts.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "bedrock")]
+    pub fn with_bedrock_invoke_custom(
+        mut self,
+        id: impl Into<String>,
+        region: impl Into<String>,
+        runtime_base_url: impl Into<String>,
+        control_base_url: impl Into<String>,
+        agent_runtime_base_url: impl Into<String>,
+        signer: Arc<dyn AuthSigner>,
+        role_arn: Option<String>,
+        stager: Option<Arc<dyn BlobStager>>,
+    ) -> Result<Self, LlmError> {
+        let id = id.into();
+        let converse = self.bedrock_converse(
+            &id,
+            region.into(),
+            runtime_base_url.into(),
+            control_base_url.into(),
+            agent_runtime_base_url.into(),
+            signer,
+            role_arn,
+            stager,
+        )?;
+        let adapter = BedrockInvokeAdapter::new(Arc::new(converse));
+        Ok(self.register_endpoint(EndpointEntry::bedrock_invoke(id, Arc::new(adapter))))
+    }
+
+    /// [`with_bedrock_invoke`](Self::with_bedrock_invoke) with the API key in
+    /// `AWS_BEARER_TOKEN_BEDROCK` when it is set, and otherwise SigV4 with the default AWS
+    /// credential chain.
+    #[cfg(feature = "bedrock")]
+    pub fn with_bedrock_invoke_default(
+        mut self,
+        id: impl Into<String>,
+        region: impl Into<String>,
+    ) -> Result<Self, LlmError> {
+        let region = region.into();
+        let signer = self.bedrock_default_signer(&region)?;
+        self.with_bedrock_invoke(id, region, signer, None, None)
+    }
+
+    /// [`with_bedrock_invoke`](Self::with_bedrock_invoke) with a Bedrock API key, sent as a
+    /// bearer token only to the region's three default Bedrock hosts.
+    #[cfg(feature = "bedrock")]
+    pub fn with_bedrock_invoke_api_key(
+        self,
+        id: impl Into<String>,
+        region: impl Into<String>,
+        api_key: impl Into<SecretString>,
+    ) -> Result<Self, LlmError> {
+        let region = region.into();
+        let signer = Self::bedrock_api_key_signer(&region, api_key);
+        self.with_bedrock_invoke(id, region, signer, None, None)
     }
 
     /// Registers Google Vertex AI for `project` in `location` (a region such as

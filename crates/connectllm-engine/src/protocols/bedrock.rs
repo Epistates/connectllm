@@ -100,6 +100,22 @@ impl BedrockConverseAdapter {
         }
     }
 
+    pub(crate) fn endpoint_id(&self) -> &str {
+        &self.endpoint_id
+    }
+
+    pub(crate) fn runtime_base_url(&self) -> &str {
+        &self.runtime_base_url
+    }
+
+    pub(crate) fn transport(&self) -> &HttpTransport {
+        &self.transport
+    }
+
+    pub(crate) fn signer(&self) -> &Arc<dyn AuthSigner> {
+        &self.signer
+    }
+
     /// The runtime, control-plane and agent-runtime hosts for an AWS region.
     pub fn default_hosts(region: &str) -> [String; 3] {
         [
@@ -239,7 +255,7 @@ impl BedrockConverseAdapter {
     /// (`us.`, `eu.`, `jp.`, …), with a warning, under the degradation policy: `Strict` fails
     /// with [`LlmError::UnsupportedCapability`] naming the profile to use instead. A Region
     /// with no geographic profile for the model fails either way, pointing at `global.`.
-    fn on_demand_model_id<'m>(
+    pub(crate) fn on_demand_model_id<'m>(
         &self,
         ctx: &CallContext,
         model: &'m str,

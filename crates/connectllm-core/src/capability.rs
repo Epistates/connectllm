@@ -254,6 +254,8 @@ pub enum WireProtocol {
     GeminiInteractions,
     /// AWS Bedrock Converse.
     BedrockConverse,
+    /// AWS Bedrock InvokeModel with an Anthropic Messages body, for Claude models.
+    BedrockInvoke,
     /// Gemini models on Google Cloud Vertex AI.
     VertexGenerate,
     /// Ollama's native API (`/api/chat`).

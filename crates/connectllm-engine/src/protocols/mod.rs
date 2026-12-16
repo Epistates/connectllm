@@ -17,6 +17,7 @@
 //! | `GeminiInteractionsAdapter` | Google Gemini Interactions (`/interactions`) | `gemini-interactions` |
 //! | `VertexAdapter` | Gemini on Vertex AI | `vertex` |
 //! | `BedrockConverseAdapter` | AWS Bedrock Converse | `bedrock` |
+//! | `BedrockInvokeAdapter` | AWS Bedrock InvokeModel (Claude) | `bedrock` |
 //! | `OllamaLifecycle`, `LmStudioLifecycle`, `LlamaCppLifecycle`, `VllmLifecycle` | native runtime APIs: model lifecycle, discovery, embeddings or token counting, and LM Studio chat | `local` |
 //! | [`HttpRerankAdapter`] | Cohere-style `/rerank` | always |
 //! | [`InProcessModelAdapter`] | none: an in-process engine | always |
@@ -33,6 +34,8 @@ pub(crate) mod anthropic;
 mod anthropic_context;
 #[cfg(feature = "bedrock")]
 pub(crate) mod bedrock;
+#[cfg(feature = "bedrock")]
+pub(crate) mod bedrock_invoke;
 #[cfg(any(feature = "anthropic", feature = "bedrock"))]
 pub(crate) mod claude;
 #[cfg(feature = "gemini")]
@@ -64,6 +67,8 @@ mod vertex;
 pub use anthropic::AnthropicAdapter;
 #[cfg(feature = "bedrock")]
 pub use bedrock::BedrockConverseAdapter;
+#[cfg(feature = "bedrock")]
+pub use bedrock_invoke::BedrockInvokeAdapter;
 #[cfg(feature = "gemini")]
 pub use gemini::GeminiAdapter;
 #[cfg(feature = "gemini-interactions")]
@@ -433,7 +438,7 @@ pub fn parse_usage(protocol: WireProtocol, value: &Value) -> Option<Usage> {
             usage
         }),
         #[cfg(feature = "anthropic")]
-        WireProtocol::AnthropicMessages => {
+        WireProtocol::AnthropicMessages | WireProtocol::BedrockInvoke => {
             find(&[&["usage"], &["message", "usage"]]).map(anthropic::parse_usage)
         }
         #[cfg(feature = "gemini")]

@@ -132,7 +132,7 @@ pub(crate) fn genai_provider_name(protocol: WireProtocol, custom_protocol: Optio
         WireProtocol::AnthropicMessages => "anthropic",
         WireProtocol::GeminiGenerate | WireProtocol::GeminiInteractions => "gcp.gemini",
         WireProtocol::VertexGenerate => "gcp.vertex_ai",
-        WireProtocol::BedrockConverse => "aws.bedrock",
+        WireProtocol::BedrockConverse | WireProtocol::BedrockInvoke => "aws.bedrock",
         WireProtocol::OllamaNative => "ollama",
         WireProtocol::LmStudioNative => "lmstudio",
         WireProtocol::LlamaCppNative => "llama_cpp",
@@ -169,7 +169,7 @@ impl EndpointTelemetry {
             .unwrap_or_else(|| {
                 match ep.protocol.as_str() {
                     "azure_openai" => "azure.ai.openai",
-                    "bedrock_converse" => "aws.bedrock",
+                    "bedrock_converse" | "bedrock_invoke" => "aws.bedrock",
                     "vertex_generate" => "gcp.vertex_ai",
                     "gemini_generate" | "gemini_interactions" => by_host.unwrap_or("gcp.gemini"),
                     "anthropic_messages" => by_host.unwrap_or("anthropic"),
@@ -205,7 +205,7 @@ fn upstream_host(ep: &EndpointConfig) -> (Option<String>, Option<u16>) {
         return (Some(host.to_ascii_lowercase()), port);
     }
     match ep.protocol.as_str() {
-        "bedrock_converse" => (
+        "bedrock_converse" | "bedrock_invoke" => (
             ep.region
                 .as_ref()
                 .map(|r| format!("bedrock-runtime.{r}.amazonaws.com")),
