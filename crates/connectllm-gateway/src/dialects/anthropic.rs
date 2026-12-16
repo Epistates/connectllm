@@ -712,14 +712,23 @@ fn mcp_server(s: &Value) -> Result<McpServerConfig, String> {
     Ok(server)
 }
 
-fn anthropic_stop_reason(reason: FinishReason) -> &'static str {
+fn anthropic_stop_reason(reason: FinishReason, meta: &ResponseMeta) -> &'static str {
     match reason {
+        FinishReason::Stop if meta.stop_sequence.is_some() => "stop_sequence",
         FinishReason::Length => "max_tokens",
         FinishReason::ToolCalls => "tool_use",
         FinishReason::ContentFilter | FinishReason::Refusal => "refusal",
         FinishReason::PauseTurn => "pause_turn",
         FinishReason::Compaction => "compaction",
         _ => "end_turn",
+    }
+}
+
+/// `stop_sequence`: the stop sequence that ended a turn, or null.
+fn stop_sequence(reason: FinishReason, meta: &ResponseMeta) -> Value {
+    match (reason, &meta.stop_sequence) {
+        (FinishReason::Stop, Some(seq)) => Value::String(seq.clone()),
+        _ => Value::Null,
     }
 }
 
@@ -810,8 +819,8 @@ pub(super) fn render_anthropic_messages(resp: &ChatResponse) -> Value {
         "role": "assistant",
         "model": resp.meta.resolved_model,
         "content": content,
-        "stop_reason": anthropic_stop_reason(resp.finish_reason),
-        "stop_sequence": null,
+        "stop_reason": anthropic_stop_reason(resp.finish_reason, &resp.meta),
+        "stop_sequence": stop_sequence(resp.finish_reason, &resp.meta),
         "usage": anthropic_usage(&resp.usage),
     });
     let details = stop_details(resp.finish_reason, &resp.meta);
@@ -1179,8 +1188,8 @@ impl AnthropicSse {
                 }
                 self.close_block(&mut frames);
                 let mut delta = json!({
-                    "stop_reason": anthropic_stop_reason(*finish_reason),
-                    "stop_sequence": null,
+                    "stop_reason": anthropic_stop_reason(*finish_reason, meta),
+                    "stop_sequence": stop_sequence(*finish_reason, meta),
                 });
                 let details = stop_details(*finish_reason, meta);
                 if !details.is_null() {

@@ -809,16 +809,21 @@ impl BedrockConverseAdapter {
                 }
                 body.insert("additionalModelRequestFields".into(), fields);
             }
+            let mut paths = Vec::new();
             if req
                 .reasoning
                 .as_ref()
                 .is_some_and(|r| r.prefix_mismatch_behavior.is_some())
             {
                 // Without the path the response leaves out which thinking blocks were dropped.
-                body.insert(
-                    "additionalModelResponseFieldPaths".into(),
-                    json!(["/input_transformations"]),
-                );
+                paths.push("/input_transformations");
+            }
+            if !req.stop_sequences.is_empty() {
+                // Without the path the response leaves out which stop sequence fired.
+                paths.push("/stop_sequence");
+            }
+            if !paths.is_empty() {
+                body.insert("additionalModelResponseFieldPaths".into(), json!(paths));
             }
             if let Some(eff) = plan.effort {
                 // Converse takes effort natively, beside any `textFormat`.
@@ -1055,6 +1060,8 @@ impl BedrockConverseAdapter {
                 meta.warnings = warnings;
                 meta.input_transformations =
                     converse_input_transformations(val.get("additionalModelResponseFields"));
+                meta.stop_sequence =
+                    converse_stop_sequence(val.get("additionalModelResponseFields"));
                 meta
             };
             resp.raw = Some(val);
@@ -2446,6 +2453,14 @@ fn converse_input_transformations(
     )
 }
 
+/// The `stop_sequence` of a Converse `additionalModelResponseFields`: the one that fired.
+fn converse_stop_sequence(fields: Option<&Value>) -> Option<String> {
+    fields
+        .and_then(|f| f.get("stop_sequence"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 /// A `citation` delta of a ConverseStream text block.
 fn citation_event(block_index: usize, citation: &Value) -> StreamEvent {
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
@@ -2744,6 +2759,8 @@ pub(crate) struct BedrockConverseStreamDecoder {
     finish_reason: Option<FinishReason>,
     /// `input_transformations` from `messageStop`'s `additionalModelResponseFields`.
     input_transformations: Vec<connectllm_core::InputTransformation>,
+    /// `stop_sequence` from `messageStop`'s `additionalModelResponseFields`.
+    stop_sequence: Option<String>,
     emulated_tool_name: Option<String>,
     emulated_tool_block: Option<usize>,
     open_tool_blocks: std::collections::BTreeSet<usize>,
@@ -2768,6 +2785,7 @@ impl BedrockConverseStreamDecoder {
             usage: Usage::default(),
             finish_reason: None,
             input_transformations: Vec::new(),
+            stop_sequence: None,
             emulated_tool_name: None,
             emulated_tool_block: None,
             open_tool_blocks: std::collections::BTreeSet::new(),
@@ -2929,6 +2947,8 @@ impl BedrockConverseStreamDecoder {
                 "messageStop" => {
                     self.input_transformations =
                         converse_input_transformations(val.get("additionalModelResponseFields"));
+                    self.stop_sequence =
+                        converse_stop_sequence(val.get("additionalModelResponseFields"));
                     let sr = val.get("stopReason").and_then(Value::as_str);
                     self.finish_reason = Some(
                         if self.emulated_tool_name.is_some() && sr == Some("tool_use") {
@@ -3013,6 +3033,7 @@ impl BedrockConverseStreamDecoder {
         self.meta.end(finish_reason, self.usage.clone(), out);
         if let Some(Ok(StreamEvent::MessageEnd { meta, .. })) = out.get_mut(from) {
             meta.input_transformations = std::mem::take(&mut self.input_transformations);
+            meta.stop_sequence = self.stop_sequence.take();
         }
     }
 }

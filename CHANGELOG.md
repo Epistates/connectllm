@@ -276,6 +276,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Which stop sequence ended a response was lost. `ResponseMeta::stop_sequence` now holds it,
+  unary and streamed, from Anthropic Messages and Bedrock InvokeModel (`stop_sequence`) and
+  Bedrock Converse for Claude (a request with stop sequences now also asks for
+  `additionalModelResponseFieldPaths: ["/stop_sequence"]`). OpenAI and Gemini do not report
+  it. The gateway's Anthropic API renders it: such a turn now ends with
+  `stop_reason: "stop_sequence"` and the sequence, where it used to say `end_turn` and null.
 - Gateway: background response records (owner key, endpoint, model, input billed, settled)
   were kept only in memory, so after a restart `GET /v1/responses/{id}` and `/cancel` were 404s
   and the final usage was never billed. They are now kept in the ledger database, in a new

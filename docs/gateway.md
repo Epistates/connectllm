@@ -272,8 +272,9 @@ accumulators rebuild the unary response:
   annotations), and end with `response.completed`,
   `response.incomplete` (`max_output_tokens` or `content_filter`) or `response.failed`.
 - Anthropic streams start with a full `message_start` message and a `ping`, number content
-  blocks contiguously, and report `refusal` (with `stop_details`), `pause_turn` and
-  `compaction`. Compaction and `fallback` blocks are sent whole in `content_block_start`;
+  blocks contiguously, and report `refusal` (with `stop_details`), `stop_sequence` (with
+  the sequence that fired, when the upstream named it), `pause_turn` and `compaction`.
+  Compaction and `fallback` blocks are sent whole in `content_block_start`;
   `context_management.applied_edits` and `usage.iterations` are on the message and on the
   final `message_delta`. Other APIs render the `compaction` stop as an ordinary stop. Thinking
   blocks always carry a `signature` (an envelope when another provider issued the reasoning,

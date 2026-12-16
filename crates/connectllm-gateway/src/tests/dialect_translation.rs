@@ -841,6 +841,52 @@ fn anthropic_renders_compaction_fallbacks_iterations_and_applied_edits() {
 }
 
 #[test]
+fn anthropic_renders_the_stop_sequence_that_fired() {
+    let mut meta = ResponseMeta::default();
+    meta.resolved_model = "m".into();
+    meta.stop_sequence = Some("END".into());
+    let mut response = ChatResponse::new(
+        Message::new(Role::Assistant, vec![ContentBlock::text("done")]),
+        FinishReason::Stop,
+    );
+    response.meta = meta.clone();
+    let rendered = render_response(IngressDialect::AnthropicMessages, &response);
+    assert_eq!(rendered["stop_reason"], "stop_sequence");
+    assert_eq!(rendered["stop_sequence"], "END");
+
+    let events = vec![
+        StreamEvent::MessageStart {
+            endpoint: "e".into(),
+            model: "m".into(),
+            provider_request_id: None,
+        },
+        StreamEvent::TextDelta {
+            block_index: 0,
+            text: "done".into(),
+            logprob: None,
+        },
+        StreamEvent::MessageEnd {
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+            meta,
+        },
+    ];
+    let frames = frames(IngressDialect::AnthropicMessages, &events);
+    let (_, delta) = frames
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some("message_delta"))
+        .unwrap();
+    assert_eq!(delta["delta"]["stop_reason"], "stop_sequence");
+    assert_eq!(delta["delta"]["stop_sequence"], "END");
+
+    // Without one, an ordinary stop stays `end_turn` with a null sequence.
+    response.meta.stop_sequence = None;
+    let rendered = render_response(IngressDialect::AnthropicMessages, &response);
+    assert_eq!(rendered["stop_reason"], "end_turn");
+    assert!(rendered["stop_sequence"].is_null());
+}
+
+#[test]
 fn anthropic_block_binding_and_mid_conversation_system_messages_map_into_the_ir() {
     use connectllm_core::{ClearAt, PrefixMismatchBehavior};
     let v = json!({"model":"claude-opus-5-5","max_tokens":5,

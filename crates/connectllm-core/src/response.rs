@@ -968,6 +968,11 @@ pub struct ResponseMeta {
     /// gives one (Anthropic `stop_details` on a refusal, for example).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_details: Option<Value>,
+    /// The stop sequence that ended the response, when the provider says which one fired
+    /// (Anthropic `stop_sequence`, also on Bedrock). On a stream it is set on the final
+    /// [`StreamEvent::MessageEnd`](crate::StreamEvent::MessageEnd).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequence: Option<String>,
     /// Whether a server-side refusal fallback model produced the response instead of the
     /// requested one (Anthropic: a `fallback_message` entry in `usage.iterations`, which also
     /// marks turns routed straight to the fallback model). `resolved_model` names the model

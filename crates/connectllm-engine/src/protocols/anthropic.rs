@@ -1093,6 +1093,10 @@ impl AnthropicAdapter {
                 meta.resolved_protocol = "anthropic_messages".into();
                 meta.resolved_model = model;
                 meta.stop_details = val.get("stop_details").filter(|d| !d.is_null()).cloned();
+                meta.stop_sequence = val
+                    .get("stop_sequence")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 meta.served_by_fallback = served_by_fallback;
                 meta.applied_context_edits = applied_context_edits;
                 meta.input_transformations = input_transformations;
@@ -1608,6 +1612,8 @@ pub(crate) struct AnthropicStreamDecoder {
     opaque_blocks: HashMap<usize, (Value, String)>,
     /// `stop_details` from `message_delta` (set on a refusal).
     stop_details: Option<Value>,
+    /// `stop_sequence` from `message_delta`: the stop sequence that fired.
+    stop_sequence: Option<String>,
     /// A `fallback` block or a `fallback_message` iteration showed a fallback model answered.
     served_by_fallback: bool,
     /// `context_management.applied_edits` from `message_delta`.
@@ -1641,6 +1647,7 @@ impl AnthropicStreamDecoder {
             block_types: HashMap::new(),
             opaque_blocks: HashMap::new(),
             stop_details: None,
+            stop_sequence: None,
             served_by_fallback: false,
             applied_context_edits: Vec::new(),
             input_transformations: Vec::new(),
@@ -1944,6 +1951,13 @@ impl AnthropicStreamDecoder {
                     {
                         self.stop_details = Some(details.clone());
                     }
+                    if let Some(seq) = val
+                        .get("delta")
+                        .and_then(|d| d.get("stop_sequence"))
+                        .and_then(Value::as_str)
+                    {
+                        self.stop_sequence = Some(seq.to_string());
+                    }
                     let edits = anthropic_context::applied_edits(&val);
                     if !edits.is_empty() {
                         self.applied_context_edits = edits;
@@ -1973,6 +1987,7 @@ impl AnthropicStreamDecoder {
                     self.meta.end(self.finish_reason, self.usage.clone(), out);
                     if let Some(Ok(StreamEvent::MessageEnd { meta, .. })) = out.last_mut() {
                         meta.stop_details = self.stop_details.take();
+                        meta.stop_sequence = self.stop_sequence.take();
                         meta.served_by_fallback = self.served_by_fallback;
                         meta.applied_context_edits =
                             std::mem::take(&mut self.applied_context_edits);

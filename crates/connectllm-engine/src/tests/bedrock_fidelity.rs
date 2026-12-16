@@ -268,3 +268,68 @@ fn a_system_message_in_the_middle_goes_in_place_as_a_user_message_with_a_warning
         Err(connectllm_core::LlmError::UnsupportedCapability { .. })
     ));
 }
+
+#[test]
+fn a_converse_request_with_stop_sequences_asks_which_one_fired() {
+    let mut req = ChatRequest::new(MODEL, vec![Message::user("hi")]);
+    req.stop_sequences = vec!["END".into()];
+    let (body, _) = build(&req);
+    assert_eq!(body["inferenceConfig"]["stopSequences"], json!(["END"]));
+    assert_eq!(
+        body["additionalModelResponseFieldPaths"],
+        json!(["/stop_sequence"])
+    );
+    // Both paths when both are wanted.
+    req.reasoning = Some(
+        ReasoningConfig::default().with_prefix_mismatch_behavior(PrefixMismatchBehavior::DropBlock),
+    );
+    assert_eq!(
+        build(&req).0["additionalModelResponseFieldPaths"],
+        json!(["/input_transformations", "/stop_sequence"])
+    );
+}
+
+#[test]
+fn a_converse_response_and_stream_keep_the_stop_sequence() {
+    let body = json!({
+        "output": {"message": {"role": "assistant", "content": [{"text": "done"}]}},
+        "stopReason": "stop_sequence",
+        "usage": {"inputTokens": 3, "outputTokens": 1, "totalTokens": 4},
+        "additionalModelResponseFields": {"stop_sequence": "END"}
+    });
+    let resp = bedrock()
+        .parse_converse_response(
+            MODEL,
+            body.to_string().as_bytes(),
+            None,
+            1,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(resp.meta.stop_sequence.as_deref(), Some("END"));
+
+    let mut wire = event("messageStart", json!({"role": "assistant"}));
+    wire.extend(event(
+        "contentBlockDelta",
+        json!({"contentBlockIndex": 0, "delta": {"text": "done"}}),
+    ));
+    wire.extend(event("contentBlockStop", json!({"contentBlockIndex": 0})));
+    wire.extend(event(
+        "messageStop",
+        json!({"stopReason": "stop_sequence",
+               "additionalModelResponseFields": {"stop_sequence": "END"}}),
+    ));
+    wire.extend(event(
+        "metadata",
+        json!({"usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2}}),
+    ));
+    let mut dec = BedrockConverseStreamDecoder::new("bedrock".into(), MODEL.into(), None, vec![]);
+    let mut events = dec.push_bytes(&wire);
+    events.extend(dec.finish());
+    let mut acc = StreamAccumulator::new();
+    for ev in events {
+        acc.push(&ev.unwrap());
+    }
+    assert_eq!(acc.finish().meta.stop_sequence.as_deref(), Some("END"));
+}

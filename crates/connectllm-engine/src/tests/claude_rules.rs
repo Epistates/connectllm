@@ -529,6 +529,46 @@ fn refusal_maps_to_refusal_with_stop_details() {
 }
 
 #[test]
+fn the_stop_sequence_that_fired_is_kept() {
+    let body = json!({
+        "id": "msg_1", "model": "claude-opus-5-5", "stop_reason": "stop_sequence",
+        "stop_sequence": "END",
+        "content": [{"type": "text", "text": "done"}],
+        "usage": {"input_tokens": 5, "output_tokens": 1}
+    });
+    let resp = anthropic()
+        .parse_response(body.to_string().as_bytes(), None, 1, None, Vec::new())
+        .unwrap();
+    assert_eq!(resp.finish_reason, FinishReason::Stop);
+    assert_eq!(resp.meta.stop_sequence.as_deref(), Some("END"));
+
+    let events = decode(
+        "claude-opus-5-5",
+        &sse(&[
+            json!({"type": "message_start", "message": {"id": "m", "model": "claude-opus-5-5",
+                   "usage": {"input_tokens": 5}}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "stop_sequence",
+                   "stop_sequence": "END"}, "usage": {"output_tokens": 1}}),
+            json!({"type": "message_stop"}),
+        ]),
+    );
+    let Some(StreamEvent::MessageEnd { meta, .. }) = events.last() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(meta.stop_sequence.as_deref(), Some("END"));
+
+    // A turn that ended for another reason has none.
+    let plain = json!({
+        "id": "msg_2", "model": "claude-opus-5-5", "stop_reason": "end_turn",
+        "stop_sequence": null, "content": [], "usage": {"input_tokens": 5, "output_tokens": 0}
+    });
+    let resp = anthropic()
+        .parse_response(plain.to_string().as_bytes(), None, 1, None, Vec::new())
+        .unwrap();
+    assert_eq!(resp.meta.stop_sequence, None);
+}
+
+#[test]
 fn usage_reports_server_tool_calls_and_billing_mode() {
     let body = json!({
         "id": "msg_1", "model": "claude-opus-5-5", "stop_reason": "end_turn",
