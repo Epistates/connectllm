@@ -141,6 +141,29 @@ pub struct ReasoningConfig {
     pub include_thoughts: Option<bool>,
 }
 
+impl ReasoningConfig {
+    /// Sets [`effort`](Self::effort).
+    #[must_use]
+    pub fn with_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.effort = Some(effort);
+        self
+    }
+
+    /// Sets [`budget_tokens`](Self::budget_tokens).
+    #[must_use]
+    pub fn with_budget_tokens(mut self, budget_tokens: u32) -> Self {
+        self.budget_tokens = Some(budget_tokens);
+        self
+    }
+
+    /// Sets [`include_thoughts`](Self::include_thoughts).
+    #[must_use]
+    pub fn with_include_thoughts(mut self, include_thoughts: bool) -> Self {
+        self.include_thoughts = Some(include_thoughts);
+        self
+    }
+}
+
 /// A request for token log probabilities in the response.
 #[derive(Debug, Clone, Default, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -184,6 +207,20 @@ impl ToolDefinition {
     /// Sets the description the model reads to decide when to call the tool.
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    /// Sets [`strict`](Self::strict).
+    #[must_use]
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
+
+    /// Sets [`cache_control`](Self::cache_control).
+    #[must_use]
+    pub fn with_cache_control(mut self, cache_control: CacheControl) -> Self {
+        self.cache_control = Some(cache_control);
         self
     }
 }
@@ -611,6 +648,27 @@ impl FallbackModel {
             reasoning: None,
             speed: None,
         }
+    }
+
+    /// Sets [`max_output_tokens`](Self::max_output_tokens).
+    #[must_use]
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u32) -> Self {
+        self.max_output_tokens = Some(max_output_tokens);
+        self
+    }
+
+    /// Sets [`reasoning`](Self::reasoning).
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: ReasoningConfig) -> Self {
+        self.reasoning = Some(reasoning);
+        self
+    }
+
+    /// Sets [`speed`](Self::speed).
+    #[must_use]
+    pub fn with_speed(mut self, speed: impl Into<String>) -> Self {
+        self.speed = Some(speed.into());
+        self
     }
 }
 
@@ -1162,6 +1220,13 @@ impl RerankRequest {
             top_n: None,
         }
     }
+
+    /// Sets [`top_n`](Self::top_n).
+    #[must_use]
+    pub fn with_top_n(mut self, top_n: usize) -> Self {
+        self.top_n = Some(top_n);
+        self
+    }
 }
 
 /// One ranked document in a [`RerankResponse`].
@@ -1446,6 +1511,52 @@ pub struct LocalModelInstance {
     pub queue_depth: Option<u32>,
 }
 
+impl LocalModelInstance {
+    /// An instance of the model `id` that is not loaded, with nothing else known.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets [`loaded`](Self::loaded).
+    #[must_use]
+    pub fn with_loaded(mut self, loaded: bool) -> Self {
+        self.loaded = loaded;
+        self
+    }
+
+    /// Sets [`quantization`](Self::quantization).
+    #[must_use]
+    pub fn with_quantization(mut self, quantization: impl Into<String>) -> Self {
+        self.quantization = Some(quantization.into());
+        self
+    }
+
+    /// Sets [`active_context_window`](Self::active_context_window).
+    #[must_use]
+    pub fn with_active_context_window(mut self, active_context_window: u64) -> Self {
+        self.active_context_window = Some(active_context_window);
+        self
+    }
+
+    /// Sets [`vram_used_bytes`](Self::vram_used_bytes).
+    #[must_use]
+    pub fn with_vram_used_bytes(mut self, vram_used_bytes: u64) -> Self {
+        self.vram_used_bytes = Some(vram_used_bytes);
+        self
+    }
+
+    /// Sets [`queue_depth`](Self::queue_depth).
+    #[must_use]
+    pub fn with_queue_depth(mut self, queue_depth: u32) -> Self {
+        self.queue_depth = Some(queue_depth);
+        self
+    }
+}
+
 /// Normalized model metadata returned by live provider discovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -1515,6 +1626,106 @@ impl DiscoveredModel {
             created_at: None,
         }
     }
+
+    /// A model named `id` with nothing else known.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Sets [`display_name`](Self::display_name).
+    #[must_use]
+    pub fn with_display_name(mut self, display_name: impl Into<String>) -> Self {
+        self.display_name = Some(display_name.into());
+        self
+    }
+
+    /// Sets [`owned_by`](Self::owned_by).
+    #[must_use]
+    pub fn with_owned_by(mut self, owned_by: impl Into<String>) -> Self {
+        self.owned_by = Some(owned_by.into());
+        self
+    }
+
+    /// Sets [`context_window`](Self::context_window).
+    #[must_use]
+    pub fn with_context_window(mut self, context_window: u64) -> Self {
+        self.context_window = Some(context_window);
+        self
+    }
+
+    /// Sets [`max_output_tokens`](Self::max_output_tokens).
+    #[must_use]
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
+        self.max_output_tokens = Some(max_output_tokens);
+        self
+    }
+
+    /// Sets [`loaded`](Self::loaded).
+    #[must_use]
+    pub fn with_loaded(mut self, loaded: bool) -> Self {
+        self.loaded = Some(loaded);
+        self
+    }
+
+    /// Sets [`quantization`](Self::quantization).
+    #[must_use]
+    pub fn with_quantization(mut self, quantization: impl Into<String>) -> Self {
+        self.quantization = Some(quantization.into());
+        self
+    }
+
+    /// Sets [`vram_used_bytes`](Self::vram_used_bytes).
+    #[must_use]
+    pub fn with_vram_used_bytes(mut self, vram_used_bytes: u64) -> Self {
+        self.vram_used_bytes = Some(vram_used_bytes);
+        self
+    }
+
+    /// Sets [`queue_depth`](Self::queue_depth).
+    #[must_use]
+    pub fn with_queue_depth(mut self, queue_depth: u32) -> Self {
+        self.queue_depth = Some(queue_depth);
+        self
+    }
+
+    /// Sets [`is_inference_profile`](Self::is_inference_profile).
+    #[must_use]
+    pub fn with_is_inference_profile(mut self, is_inference_profile: bool) -> Self {
+        self.is_inference_profile = is_inference_profile;
+        self
+    }
+
+    /// Sets [`supports_chat`](Self::supports_chat).
+    #[must_use]
+    pub fn with_supports_chat(mut self, supports_chat: bool) -> Self {
+        self.supports_chat = supports_chat;
+        self
+    }
+
+    /// Sets [`supports_embeddings`](Self::supports_embeddings).
+    #[must_use]
+    pub fn with_supports_embeddings(mut self, supports_embeddings: bool) -> Self {
+        self.supports_embeddings = supports_embeddings;
+        self
+    }
+
+    /// Sets [`supports_tools`](Self::supports_tools).
+    #[must_use]
+    pub fn with_supports_tools(mut self, supports_tools: bool) -> Self {
+        self.supports_tools = Some(supports_tools);
+        self
+    }
+
+    /// Sets [`created_at`](Self::created_at).
+    #[must_use]
+    pub fn with_created_at(mut self, created_at: i64) -> Self {
+        self.created_at = Some(created_at);
+        self
+    }
 }
 
 impl From<LocalModelInstance> for DiscoveredModel {
@@ -1531,6 +1742,26 @@ pub struct ModelDiscoveryOptions {
     pub chat_only: bool,
     /// Optional provider-specific publisher overrides (e.g. Vertex publishers `["google", "anthropic"]`).
     pub vertex_publishers: Vec<String>,
+}
+
+impl ModelDiscoveryOptions {
+    /// Sets [`chat_only`](Self::chat_only).
+    #[must_use]
+    pub fn with_chat_only(mut self, chat_only: bool) -> Self {
+        self.chat_only = chat_only;
+        self
+    }
+
+    /// Sets [`vertex_publishers`](Self::vertex_publishers).
+    #[must_use]
+    pub fn with_vertex_publishers<I, S>(mut self, publishers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.vertex_publishers = publishers.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

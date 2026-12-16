@@ -68,13 +68,11 @@ impl ModelDiscovery for Lists {
         _ctx: &'a CallContext,
     ) -> BoxFuture<'a, Result<Vec<DiscoveredModel>, LlmError>> {
         Box::pin(async {
-            Ok(vec![{
-                let mut m = DiscoveredModel::default();
-                m.id = MODEL.into();
-                m.supports_chat = true;
-                m.context_window = Some(1_000_000);
-                m
-            }])
+            Ok(vec![
+                DiscoveredModel::new(MODEL)
+                    .with_supports_chat(true)
+                    .with_context_window(1_000_000),
+            ])
         })
     }
 }

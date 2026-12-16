@@ -76,6 +76,13 @@ impl CacheControl {
         self.key = Some(key.into());
         self
     }
+
+    /// Sets [`ttl`](Self::ttl).
+    #[must_use]
+    pub fn with_ttl(mut self, ttl: CacheTtl) -> Self {
+        self.ttl = ttl;
+        self
+    }
 }
 
 /// Opaque provider-signed token required for lossless multi-turn tool and reasoning loops.

@@ -102,6 +102,113 @@ pub struct ModelCapabilities {
     pub local: bool,
 }
 
+impl ModelCapabilities {
+    /// Sets [`context_window`](Self::context_window).
+    #[must_use]
+    pub fn with_context_window(mut self, context_window: u64) -> Self {
+        self.context_window = context_window;
+        self
+    }
+
+    /// Sets [`max_output_tokens`](Self::max_output_tokens).
+    #[must_use]
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+
+    /// Sets [`streaming`](Self::streaming).
+    #[must_use]
+    pub fn with_streaming(mut self, streaming: CapabilityLevel) -> Self {
+        self.streaming = streaming;
+        self
+    }
+
+    /// Sets [`tools`](Self::tools).
+    #[must_use]
+    pub fn with_tools(mut self, tools: CapabilityLevel) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Sets [`json_schema`](Self::json_schema).
+    #[must_use]
+    pub fn with_json_schema(mut self, json_schema: CapabilityLevel) -> Self {
+        self.json_schema = json_schema;
+        self
+    }
+
+    /// Sets [`reasoning`](Self::reasoning).
+    #[must_use]
+    pub fn with_reasoning(mut self, reasoning: CapabilityLevel) -> Self {
+        self.reasoning = reasoning;
+        self
+    }
+
+    /// Sets [`prompt_caching`](Self::prompt_caching).
+    #[must_use]
+    pub fn with_prompt_caching(mut self, prompt_caching: CapabilityLevel) -> Self {
+        self.prompt_caching = prompt_caching;
+        self
+    }
+
+    /// Sets [`logprobs`](Self::logprobs).
+    #[must_use]
+    pub fn with_logprobs(mut self, logprobs: CapabilityLevel) -> Self {
+        self.logprobs = logprobs;
+        self
+    }
+
+    /// Sets [`vision`](Self::vision).
+    #[must_use]
+    pub fn with_vision(mut self, vision: CapabilityLevel) -> Self {
+        self.vision = vision;
+        self
+    }
+
+    /// Sets [`audio_in`](Self::audio_in).
+    #[must_use]
+    pub fn with_audio_in(mut self, audio_in: CapabilityLevel) -> Self {
+        self.audio_in = audio_in;
+        self
+    }
+
+    /// Sets [`embeddings`](Self::embeddings).
+    #[must_use]
+    pub fn with_embeddings(mut self, embeddings: CapabilityLevel) -> Self {
+        self.embeddings = embeddings;
+        self
+    }
+
+    /// Sets [`rerank`](Self::rerank).
+    #[must_use]
+    pub fn with_rerank(mut self, rerank: CapabilityLevel) -> Self {
+        self.rerank = rerank;
+        self
+    }
+
+    /// Sets [`batch`](Self::batch).
+    #[must_use]
+    pub fn with_batch(mut self, batch: BatchCapabilities) -> Self {
+        self.batch = batch;
+        self
+    }
+
+    /// Sets [`zdr`](Self::zdr).
+    #[must_use]
+    pub fn with_zdr(mut self, zdr: bool) -> Self {
+        self.zdr = zdr;
+        self
+    }
+
+    /// Sets [`local`](Self::local).
+    #[must_use]
+    pub fn with_local(mut self, local: bool) -> Self {
+        self.local = local;
+        self
+    }
+}
+
 /// The HTTP dialect an endpoint speaks. Serialized in snake_case (`"anthropic_messages"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

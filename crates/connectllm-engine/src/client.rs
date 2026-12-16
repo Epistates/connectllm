@@ -96,6 +96,22 @@ pub struct LocalRoutingThresholds {
     pub require_loaded: bool,
 }
 
+impl LocalRoutingThresholds {
+    /// Sets [`max_queue_depth`](Self::max_queue_depth).
+    #[must_use]
+    pub fn with_max_queue_depth(mut self, max_queue_depth: u32) -> Self {
+        self.max_queue_depth = max_queue_depth;
+        self
+    }
+
+    /// Sets [`require_loaded`](Self::require_loaded).
+    #[must_use]
+    pub fn with_require_loaded(mut self, require_loaded: bool) -> Self {
+        self.require_loaded = require_loaded;
+        self
+    }
+}
+
 impl Default for LocalRoutingThresholds {
     fn default() -> Self {
         Self {

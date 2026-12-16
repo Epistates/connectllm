@@ -57,6 +57,75 @@ pub struct CatalogModelEntry {
     pub source_url: String,
 }
 
+impl CatalogModelEntry {
+    /// An entry for `id` in `provider_family` with the given capabilities and nothing else
+    /// known: no aliases, no price, not ZDR, not deprecated.
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        provider_family: impl Into<String>,
+        capabilities: ModelCapabilities,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            aliases: Vec::new(),
+            provider_family: provider_family.into(),
+            capabilities,
+            pricing: None,
+            zdr: false,
+            deprecated: false,
+            checked_at: String::new(),
+            source_url: String::new(),
+        }
+    }
+
+    /// Sets [`aliases`](Self::aliases).
+    #[must_use]
+    pub fn with_aliases<I, S>(mut self, aliases: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.aliases = aliases.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets [`pricing`](Self::pricing).
+    #[must_use]
+    pub fn with_pricing(mut self, pricing: ModelPricing) -> Self {
+        self.pricing = Some(pricing);
+        self
+    }
+
+    /// Sets [`zdr`](Self::zdr).
+    #[must_use]
+    pub fn with_zdr(mut self, zdr: bool) -> Self {
+        self.zdr = zdr;
+        self
+    }
+
+    /// Sets [`deprecated`](Self::deprecated).
+    #[must_use]
+    pub fn with_deprecated(mut self, deprecated: bool) -> Self {
+        self.deprecated = deprecated;
+        self
+    }
+
+    /// Sets [`checked_at`](Self::checked_at).
+    #[must_use]
+    pub fn with_checked_at(mut self, checked_at: impl Into<String>) -> Self {
+        self.checked_at = checked_at.into();
+        self
+    }
+
+    /// Sets [`source_url`](Self::source_url).
+    #[must_use]
+    pub fn with_source_url(mut self, source_url: impl Into<String>) -> Self {
+        self.source_url = source_url.into();
+        self
+    }
+}
+
 /// A serializable catalog, the payload that [`sign_catalog`] signs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogSnapshot {

@@ -20,9 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. It shows in `Client::capabilities`, `ChatModel::capabilities` for the client,
   `list_models`, `list_local_models`, local routing's fit check and the gateway's model list for
   live endpoints.
+- Consuming `with_*` setters (all `#[must_use]`) for the config types a host builds by hand,
+  which are `#[non_exhaustive]` and so cannot be written as struct literals from another crate:
+  `ReasoningConfig`, `CacheControl::with_ttl`, `LocalModelInstance` (also new `new`),
+  `DiscoveredModel` (also new `new`), `FallbackModel`, `RerankRequest::with_top_n`,
+  `ToolDefinition::with_strict` and `with_cache_control`, `ModelDiscoveryOptions`,
+  `ModelCapabilities`, `CatalogModelEntry` (also new `new` and `with_aliases`), `RetryPolicy`,
+  `LocalRoutingThresholds` and `TransportConfig` (with `with_default_header`). These structs
+  stay `#[non_exhaustive]`, so adding a field later is not a breaking change; the setters, `new`
+  and `Default` are how other crates build them.
 - The client learns a window by itself when a chat or stream call fails with
   `LlmError::ContextOverflow` carrying a limit and the endpoint that refused (limits under 1,024 tokens are ignored; an
-  overflow with no endpoint is not learned from). Turn it off with `ClientBuilder::with_context_window_learning(false)`.
+  overflow with no endpoint is not learned from). Turn it off with
+  `ClientBuilder::with_context_window_learning(false)`.
 
 ### Changed
 

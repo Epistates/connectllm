@@ -69,6 +69,68 @@ pub struct TransportConfig {
     pub default_headers: Vec<(String, String)>,
 }
 
+impl TransportConfig {
+    /// Sets [`connect_timeout`](Self::connect_timeout).
+    #[must_use]
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+
+    /// Sets [`request_timeout`](Self::request_timeout).
+    #[must_use]
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
+    }
+
+    /// Sets [`max_response_bytes`](Self::max_response_bytes).
+    #[must_use]
+    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Sets [`max_stream_bytes`](Self::max_stream_bytes).
+    #[must_use]
+    pub fn with_max_stream_bytes(mut self, max_stream_bytes: usize) -> Self {
+        self.max_stream_bytes = max_stream_bytes;
+        self
+    }
+
+    /// Sets [`proxy_url`](Self::proxy_url).
+    #[must_use]
+    pub fn with_proxy_url(mut self, proxy_url: impl Into<String>) -> Self {
+        self.proxy_url = Some(proxy_url.into());
+        self
+    }
+
+    /// Sets [`root_ca_pem`](Self::root_ca_pem).
+    #[must_use]
+    pub fn with_root_ca_pem(mut self, root_ca_pem: impl Into<Vec<u8>>) -> Self {
+        self.root_ca_pem = Some(root_ca_pem.into());
+        self
+    }
+
+    /// Sets [`client_identity_pem`](Self::client_identity_pem).
+    #[must_use]
+    pub fn with_client_identity_pem(mut self, client_identity_pem: impl Into<Vec<u8>>) -> Self {
+        self.client_identity_pem = Some(client_identity_pem.into());
+        self
+    }
+
+    /// Adds a header sent on every request, see [`default_headers`](Self::default_headers).
+    #[must_use]
+    pub fn with_default_header(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.default_headers.push((name.into(), value.into()));
+        self
+    }
+}
+
 impl std::fmt::Debug for TransportConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TransportConfig")

@@ -207,8 +207,7 @@ fn audit_redaction_handles_unicode() {
 }
 
 fn raw_endpoint(base_url: &str, max_response_bytes: usize) -> RawHttpEndpoint {
-    let mut config = TransportConfig::default();
-    config.max_response_bytes = max_response_bytes;
+    let config = TransportConfig::default().with_max_response_bytes(max_response_bytes);
     RawHttpEndpoint {
         endpoint_id: "local".into(),
         base_url: base_url.into(),
