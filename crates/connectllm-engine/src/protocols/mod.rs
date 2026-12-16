@@ -332,6 +332,12 @@ pub(crate) fn drop_context_management(
 
 /// Leaves out [`ChatRequest::provider_betas`](connectllm_core::ChatRequest::provider_betas) on
 /// a protocol with no beta flags: a warning, or an error under `Strict`.
+#[cfg(any(
+    feature = "openai",
+    feature = "local",
+    feature = "gemini",
+    feature = "bedrock"
+))]
 pub(crate) fn drop_provider_betas(
     ctx: &CallContext,
     req: &connectllm_core::ChatRequest,

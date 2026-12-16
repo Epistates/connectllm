@@ -154,6 +154,13 @@ fn add_tool(tools: &mut Vec<ToolDefinition>, tool: ToolDefinition) {
 /// not moved into the system prompt. A turn-scoped message (`clear_at: next_user_message`)
 /// stays for the rest of the conversation, because nothing clears a user message. Each message
 /// adds a warning to `warnings`; under [`DegradationPolicy::Strict`] the request fails instead.
+#[cfg(any(
+    feature = "anthropic",
+    feature = "bedrock",
+    feature = "gemini",
+    feature = "gemini-interactions",
+    feature = "local"
+))]
 pub(crate) fn in_place_system_as_user(
     ctx: &CallContext,
     endpoint: &str,
@@ -202,6 +209,7 @@ pub(crate) fn in_place_system_as_user(
 
 /// Notes in `warnings` that a turn-scoped system message stays for the rest of the
 /// conversation on a protocol that keeps system messages in place but cannot clear them.
+#[cfg(any(feature = "openai", feature = "local"))]
 pub(crate) fn note_uncleared_reminders(
     protocol: &str,
     req: &ChatRequest,
