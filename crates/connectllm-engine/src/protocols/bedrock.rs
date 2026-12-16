@@ -1,9 +1,9 @@
 #[cfg(feature = "batch")]
 use crate::batch::{BatchRowRules, preflight_batch_submit, staged::Rows};
 use crate::protocols::claude::{
-    ClaudeRules, degrade, downgrade_forced_tool_choice, drop_prefill, enforce_claude_sampling,
-    excess_cache_breakpoints, parse_claude_model, plan_claude_thinking,
-    strip_thinking_incompatible_sampling,
+    BLOCK_BINDING_BETA, ClaudeRules, apply_block_binding, degrade, downgrade_forced_tool_choice,
+    drop_prefill, enforce_claude_sampling, excess_cache_breakpoints, parse_claude_model,
+    plan_claude_thinking, strip_thinking_incompatible_sampling,
 };
 use crate::protocols::{
     MAX_DISCOVERY_PAGES, StreamMeta, append_query_pair, check_discovery_cancelled, json_body,
@@ -697,7 +697,7 @@ impl BedrockConverseAdapter {
         }
 
         if let Some(rules) = &claude_rules {
-            let plan = plan_claude_thinking(
+            let mut plan = plan_claude_thinking(
                 ctx,
                 &self.endpoint_id,
                 &req.model,
@@ -707,6 +707,12 @@ impl BedrockConverseAdapter {
                 req.max_output_tokens,
                 "Bedrock",
                 &mut warnings,
+            )?;
+            apply_block_binding(
+                &self.endpoint_id,
+                &req.model,
+                req.reasoning.as_ref(),
+                &mut plan,
             )?;
             enforce_claude_sampling(
                 ctx,
@@ -728,10 +734,16 @@ impl BedrockConverseAdapter {
                 );
             }
             if let Some(thinking) = plan.thinking {
-                body.insert(
-                    "additionalModelRequestFields".into(),
-                    json!({ "thinking": thinking }),
-                );
+                let mut fields = json!({ "thinking": thinking });
+                // The beta goes in the body here, not in a header.
+                if req
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|r| r.prefix_mismatch_behavior.is_some())
+                {
+                    fields["anthropic_beta"] = json!([BLOCK_BINDING_BETA]);
+                }
+                body.insert("additionalModelRequestFields".into(), fields);
             }
             if let Some(eff) = plan.effort {
                 // Converse takes effort natively, beside any `textFormat`.
@@ -1354,6 +1366,8 @@ impl ChatModel for BedrockConverseAdapter {
                     caps.batch = self.batch_capabilities(model);
                 }
                 caps.zdr = false;
+                caps.preserved_thinking =
+                    ClaudeRules::for_model(model).is_some_and(|r| r.preserved_thinking);
                 caps
             })
         })

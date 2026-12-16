@@ -115,6 +115,13 @@ pub(crate) enum FastMode {
 #[cfg(feature = "anthropic")]
 pub(crate) const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 
+/// The beta flag `thinking.block_binding` and the response's `input_transformations` need.
+pub(crate) const BLOCK_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// The beta flag a turn-scoped (`clear_at`) system message needs.
+#[cfg(feature = "anthropic")]
+pub(crate) const CLEAR_AT_BETA: &str = "mid-conversation-system-clear-at-2026-08-21";
+
 /// What one Claude model accepts, from a single table that the Anthropic Messages and Bedrock
 /// Converse adapters both consult, so their rules can't drift apart.
 ///
@@ -154,6 +161,14 @@ pub(crate) struct ClaudeRules {
     /// the models with classifier refusals except Haiku 5.5, which has none (Opus 5 and 5.5,
     /// Sonnet 5.5, Fable and Mythos).
     pub refusal_fallbacks: bool,
+    /// Preserved thinking: each thinking block is bound to what came before it, and
+    /// `thinking.block_binding` is accepted (Fable and Mythos 5.1 and later, Opus, Sonnet and
+    /// Haiku 5.5 and later).
+    pub preserved_thinking: bool,
+    /// Mid-conversation `role: "system"` messages are accepted on the Messages API (Fable and
+    /// Mythos 5, Opus 4.8 and later, Sonnet and Haiku 5.5 and later; Sonnet 5 is the one
+    /// current model that rejects them).
+    pub mid_conversation_system: bool,
 }
 
 impl ClaudeRules {
@@ -173,6 +188,8 @@ impl ClaudeRules {
         current_server_tools: false,
         compaction: false,
         refusal_fallbacks: false,
+        preserved_thinking: false,
+        mid_conversation_system: false,
     };
 
     /// Claude 4.7 and later share these; each model's row changes what differs.
@@ -190,6 +207,8 @@ impl ClaudeRules {
         current_server_tools: true,
         compaction: true,
         refusal_fallbacks: false,
+        preserved_thinking: false,
+        mid_conversation_system: false,
     };
 
     /// The rules for `model`, or `None` when the id doesn't name a Claude model this table
@@ -218,6 +237,8 @@ impl ClaudeRules {
                     FastMode::Unsupported
                 },
                 refusal_fallbacks: true,
+                preserved_thinking: version >= (5, 1),
+                mid_conversation_system: true,
                 ..modern
             },
             "opus" if version >= (5, 5) => Self {
@@ -225,22 +246,28 @@ impl ClaudeRules {
                 forced_tool_choice: false,
                 fast_mode: FastMode::Native,
                 refusal_fallbacks: true,
+                preserved_thinking: true,
+                mid_conversation_system: true,
                 ..modern
             },
             "opus" if version >= (5, 0) => Self {
                 thinking_off: ThinkingOff::DisabledUpToHigh,
                 fast_mode: FastMode::Beta,
                 refusal_fallbacks: true,
+                mid_conversation_system: true,
                 ..modern
             },
             "opus" if version >= (4, 7) => Self {
                 priority_tier: true,
+                mid_conversation_system: version >= (4, 8),
                 ..modern
             },
             "sonnet" if version >= (5, 5) => Self {
                 thinking_off: ThinkingOff::BetweenToolsUpToHigh,
                 forced_tool_choice: false,
                 refusal_fallbacks: true,
+                preserved_thinking: true,
+                mid_conversation_system: true,
                 ..modern
             },
             "sonnet" if version >= (5, 0) => Self {
@@ -249,6 +276,8 @@ impl ClaudeRules {
             },
             "haiku" if version >= (5, 0) => Self {
                 thinking_off: ThinkingOff::DisabledUpToHigh,
+                preserved_thinking: version >= (5, 5),
+                mid_conversation_system: version >= (5, 5),
                 ..modern
             },
             "opus" | "sonnet" if version == (4, 6) => Self {
@@ -613,6 +642,40 @@ pub(crate) fn plan_claude_thinking(
         effort: None,
         max_tokens,
     })
+}
+
+/// Adds `thinking.block_binding.prefix_mismatch_behavior` to `plan` when the request sets
+/// [`ReasoningConfig::prefix_mismatch_behavior`].
+///
+/// The setting needs thinking on, and a reasoning config with no effort already plans adaptive
+/// thinking, so only a request whose thinking is off (the model's off switch, a forced tool
+/// choice, or a budget-only model with no budget) fails here with an
+/// [`LlmError::InvalidRequest`], where the provider would answer with a 400. The caller adds
+/// [`BLOCK_BINDING_BETA`].
+pub(crate) fn apply_block_binding(
+    endpoint: &str,
+    model: &str,
+    reasoning: Option<&ReasoningConfig>,
+    plan: &mut ClaudeThinkingPlan,
+) -> Result<(), LlmError> {
+    let Some(behavior) = reasoning.and_then(|r| r.prefix_mismatch_behavior) else {
+        return Ok(());
+    };
+    if !plan.thinking_on() {
+        return Err(LlmError::InvalidRequest {
+            message: format!(
+                "`prefix_mismatch_behavior` needs thinking on, and thinking is off for `{model}`; \
+                 turn thinking on or leave the setting unset"
+            ),
+            provenance: Box::new(
+                ErrorProvenance::for_endpoint(endpoint.to_string()).with_model(model.to_string()),
+            ),
+        });
+    }
+    if let Some(thinking) = plan.thinking.as_mut() {
+        thinking["block_binding"] = json!({ "prefix_mismatch_behavior": behavior.as_str() });
+    }
+    Ok(())
 }
 
 /// The plan for [`ReasoningEffort::None`]: the model's off switch, nothing where omitting

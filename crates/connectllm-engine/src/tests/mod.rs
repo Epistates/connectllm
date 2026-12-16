@@ -83,6 +83,8 @@ mod model_discovery;
 mod openai_wire;
 #[cfg(all(feature = "gcp-auth", feature = "vcr"))]
 mod pipeline_and_security;
+#[cfg(all(feature = "anthropic", feature = "bedrock"))]
+mod preserved_thinking;
 #[cfg(all(
     feature = "openai",
     feature = "anthropic",

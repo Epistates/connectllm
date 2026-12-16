@@ -1507,6 +1507,23 @@ pub(crate) fn classify_http_error(
         };
     }
 
+    // Anthropic's prefix check: "messages.1.content.0: Invalid `signature` in `thinking` block.
+    // The block is bound to a different conversation. ...". Only that sentence is stable.
+    if status == StatusCode::BAD_REQUEST
+        && lower_all.contains("is bound to a different conversation")
+    {
+        let path = message
+            .split_once(": ")
+            .map(|(head, _)| head)
+            .filter(|head| head.starts_with("messages.") && !head.contains(char::is_whitespace))
+            .map(str::to_string);
+        return LlmError::ThinkingBindingMismatch {
+            message,
+            path,
+            provenance: Box::new(provenance.clone()),
+        };
+    }
+
     if status.is_client_error() && is_content_filter_text(&lower_all) {
         return LlmError::ContentFiltered {
             message,
@@ -1683,6 +1700,39 @@ mod tests {
             r#"{"error":{"code":"content_filter","message":"filtered"}}"#,
         );
         assert!(matches!(err, LlmError::ContentFiltered { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_failed_prefix_check_is_its_own_error_with_the_block_path() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\"."}}"#;
+        let err = classify(400, body);
+        let LlmError::ThinkingBindingMismatch {
+            path, provenance, ..
+        } = &err
+        else {
+            panic!("{err:?}");
+        };
+        assert_eq!(path.as_deref(), Some("messages.1.content.0"));
+        assert_eq!(provenance.http_status, Some(400));
+        assert_eq!(
+            err.disposition(),
+            connectllm_core::ErrorDisposition::HaltPipeline
+        );
+        // No path in the message, and a header-missing variant of it.
+        let err = classify(
+            400,
+            r#"{"error":{"message":"Invalid `signature` in `thinking` block. The block is bound to a different conversation. That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header."}}"#,
+        );
+        assert!(
+            matches!(err, LlmError::ThinkingBindingMismatch { path: None, .. }),
+            "{err:?}"
+        );
+        // Another 400 about a signature stays a plain invalid request.
+        let err = classify(
+            400,
+            r#"{"error":{"message":"messages.1.content.0: Invalid `signature` in `thinking` block"}}"#,
+        );
+        assert!(matches!(err, LlmError::InvalidRequest { .. }), "{err:?}");
     }
 
     #[test]

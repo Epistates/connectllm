@@ -1,9 +1,9 @@
 use crate::protocols::anthropic_context;
 use crate::protocols::claude::{
-    ClaudeRules, DEFAULT_MAX_TOKENS, FAST_MODE_BETA, FastMode, degrade,
-    downgrade_forced_tool_choice, drop_prefill, enforce_claude_sampling, excess_cache_breakpoints,
-    map_claude_stop_reason, parse_claude_model, plan_claude_thinking,
-    strip_thinking_incompatible_sampling,
+    BLOCK_BINDING_BETA, CLEAR_AT_BETA, ClaudeRules, DEFAULT_MAX_TOKENS, FAST_MODE_BETA, FastMode,
+    apply_block_binding, degrade, downgrade_forced_tool_choice, drop_prefill,
+    enforce_claude_sampling, excess_cache_breakpoints, map_claude_stop_reason, parse_claude_model,
+    plan_claude_thinking, strip_thinking_incompatible_sampling,
 };
 use crate::protocols::sse::{SseFrame, SseParser};
 use crate::protocols::{
@@ -15,11 +15,11 @@ use crate::time::parse_rfc3339_epoch_secs;
 use crate::transport::{HttpTransport, RawHttpEndpoint, extract_request_id, forward_raw_transport};
 use connectllm_core::{
     AuthSigner, BoxFuture, BoxStream, BuiltinTool, CacheControl, CacheTtl, CallContext,
-    CapabilityLevel, ChatModel, ChatRequest, ChatResponse, ContentBlock, DiscoveredModel,
-    ErrorProvenance, FinishReason, LlmError, MediaKind, MediaSource, Message, ModelCapabilities,
-    ModelDiscovery, OpaqueToken, RawHttpRequest, ReasoningBlock, ResponseMeta, Role, StreamEvent,
-    TokenCountInput, TokenCountModel, TokenCountRequest, TokenCountResponse, ToolChoice,
-    ToolResultContent, Usage, UsageIteration, WireProtocol,
+    CapabilityLevel, ChatModel, ChatRequest, ChatResponse, ClearAt, ContentBlock, DiscoveredModel,
+    ErrorProvenance, FinishReason, InputTransformation, LlmError, MediaKind, MediaSource, Message,
+    ModelCapabilities, ModelDiscovery, OpaqueToken, RawHttpRequest, ReasoningBlock, ResponseMeta,
+    Role, StreamEvent, TokenCountInput, TokenCountModel, TokenCountRequest, TokenCountResponse,
+    ToolChoice, ToolResultContent, Usage, UsageIteration, WireProtocol,
 };
 use futures_util::StreamExt;
 use http::Method;
@@ -36,7 +36,8 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// model discovery (`/v1/models`) and raw pass-through. Every request carries
 /// `anthropic-version: 2023-06-01`; `anthropic-beta` flags are added for features the request
 /// uses (MCP servers, fast mode on models where it is a research preview, context editing,
-/// compaction, refusal fallbacks) after any set with
+/// compaction, refusal fallbacks, `prefix_mismatch_behavior`, turn-scoped system messages) after
+/// any set with
 /// [`with_beta_headers`](Self::with_beta_headers).
 ///
 /// [`ChatRequest::context_edits`] map to `context_management`, [`ChatRequest::compaction`] to
@@ -154,6 +155,21 @@ impl AnthropicAdapter {
             && (!req.mcp_servers.is_empty() || req.extra_params.contains_key("mcp_servers"))
         {
             push_unique("mcp-client-2025-11-20");
+        }
+        if req
+            .reasoning
+            .as_ref()
+            .is_some_and(|r| r.prefix_mismatch_behavior.is_some())
+        {
+            push_unique(BLOCK_BINDING_BETA);
+        }
+        let rules = ClaudeRules::for_model(&req.model);
+        if req.messages.iter().any(|m| {
+            m.role == Role::System
+                && m.clear_at == Some(ClearAt::NextUserMessage)
+                && rules.is_none_or(|r| r.mid_conversation_system)
+        }) {
+            push_unique(CLEAR_AT_BETA);
         }
         // The Files API and one-hour cache TTLs are generally available and need no beta.
         if req.speed.as_deref() == Some("fast")
@@ -316,6 +332,19 @@ impl AnthropicAdapter {
 
         for msg in &req.messages {
             match msg.role {
+                Role::System if msg.clear_at.is_some() => {
+                    if let Some(entry) = self.encode_in_place_system(
+                        ctx,
+                        req,
+                        &rules,
+                        known_model,
+                        msg,
+                        &mut warnings,
+                    )? {
+                        // Never merged with a neighbour: it keeps its place in the prompt.
+                        messages.push(entry);
+                    }
+                }
                 Role::System | Role::Developer => {
                     for block in &msg.content {
                         if let ContentBlock::Text {
@@ -615,7 +644,7 @@ impl AnthropicAdapter {
         }
         let forced_tool_choice = is_forced_choice(tool_choice.as_ref());
 
-        let plan = plan_claude_thinking(
+        let mut plan = plan_claude_thinking(
             ctx,
             &self.endpoint_id,
             &req.model,
@@ -625,6 +654,12 @@ impl AnthropicAdapter {
             req.max_output_tokens,
             "Anthropic",
             &mut warnings,
+        )?;
+        apply_block_binding(
+            &self.endpoint_id,
+            &req.model,
+            req.reasoning.as_ref(),
+            &mut plan,
         )?;
         enforce_claude_sampling(
             ctx,
@@ -914,6 +949,8 @@ impl AnthropicAdapter {
         let usage = val.get("usage").map(parse_usage).unwrap_or_default();
         let served_by_fallback = anthropic_context::fallback_model(&usage).is_some();
         let applied_context_edits = anthropic_context::applied_edits(&val);
+        let input_transformations =
+            InputTransformation::list_from_value(val.get("input_transformations"));
 
         Ok({
             let mut resp = ChatResponse::new(Message::new(Role::Assistant, blocks), finish_reason);
@@ -926,6 +963,7 @@ impl AnthropicAdapter {
                 meta.stop_details = val.get("stop_details").filter(|d| !d.is_null()).cloned();
                 meta.served_by_fallback = served_by_fallback;
                 meta.applied_context_edits = applied_context_edits;
+                meta.input_transformations = input_transformations;
                 meta.provider_request_id = provider_request_id;
                 meta.provider_response_id = response_id;
                 meta.total_latency_ms = total_latency_ms;
@@ -940,6 +978,65 @@ impl AnthropicAdapter {
 }
 
 impl AnthropicAdapter {
+    /// A mid-conversation system message ([`Message::clear_at`]) as a `role: "system"` entry
+    /// that stays where it is in `messages`, or `None` when the model doesn't accept one (a
+    /// warning under the call's degradation policy, an error under `Strict`) or it holds no
+    /// text. A turn-scoped one is text only and carries no `cache_control`.
+    fn encode_in_place_system(
+        &self,
+        ctx: &CallContext,
+        req: &ChatRequest,
+        rules: &ClaudeRules,
+        known_model: bool,
+        msg: &Message,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Value>, LlmError> {
+        let model = req.model.as_str();
+        if known_model && !rules.mid_conversation_system {
+            degrade(
+                ctx,
+                &self.endpoint_id,
+                model,
+                format!("mid-conversation system messages on {model}"),
+                format!(
+                    "Anthropic `{model}` does not accept mid-conversation system messages; left it out"
+                ),
+                warnings,
+            )?;
+            return Ok(None);
+        }
+        let turn_scoped = msg.clear_at == Some(ClearAt::NextUserMessage);
+        let mut blocks = Vec::new();
+        for block in &msg.content {
+            let ContentBlock::Text {
+                text,
+                cache_control,
+            } = block
+            else {
+                continue;
+            };
+            let mut obj = json!({ "type": "text", "text": text });
+            if let Some(cc) = cache_control {
+                if turn_scoped {
+                    warnings.push(
+                        "a turn-scoped system message takes no cache breakpoint; dropped it".into(),
+                    );
+                } else {
+                    obj["cache_control"] = encode_cache_control(cc);
+                }
+            }
+            blocks.push(obj);
+        }
+        if blocks.is_empty() {
+            return Ok(None);
+        }
+        let mut entry = json!({ "role": "system", "content": blocks });
+        if turn_scoped {
+            entry["clear_at"] = json!(ClearAt::NextUserMessage.as_str());
+        }
+        Ok(Some(entry))
+    }
+
     /// Encodes a provider-hosted tool as an Anthropic server tool, choosing the newest version
     /// the model accepts. Tools Anthropic doesn't host fail under `Strict` and are dropped with
     /// a warning otherwise.
@@ -1328,6 +1425,9 @@ pub(crate) struct AnthropicStreamDecoder {
     served_by_fallback: bool,
     /// `context_management.applied_edits` from `message_delta`.
     applied_context_edits: Vec<connectllm_core::AppliedContextEdit>,
+    /// `input_transformations` from `message_start`, replaced by the one on `message_delta`
+    /// when that has one (after a mid-stream fallback, the final one counts).
+    input_transformations: Vec<InputTransformation>,
     parser: SseParser,
 }
 
@@ -1356,6 +1456,7 @@ impl AnthropicStreamDecoder {
             stop_details: None,
             served_by_fallback: false,
             applied_context_edits: Vec::new(),
+            input_transformations: Vec::new(),
             parser: SseParser::new(),
         }
     }
@@ -1442,6 +1543,8 @@ impl AnthropicStreamDecoder {
                         if let Some(u) = msg.get("usage") {
                             self.merge_usage(u);
                         }
+                        self.input_transformations =
+                            InputTransformation::list_from_value(msg.get("input_transformations"));
                     }
                     self.meta.ensure_started(out);
                 }
@@ -1633,6 +1736,13 @@ impl AnthropicStreamDecoder {
                     if !edits.is_empty() {
                         self.applied_context_edits = edits;
                     }
+                    if let Some(list) = val
+                        .get("input_transformations")
+                        .or_else(|| val.pointer("/delta/input_transformations"))
+                    {
+                        self.input_transformations =
+                            InputTransformation::list_from_value(Some(list));
+                    }
                     if let Some(u) = val.get("usage") {
                         self.merge_usage(u);
                         if let Some(served) = anthropic_context::fallback_model(&self.usage) {
@@ -1654,6 +1764,8 @@ impl AnthropicStreamDecoder {
                         meta.served_by_fallback = self.served_by_fallback;
                         meta.applied_context_edits =
                             std::mem::take(&mut self.applied_context_edits);
+                        meta.input_transformations =
+                            std::mem::take(&mut self.input_transformations);
                     }
                 }
                 "error" => {
@@ -1713,6 +1825,8 @@ impl ChatModel for AnthropicAdapter {
                 caps.reasoning = CapabilityLevel::Native;
                 caps.prompt_caching = CapabilityLevel::Native;
                 caps.vision = CapabilityLevel::Native;
+                caps.preserved_thinking =
+                    ClaudeRules::for_model(model).is_some_and(|r| r.preserved_thinking);
                 caps
             })
         })

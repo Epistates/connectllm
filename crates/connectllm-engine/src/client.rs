@@ -2467,6 +2467,12 @@ impl Client {
             .windows
             .cap(&self.catalog, endpoint, model, Some(caps.context_window))
             .unwrap_or(caps.context_window);
+        // An alias such as `claude-fable` names no version the adapter could read; the
+        // catalog knows which model it stands for.
+        caps.preserved_thinking |= self
+            .catalog
+            .resolve(model)
+            .is_some_and(|entry| entry.capabilities.preserved_thinking);
         caps
     }
 
