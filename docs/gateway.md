@@ -171,7 +171,9 @@ Keys, PII policy, budget and metering apply on both paths.
   rates. Pass-through relays the body and the response unchanged, so thinking blocks with
   empty text, `block_binding` and `input_transformations` reach their destination as sent. A
   translated Anthropic request keeps `role: "system"` messages in place for an Anthropic
-  upstream, maps `block_binding` and `clear_at`, and returns `input_transformations` on the
+  upstream, maps `block_binding` and `clear_at`, reads `tool_addition` and `tool_removal`
+  blocks and `defer_loading` (an upstream that is not Anthropic gets them folded into its
+  tool list, with a warning), and returns `input_transformations` on the
   message, or on the final `message_delta` of a stream (the stream's `message_start` goes out
   before the upstream answers).
 - The gateway's own span continues the caller's W3C `traceparent`; the caller's header is not

@@ -82,6 +82,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.github/workflows/release.yml` publishes the five crates in dependency order when a `v*`
   tag is pushed, with crates.io Trusted Publishing, after the same checks as CI. `RELEASING.md`
   lists the crates.io settings each crate needs.
+- Mid-conversation tool changes and deferred tools, so tools can change without invalidating the
+  thinking already in a conversation:
+  - New `ContentBlock::ToolAddition { tool: ToolOffer }` and `ContentBlock::ToolRemoval { tool:
+    ToolReference }` for a `Role::System` message (`Message::system_tool_changes`,
+    `ContentBlock::add_tool`, `offer_tool`, `remove_tool`). `ToolReference` is `Tool`,
+    `McpTool` or `McpToolset`; `ToolOffer` is `Reference`, `Definition(ToolDefinition)` or
+    `Raw` (a definition the IR does not model, such as an `mcp_toolset`, kept verbatim).
+  - New `ToolDefinition::defer_loading` (`with_defer_loading`), sent as `defer_loading`.
+  - Anthropic Messages sends the blocks as `tool_addition` and `tool_removal` entries of an
+    in-place `role: "system"` message, and adds the beta by itself: `inline-tools-2026-09-15`
+    when a change defines a tool, `mid-conversation-tool-changes-2026-07-01` when it only
+    names declared tools, plus `mcp-client-2026-09-15` for an `mcp_toolset`. A tool change in
+    a turn-scoped (`clear_at: next_user_message`) message, or in a user or assistant message, is
+    an `InvalidRequest` before the request is sent. The same applies to token counting and
+    batches.
+  - Every other protocol (OpenAI Chat and Responses, Gemini, Gemini Interactions, local
+    runtimes, Bedrock Converse), and an Anthropic model that takes no system message in the
+    middle of a conversation, folds the changes into the request's tool list: added tools join
+    it, removed tools leave it, offering a declared tool changes nothing, and MCP references and
+    definitions that are not plain function tools are dropped. `defer_loading` is cleared, so
+    deferred tools are sent as ordinary ones. Each of these adds a warning to
+    `ResponseMeta::warnings`; under `DegradationPolicy::Strict` the request fails with
+    `UnsupportedCapability` (`mid-conversation tool changes`, `tool defer_loading`).
+  - The gateway's Anthropic dialect reads `tool_addition` and `tool_removal` blocks in system
+    messages and `defer_loading` on tools.
+- Bedrock Converse and preserved thinking, from the published Converse and Bedrock user guide
+  shapes (nothing was run against Bedrock):
+  - A request that sets `prefix_mismatch_behavior` also sends
+    `additionalModelResponseFieldPaths: ["/input_transformations"]`, and
+    `ResponseMeta::input_transformations` is read from `additionalModelResponseFields` on a
+    Converse response and from `messageStop` on a ConverseStream. The AWS guide says Converse
+    returns the array; a report on re:Post says ConverseStream does not send it in
+    `messageStop`, so on a stream it may stay empty.
+  - Converse `citationsContent` blocks decode to a `Text` block whose `citations` hold the
+    Converse citations (`Citation::protocol` is `bedrock`; `kind` names the location, `title`
+    is typed, and `source`, `sourceContent` and `location` stay in `extra`), and ConverseStream
+    `citation` deltas become `StreamEvent::Citation` with the whole citation. An assistant turn
+    with such a block is sent back as `citationsContent`.
+  - A document that carries Anthropic's `citations: {"enabled": true}` and `context` (see the
+    new `extra` on media below) sends `citations` and `context` on the Converse `document`.
+- Fields of Anthropic `document`, `image` and `tool_result` blocks that the IR does not
+  model (`title`, `context`, `citations` and what Anthropic adds later) are kept: new `extra` on
+  `ContentBlock::Media`, `ContentBlock::ToolResult` and `ToolResultContent::Media`, and new
+  `ToolResultContent::Opaque { provider, item }` for the `search_result` and `tool_reference`
+  parts of a tool result and for a media part with a source the IR does not model. The gateway's
+  Anthropic ingress fills them, the Anthropic adapters send them back, and a document or image
+  with a source type the IR does not model (a `content` document) stays whole as an
+  `ContentBlock::Opaque`. Other protocols drop an Anthropic-only tool result part with a
+  warning.
 
 
 ### Breaking
@@ -113,6 +162,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not know. A beta is never removed from the header. `GatewayState::anthropic_beta_allowlist`
   has the same meaning.
 - Gateway: a Responses request with `background: true` is no longer always a 400. See Added.
+- `ContentBlock::Media` and `ContentBlock::ToolResult` have a new field, `extra`, and
+  `ToolResultContent::Media` has a new field, `extra`. Code that builds them with a struct
+  literal must add `extra: Default::default()`, and a pattern that names every field needs
+  `..`. `ToolResultContent` has a new variant, `Opaque`, and `ContentBlock` has the new variants
+  `ToolAddition` and `ToolRemoval`; both enums are `#[non_exhaustive]`, so a `match` with a
+  wildcard arm is unaffected. The serialized forms are unchanged when the fields are empty.
+  `ToolDefinition::defer_loading` is a new field of a `#[non_exhaustive]` struct and reads as
+  `false` from older JSON.
 
 ### Changed
 
@@ -128,6 +185,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   routes. It used to answer every pass-through with a fixed content type and no upstream
   headers.
 - New `HttpTransport::send_stream_passing_errors`, the transport call behind it.
+- The gateway's Anthropic ingress no longer fails a request with a `tool_result` part of type
+  `search_result` or `tool_reference`, or a `document` or `image` with a source other than
+  `base64`, `text`, `url` or `file`: they are kept for an Anthropic upstream. An unknown part
+  type in a tool result is still refused.
+- A text document (`text/plain`) goes to Anthropic Messages as a `text` source, as the client
+  sent it, instead of as base64.
+- Bedrock Converse notes in the response's warnings that it sent a `clear_at` system message
+  in `system`: Converse takes no system message in the middle of a conversation (the
+  InvokeModel API does).
 
 ### Fixed
 
