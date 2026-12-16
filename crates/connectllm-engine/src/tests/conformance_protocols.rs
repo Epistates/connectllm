@@ -1266,12 +1266,14 @@ fn anthropic_spec_conformance_headers_cache_thinking_and_stream_errors() {
                     }),
                     citations: Vec::new(),
                     extra: Default::default(),
+                    provider_item: Default::default(),
                 },
                 ContentBlock::Text {
                     text: "5m cache".into(),
                     cache_control: Some(CacheControl::ephemeral_5m()),
                     citations: Vec::new(),
                     extra: Default::default(),
+                    provider_item: Default::default(),
                 },
                 ContentBlock::Media {
                     extra: Default::default(),

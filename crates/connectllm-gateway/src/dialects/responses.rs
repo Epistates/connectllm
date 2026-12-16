@@ -17,7 +17,8 @@ use connectllm_core::{
     Message, OpaqueToken, ReasoningBlock, ReasoningConfig, Role, StreamEvent, TokenLogProb,
     ToolChoice, ToolDefinition, Usage, Verbosity,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 
 /// The protocol name of Responses opaque blocks and tokens.
 const PROTOCOL: &str = "open_responses";
@@ -204,7 +205,16 @@ fn input_item(
                 Some("user") | None => Role::User,
                 Some(other) => return Err(format!("unsupported message role `{other}`")),
             };
-            push_turn(messages, role, openai_content(item.get("content"))?);
+            let mut blocks = openai_content(item.get("content"))?;
+            // `phase` and any other item field go back with the text. The item's `id` and
+            // `status` are this gateway's, so they are not kept.
+            let fields = item_fields(item);
+            for block in &mut blocks {
+                if let ContentBlock::Text { provider_item, .. } = block {
+                    provider_item.clone_from(&fields);
+                }
+            }
+            push_turn(messages, role, blocks);
         }
         Some("compaction") => {
             let token = connectllm_engine::protocols::compaction_token(item)
@@ -474,8 +484,33 @@ fn text_part(text: &str, logprobs: &[Value], annotations: &[Value]) -> Value {
     json!({"type": "output_text", "text": text, "annotations": annotations, "logprobs": logprobs})
 }
 
-fn message_item(id: &str, status: &str, parts: Vec<Value>) -> Value {
-    json!({"id": id, "type": "message", "status": status, "role": "assistant", "content": parts})
+/// A message output item with `fields` from the text's [`provider_item`] besides its own id
+/// and status.
+///
+/// [`provider_item`]: connectllm_core::ContentBlock::Text::provider_item
+fn message_item(id: &str, status: &str, parts: Vec<Value>, fields: &Map<String, Value>) -> Value {
+    let mut item = item_fields_of(fields);
+    item.insert("id".into(), json!(id));
+    item.insert("type".into(), json!("message"));
+    item.insert("status".into(), json!(status));
+    item.insert("role".into(), json!("assistant"));
+    item.insert("content".into(), Value::Array(parts));
+    Value::Object(item)
+}
+
+/// The fields of a message item a client sees and sends back besides its content (`phase`):
+/// all but `type`, `role`, `content`, `id` and `status`.
+fn item_fields_of(fields: &Map<String, Value>) -> Map<String, Value> {
+    fields
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "type" | "role" | "content" | "id" | "status"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// [`item_fields_of`] for a message item from the client.
+fn item_fields(item: &Value) -> Map<String, Value> {
+    item.as_object().map(item_fields_of).unwrap_or_default()
 }
 
 /// A reasoning item's `encrypted_content`: a Responses upstream's encrypted reasoning as is,
@@ -600,23 +635,31 @@ pub(super) fn render_open_responses(resp: &ChatResponse) -> Value {
         .filter(|id| id.starts_with("resp_"))
         .map_or_else(|| random_id("resp_"), str::to_string);
     let mut output: Vec<Value> = Vec::new();
-    // Consecutive text blocks are the parts of one message item.
-    let mut message: Option<(usize, Vec<Value>)> = None;
-    let flush = |output: &mut Vec<Value>, message: &mut Option<(usize, Vec<Value>)>| {
-        if let Some((index, parts)) = message.take() {
-            output[index] = message_item(&item_id("msg", &id, index), "completed", parts);
+    // Consecutive text blocks of one output item are the parts of one message item.
+    type Building = (usize, Vec<Value>, Map<String, Value>);
+    let mut message: Option<Building> = None;
+    let flush = |output: &mut Vec<Value>, message: &mut Option<Building>| {
+        if let Some((index, parts, fields)) = message.take() {
+            output[index] = message_item(&item_id("msg", &id, index), "completed", parts, &fields);
         }
     };
     let logprobs: Vec<Value> = resp.logprobs.iter().map(logprob_json).collect();
     let mut logprobs = Some(logprobs);
     for block in &resp.message.content {
         if let ContentBlock::Text {
-            text, citations, ..
+            text,
+            citations,
+            provider_item,
+            ..
         } = block
         {
-            let (_, parts) = message.get_or_insert_with(|| {
+            let fields = item_fields_of(provider_item);
+            if message.as_ref().is_some_and(|(_, _, open)| *open != fields) {
+                flush(&mut output, &mut message);
+            }
+            let (_, parts, _) = message.get_or_insert_with(|| {
                 output.push(Value::Null);
-                (output.len() - 1, Vec::new())
+                (output.len() - 1, Vec::new(), fields)
             });
             // A Responses upstream's annotations, as it sent them; other citations are dropped.
             let annotations = Citation::list_to_wire(PROTOCOL, citations);
@@ -688,6 +731,8 @@ struct OpenMessage {
     block: usize,
     /// The content parts; the last part is the one receiving deltas.
     parts: Vec<OpenPart>,
+    /// Item fields from the upstream (`phase`), see [`item_fields_of`].
+    fields: Map<String, Value>,
 }
 
 /// One `output_text` part as it streams.
@@ -752,6 +797,8 @@ pub(super) struct ResponsesSse {
     message: Option<OpenMessage>,
     reasoning: Option<OpenReasoning>,
     calls: Vec<OpenCall>,
+    /// Item fields the upstream sent for engine blocks, see [`item_fields_of`].
+    text_items: HashMap<usize, Map<String, Value>>,
 }
 
 impl ResponsesSse {
@@ -766,6 +813,7 @@ impl ResponsesSse {
             message: None,
             reasoning: None,
             calls: Vec::new(),
+            text_items: HashMap::new(),
         }
     }
 
@@ -941,6 +989,13 @@ impl ResponsesSse {
                 citation: Some(citation),
                 ..
             } => self.annotation(*block_index, citation, &mut out),
+            StreamEvent::TextItem { block_index, item } => {
+                // Read when the block's message opens; it opens with its first text.
+                self.text_items
+                    .entry(*block_index)
+                    .or_default()
+                    .extend(item_fields_of(item));
+            }
             _ => {}
         }
         Some(out)
@@ -1052,6 +1107,15 @@ impl ResponsesSse {
         logprob: Option<&TokenLogProb>,
         out: &mut Vec<String>,
     ) {
+        let fields = self.text_items.get(&block).cloned().unwrap_or_default();
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|m| m.block != block && m.fields != fields)
+        {
+            // Text of another upstream output item is another message.
+            self.close_message("completed", out);
+        }
         match &mut self.message {
             Some(m) if m.block == block => {}
             Some(m) => {
@@ -1071,7 +1135,7 @@ impl ResponsesSse {
             None => {
                 let index = self.output.len();
                 let id = item_id("msg", &self.id, index);
-                let item = message_item(&id, "in_progress", Vec::new());
+                let item = message_item(&id, "in_progress", Vec::new(), &fields);
                 self.output.push(item.clone());
                 self.events.push(
                     out,
@@ -1092,6 +1156,7 @@ impl ResponsesSse {
                     id,
                     block,
                     parts: vec![OpenPart::default()],
+                    fields,
                 });
             }
         }
@@ -1171,7 +1236,7 @@ impl ResponsesSse {
         };
         Self::finish_part(&mut self.events, &m, out);
         let parts = m.parts.iter().map(OpenPart::json).collect();
-        let item = message_item(&m.id, status, parts);
+        let item = message_item(&m.id, status, parts, &m.fields);
         self.output[m.index] = item.clone();
         self.events.push(
             out,

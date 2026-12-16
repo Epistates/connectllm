@@ -449,6 +449,14 @@ pub enum ContentBlock {
         /// protocol's (today only the Anthropic adapters set it); other protocols ignore it.
         #[serde(default, skip_serializing_if = "Map::is_empty")]
         extra: Map<String, Value>,
+        /// The fields of the provider's output item that holds this text, other than its
+        /// content: an OpenAI Responses `message` item's `id`, `status` and `phase` (which
+        /// Codex sends with GPT-5 and later). Consecutive text blocks with the same item are
+        /// the parts of one message. Only the OpenAI Responses adapter and the gateway's
+        /// Responses dialect read it; other protocols ignore it. Kept apart from
+        /// [`extra`](Self::Text::extra), which belongs to the text block itself.
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        provider_item: Map<String, Value>,
     },
     /// The model's reasoning. Keep it in history so it can be replayed.
     Reasoning(ReasoningBlock),
@@ -556,6 +564,7 @@ impl ContentBlock {
             cache_control: None,
             citations: Vec::new(),
             extra: Map::new(),
+            provider_item: Map::new(),
         }
     }
 
@@ -574,6 +583,7 @@ impl ContentBlock {
             cache_control: Some(cache_control),
             citations: Vec::new(),
             extra: Map::new(),
+            provider_item: Map::new(),
         }
     }
 
@@ -626,6 +636,7 @@ impl ContentBlock {
             cache_control: None,
             citations,
             extra: Map::new(),
+            provider_item: Map::new(),
         }
     }
 }

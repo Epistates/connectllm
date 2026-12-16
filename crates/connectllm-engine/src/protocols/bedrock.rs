@@ -393,6 +393,7 @@ impl BedrockConverseAdapter {
                                 cache_control,
                                 citations,
                                 extra,
+                                ..
                             } => {
                                 let cited = converse_citations_to_wire(citations);
                                 if cited.is_empty() {

@@ -252,14 +252,22 @@ impl OpenResponsesAdapter {
             };
 
             let mut msg_parts: Vec<Value> = Vec::new();
+            // The output item fields of the message being built from consecutive text blocks.
+            let mut msg_item = Map::new();
             for block in &msg.content {
                 match block {
                     ContentBlock::Text {
                         text,
                         cache_control,
                         citations,
+                        provider_item,
                         ..
                     } => {
+                        // Text from another output item starts a new message.
+                        if *provider_item != msg_item {
+                            flush_message(&mut input_items, role_str, &mut msg_parts, &msg_item);
+                            msg_item.clone_from(provider_item);
+                        }
                         // Assistant `output_text` parts take no breakpoint; the implicit one
                         // still caches the prefix.
                         if msg.role == Role::Assistant {
@@ -302,7 +310,7 @@ impl OpenResponsesAdapter {
                     }
                     ContentBlock::Reasoning(rb) => {
                         // Items keep their order relative to the message parts around them.
-                        flush_message(&mut input_items, role_str, &mut msg_parts);
+                        flush_message(&mut input_items, role_str, &mut msg_parts, &msg_item);
                         if let Some(item) = reasoning_input_item(rb) {
                             input_items.push(item);
                         }
@@ -314,7 +322,7 @@ impl OpenResponsesAdapter {
                         provider_item_id,
                         ..
                     } => {
-                        flush_message(&mut input_items, role_str, &mut msg_parts);
+                        flush_message(&mut input_items, role_str, &mut msg_parts, &msg_item);
                         let mut fc = json!({
                             "type": "function_call",
                             "call_id": id,
@@ -335,7 +343,7 @@ impl OpenResponsesAdapter {
                         cache_control,
                         ..
                     } => {
-                        flush_message(&mut input_items, role_str, &mut msg_parts);
+                        flush_message(&mut input_items, role_str, &mut msg_parts, &msg_item);
                         input_items.push(tool_result_item(
                             tool_use_id,
                             content,
@@ -346,7 +354,7 @@ impl OpenResponsesAdapter {
                         )?);
                     }
                     ContentBlock::Compaction { token } => {
-                        flush_message(&mut input_items, role_str, &mut msg_parts);
+                        flush_message(&mut input_items, role_str, &mut msg_parts, &msg_item);
                         if token.protocol != "open_responses" || token.value.is_empty() {
                             return Err(LlmError::invalid_request(
                                 "invalid Open Responses compaction token",
@@ -367,7 +375,7 @@ impl OpenResponsesAdapter {
                             item,
                             &mut warnings,
                         ) {
-                            flush_message(&mut input_items, role_str, &mut msg_parts);
+                            flush_message(&mut input_items, role_str, &mut msg_parts, &msg_item);
                             input_items.push(item.clone());
                         }
                     }
@@ -380,7 +388,7 @@ impl OpenResponsesAdapter {
                     }
                 }
             }
-            flush_message(&mut input_items, role_str, &mut msg_parts);
+            flush_message(&mut input_items, role_str, &mut msg_parts, &msg_item);
         }
 
         let mut body = Map::new();
@@ -828,6 +836,7 @@ impl OpenResponsesAdapter {
                         }));
                     }
                     "message" => {
+                        let first = blocks.len();
                         let parts = item.get("content").and_then(Value::as_array);
                         for part in parts.into_iter().flatten() {
                             if part.get("type").and_then(Value::as_str) == Some("refusal") {
@@ -848,6 +857,13 @@ impl OpenResponsesAdapter {
                             }
                             if let Some(lps) = part.get("logprobs").and_then(Value::as_array) {
                                 logprobs.extend(lps.iter().filter_map(parse_logprob_entry));
+                            }
+                        }
+                        // The item's `id`, `status` and `phase` go back with its text.
+                        let fields = message_item_fields(item);
+                        for block in &mut blocks[first..] {
+                            if let ContentBlock::Text { provider_item, .. } = block {
+                                provider_item.clone_from(&fields);
                             }
                         }
                     }
@@ -927,14 +943,33 @@ impl OpenResponsesAdapter {
 }
 
 /// Appends a `message` input item holding `parts`, if there are any, and empties `parts`.
-fn flush_message(items: &mut Vec<Value>, role: &str, parts: &mut Vec<Value>) {
+fn flush_message(
+    items: &mut Vec<Value>,
+    role: &str,
+    parts: &mut Vec<Value>,
+    item: &Map<String, Value>,
+) {
     if !parts.is_empty() {
-        items.push(json!({
-            "type": "message",
-            "role": role,
-            "content": std::mem::take(parts),
-        }));
+        let mut message = item.clone();
+        message.insert("type".into(), json!("message"));
+        message.insert("role".into(), json!(role));
+        message.insert("content".into(), Value::Array(std::mem::take(parts)));
+        items.push(Value::Object(message));
     }
+}
+
+/// The fields of a `message` output item other than its type, role and content: what goes
+/// back with its text (`id`, `status`, `phase`).
+fn message_item_fields(item: &Value) -> Map<String, Value> {
+    item.as_object()
+        .map(|fields| {
+            fields
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "type" | "role" | "content"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Fails under [`DegradationPolicy::Strict`](connectllm_core::DegradationPolicy::Strict);
@@ -1514,7 +1549,12 @@ impl OpenResponsesStreamDecoder {
                 "response.output_item.added" => {
                     if let Some(item) = val.get("item") {
                         let idx = self.item_block(&val, item);
-                        if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                        if item.get("type").and_then(Value::as_str) == Some("message") {
+                            out.push(Ok(StreamEvent::TextItem {
+                                block_index: idx,
+                                item: message_item_fields(item),
+                            }));
+                        } else if item.get("type").and_then(Value::as_str) == Some("reasoning") {
                             // The `rs_` id is final from here, before any summary delta.
                             out.push(Ok(StreamEvent::ReasoningStart {
                                 block_index: idx,
@@ -1663,7 +1703,11 @@ impl OpenResponsesStreamDecoder {
                                     }));
                                 }
                             }
-                            Some("message") | None => {}
+                            Some("message") => out.push(Ok(StreamEvent::TextItem {
+                                block_index: idx,
+                                item: message_item_fields(item),
+                            })),
+                            None => {}
                             // Hosted tool calls, MCP items and other provider-native items
                             // arrive whole once they are done.
                             Some(_) => out.push(Ok(StreamEvent::OpaqueBlock {

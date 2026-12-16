@@ -46,6 +46,7 @@ pub(crate) fn anthropic_messages_value(val: &Value) -> Result<ParsedIngressReque
                     cache_control: parse_cache_control(item.get("cache_control")),
                     citations: Vec::new(),
                     extra: Default::default(),
+                    provider_item: Default::default(),
                 });
             }
             if !blocks.is_empty() {
@@ -433,6 +434,7 @@ fn content_block(item: &Value) -> Result<ContentBlock, String> {
                 cache_control: parse_cache_control(item.get("cache_control")),
                 citations,
                 extra,
+                provider_item: Default::default(),
             }
         }
         "thinking" => ContentBlock::Reasoning(reasoning_block(item, "signature", false)),

@@ -1394,6 +1394,103 @@ fn chat_annotations_are_kept_but_not_sent_back() {
     }
 }
 
+/// Two message items as Codex gets them from GPT-5 and later: a commentary and a final answer.
+fn phased_messages() -> [Value; 2] {
+    [
+        json!({"type": "message", "id": "msg_a", "status": "completed", "role": "assistant",
+               "phase": "commentary",
+               "content": [{"type": "output_text", "text": "Looking.", "annotations": []}]}),
+        json!({"type": "message", "id": "msg_b", "status": "completed", "role": "assistant",
+               "phase": "final_answer",
+               "content": [{"type": "output_text", "text": "Done.", "annotations": []}]}),
+    ]
+}
+
+/// A message item's `id`, `status` and `phase` stay with its text, unary and streamed, and
+/// each message goes back as its own input item with them.
+#[test]
+fn responses_message_items_keep_id_and_phase() {
+    let [a, b] = phased_messages();
+    let body = json!({"id": "resp_p", "model": "gpt-6.2-sol", "status": "completed",
+        "output": [a, b], "usage": {"input_tokens": 3, "output_tokens": 2}});
+    let unary = responses()
+        .parse_response(body.to_string().as_bytes(), None, 1, Vec::new())
+        .unwrap();
+
+    let mut frames = vec![json!({"type": "response.created",
+        "response": {"id": "resp_p", "model": "gpt-6.2-sol"}})];
+    for (oi, item) in [&a, &b].into_iter().enumerate() {
+        let mut opened = item.clone();
+        opened["status"] = json!("in_progress");
+        opened["content"] = json!([]);
+        frames.push(
+            json!({"type": "response.output_item.added", "output_index": oi,
+                           "item": opened}),
+        );
+        frames.push(
+            json!({"type": "response.output_text.delta", "output_index": oi,
+                           "item_id": item["id"], "content_index": 0,
+                           "delta": item["content"][0]["text"]}),
+        );
+        frames.push(
+            json!({"type": "response.output_item.done", "output_index": oi,
+                           "item": item}),
+        );
+    }
+    frames.push(
+        json!({"type": "response.completed", "response": {"id": "resp_p",
+        "status": "completed", "usage": {"input_tokens": 3, "output_tokens": 2}}}),
+    );
+    let mut dec =
+        OpenResponsesStreamDecoder::new("openai".into(), "gpt-6.2-sol".into(), None, Vec::new());
+    let mut events = dec.push_bytes(sse(&frames).as_bytes());
+    events.extend(dec.finish());
+    let (streamed, _) = accumulate(events);
+
+    for resp in [&unary, &streamed] {
+        let phases: Vec<Value> = resp
+            .message
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { provider_item, .. } => provider_item.get("phase").cloned(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases, [json!("commentary"), json!("final_answer")]);
+        let req = ChatRequest::new(
+            "gpt-6.2-sol",
+            vec![
+                Message::user("Q"),
+                resp.message.clone(),
+                Message::user("Go on"),
+            ],
+        );
+        let (body, _) = responses()
+            .build_request_body(&strict("gpt-6.2-sol"), &req, false)
+            .unwrap();
+        let sent: Vec<&Value> = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["role"] == "assistant")
+            .collect();
+        let expected: Vec<Value> = [&a, &b]
+            .iter()
+            .map(|item| {
+                let mut item = (*item).clone();
+                // Empty annotations are not sent.
+                item["content"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("annotations");
+                item
+            })
+            .collect();
+        assert_eq!(sent, expected.iter().collect::<Vec<_>>());
+    }
+}
+
 /// The `reasoning` input item the adapter replays for `resp`'s reasoning block.
 fn replayed_reasoning_item(resp: &ChatResponse) -> Value {
     let req = ChatRequest::new(

@@ -97,6 +97,14 @@ pub enum StreamEvent {
         block_index: usize,
         extra: Map<String, Value>,
     },
+    /// The fields of the provider's output item that holds the text at `block_index`, other
+    /// than its content (OpenAI Responses `message` `id`, `status`, `phase`). Sent when the
+    /// item opens and again when it is done; [`StreamAccumulator`] merges them, the later
+    /// value winning, into the text block's `provider_item`.
+    TextItem {
+        block_index: usize,
+        item: Map<String, Value>,
+    },
     UsageUpdate {
         usage: Usage,
     },
@@ -168,6 +176,8 @@ pub struct StreamAccumulator {
     /// Citations and extra fields by block index, applied to the block when the response is built.
     citations: BTreeMap<usize, Vec<Citation>>,
     extras: BTreeMap<usize, Map<String, Value>>,
+    /// Output item fields by block index, applied to the text blocks there.
+    text_items: BTreeMap<usize, Map<String, Value>>,
     auxiliary: Vec<StreamEvent>,
     logprobs: Vec<TokenLogProb>,
     usage: Usage,
@@ -352,6 +362,12 @@ impl StreamAccumulator {
                     .or_default()
                     .extend(extra.clone());
             }
+            StreamEvent::TextItem { block_index, item } => {
+                self.text_items
+                    .entry(*block_index)
+                    .or_default()
+                    .extend(item.clone());
+            }
             StreamEvent::BuiltInToolEvent { .. } | StreamEvent::Citation { .. } => {
                 self.auxiliary.push(event.clone())
             }
@@ -438,11 +454,13 @@ impl StreamAccumulator {
                     if let ContentBlock::Text {
                         citations: slot_citations,
                         extra: slot_extra,
+                        provider_item,
                         ..
                     } = &mut block
                     {
                         *slot_citations = citations.remove(&index).unwrap_or_default();
                         *slot_extra = extras.remove(&index).unwrap_or_default();
+                        *provider_item = self.text_items.get(&index).cloned().unwrap_or_default();
                     }
                     content.push(block);
                 }

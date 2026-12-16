@@ -994,6 +994,83 @@ fn responses_annotations_render_and_come_back() {
     assert!(citations.iter().all(|c| c.protocol == "open_responses"));
 }
 
+/// A message item's `phase` reaches a Responses client on its message, unary and streamed;
+/// text of two upstream messages stays two messages, and the client's `phase` comes back on
+/// the text. Ids and statuses stay the gateway's own.
+#[test]
+fn responses_message_phase_renders_and_comes_back() {
+    let item = |phase: &str| {
+        let mut fields = serde_json::Map::new();
+        fields.insert("id".into(), json!(format!("msg_up_{phase}")));
+        fields.insert("status".into(), json!("completed"));
+        fields.insert("phase".into(), json!(phase));
+        fields
+    };
+    let mut meta = ResponseMeta::default();
+    meta.resolved_model = MODEL.into();
+    meta.provider_response_id = Some(response_id(IngressDialect::OpenResponses).into());
+    let events = vec![
+        StreamEvent::MessageStart {
+            endpoint: "upstream".into(),
+            model: MODEL.into(),
+            provider_request_id: None,
+        },
+        StreamEvent::TextItem {
+            block_index: 0,
+            item: item("commentary"),
+        },
+        text(0, "Looking."),
+        StreamEvent::TextItem {
+            block_index: 1,
+            item: item("final_answer"),
+        },
+        text(1, "Done."),
+        StreamEvent::MessageEnd {
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+            meta,
+        },
+    ];
+    let (mut unary, frames) = render_both(IngressDialect::OpenResponses, &events);
+    let mut streamed = accumulate_responses(&frames);
+    unary["created_at"] = json!(0);
+    streamed["created_at"] = json!(0);
+    assert_eq!(streamed, unary);
+    let output = unary["output"].as_array().unwrap();
+    assert_eq!(output.len(), 2);
+    assert_eq!(output[0]["phase"], "commentary");
+    assert_eq!(output[1]["phase"], "final_answer");
+    assert!(
+        output
+            .iter()
+            .all(|m| m["id"].as_str().unwrap().starts_with("msg_sdk"))
+    );
+
+    let back = crate::dialects::open_responses_value(&json!({"model": MODEL, "input": [
+        {"role": "user", "content": "go"}, output[0].clone(), output[1].clone(),
+        {"role": "user", "content": "thanks"},
+    ]}))
+    .unwrap();
+    let phases: Vec<serde_json::Map<String, Value>> = back.request.messages[1]
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            connectllm_core::ContentBlock::Text { provider_item, .. } => {
+                Some(provider_item.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            json!({"phase": "commentary"}),
+            json!({"phase": "final_answer"})
+        ]
+        .map(|v| v.as_object().unwrap().clone())
+    );
+}
+
 /// The reasoning a provider's adapter streams, as `(label, events)`: each upstream that issues
 /// reasoning state, in the shapes its adapter emits (a visible block and a redacted one for
 /// Claude, a stored or encrypted item for Responses, a thought and a signed call for Gemini).

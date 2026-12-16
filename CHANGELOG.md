@@ -219,6 +219,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Gateway: the ledger schema is now v5 (`LEDGER_SCHEMA_VERSION`), for the background response
   records (see Fixed). A read-write open upgrades a v2 to v4 ledger in place; after that, 0.1
   builds refuse it, so back the ledger up before upgrading if you may need to roll back.
+- `ContentBlock::Text` has a new field, `provider_item` (a JSON object map), and
+  `StreamEvent` has a new variant, `TextItem`. Code that builds the variant with a struct
+  literal must add `provider_item: Default::default()`, and a pattern that names every field
+  needs `..`. The serialized form is unchanged when it is empty, and older JSON reads.
 - `ReasoningBlock::summary` is now `Vec<String>`, one string per summary part, instead of
   `Option<String>`; no summary is an empty vector. New `ReasoningBlock::summary_text()` gives
   the parts joined with `ReasoningBlock::SUMMARY_PART_SEPARATOR` (a blank line) for display.
@@ -230,6 +234,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- OpenAI Responses `message` items keep their `id`, `status` and `phase` (Codex sends `phase`
+  with GPT-5 and later) in the text blocks' new `provider_item`, unary and streamed (new
+  `StreamEvent::TextItem`), and are sent back as the same items: each message becomes its own
+  input item with those fields, where consecutive assistant text used to merge into one
+  message without them. Other protocols ignore the field. The gateway's Responses dialect
+  renders `phase` (and any other item field but `id` and `status`, which stay the gateway's)
+  on its message items, splits text of different upstream messages into separate messages, and
+  reads a client's `phase` back.
 - The gateway's pass-through always forwards `anthropic-beta` values starting with
   `thinking-binding-controls-` or `mid-conversation-system-clear-at-`, whatever
   `anthropic_beta_allowlist` says. Without them a forwarded `thinking.block_binding` or `clear_at`

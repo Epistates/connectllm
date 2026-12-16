@@ -448,6 +448,7 @@ impl AnthropicAdapter {
                                 cache_control,
                                 citations,
                                 extra,
+                                ..
                             } => {
                                 // Whatever the API returned beside the text goes back with it:
                                 // an assistant turn that differs from the response invalidates
@@ -1001,6 +1002,7 @@ impl AnthropicAdapter {
                                 cache_control: None,
                                 citations,
                                 extra,
+                                provider_item: Default::default(),
                             });
                         }
                     }
