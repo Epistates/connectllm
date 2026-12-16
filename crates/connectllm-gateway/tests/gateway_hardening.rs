@@ -3381,6 +3381,168 @@ async fn background_responses_are_refused_on_a_zero_retention_endpoint() {
     assert!(upstream.calls().is_empty());
 }
 
+/// A gateway over the ledger file at `path`, with the background upstream and keys of
+/// [`background_state`].
+fn background_state_on(
+    upstream: Arc<BackgroundUpstream>,
+    zdr: bool,
+    path: &std::path::Path,
+    key: &LedgerKey,
+) -> Arc<GatewayState> {
+    let mut ep = EndpointEntry::new("oai", WireProtocol::OpenResponses);
+    ep.raw = Some(upstream);
+    ep.zdr = zdr;
+    let client = Client::builder().register_endpoint(ep).build();
+    Arc::new(GatewayState::new(
+        client,
+        VirtualKeyStore::new(vec![
+            VirtualKeyConfig::from_plaintext("alice", "vk_alice"),
+            VirtualKeyConfig::from_plaintext("bob", "vk_bob"),
+        ]),
+        AuditLedger::open(path, key.clone()).unwrap(),
+    ))
+}
+
+/// Stops a gateway: waits for its ledger writes, then drops it.
+async fn stop(state: Arc<GatewayState>) {
+    state.ledger.flush().await.unwrap();
+    drop(state);
+}
+
+async fn alice_spent(state: &GatewayState) -> u64 {
+    state
+        .ledger
+        .summary_by_key()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.key_id == "alice")
+        .map_or(0, |s| s.spent_microdollars)
+}
+
+/// Background responses are kept in the ledger: after a restart over the same ledger file the
+/// owner still retrieves and cancels its response, no other key reaches it, the final usage is
+/// billed once, a settlement from before a restart is not billed again, and a zero-retention
+/// endpoint still refuses a submission.
+#[tokio::test]
+async fn background_responses_survive_a_gateway_restart() {
+    let dir = temp_dir("background_restart");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.db");
+    let key = LedgerKey::generate().unwrap();
+    let upstream = BackgroundUpstream::new();
+    let get = |key: &str| authed(Method::GET, "/v1/responses/resp_bg1", key, "");
+    let cancel = |key: &str| authed(Method::POST, "/v1/responses/resp_bg1/cancel", key, "");
+
+    let state = background_state_on(upstream.clone(), false, &path, &key);
+    let submit = r#"{"model":"gpt-5.4-mini","input":"hi","background":true}"#;
+    let res = build_router(state.clone())
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_body_json(res).await["status"], "queued");
+    let submitted = alice_spent(&state).await;
+    assert!(submitted < 10, "{submitted}");
+    stop(state).await;
+
+    // Restarted: the record came back from the ledger.
+    let state = background_state_on(upstream.clone(), false, &path, &key);
+    let app = build_router(state.clone());
+    for req in [get("vk_bob"), cancel("vk_bob")] {
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(upstream.calls().len(), 1);
+    let res = app.clone().oneshot(get("vk_alice")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_body_json(res).await["status"], "completed");
+    let total = alice_spent(&state).await;
+    assert!((2990..=3005).contains(&total), "{total}");
+    assert_eq!(state.ledger.event_count().await.unwrap(), 2);
+    stop(state).await;
+
+    // Restarted again: the settlement is remembered, so nothing more is billed.
+    let state = background_state_on(upstream.clone(), false, &path, &key);
+    let app = build_router(state.clone());
+    let res = app.clone().oneshot(get("vk_alice")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = app.clone().oneshot(cancel("vk_alice")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_body_json(res).await["status"], "cancelled");
+    assert_eq!(
+        upstream.calls().last().unwrap(),
+        &("POST".to_string(), "/responses/resp_bg1/cancel".to_string())
+    );
+    assert_eq!(alice_spent(&state).await, total);
+    assert_eq!(state.ledger.event_count().await.unwrap(), 2);
+    stop(state).await;
+
+    // A zero-retention endpoint still refuses background work after a restart.
+    let state = background_state_on(upstream.clone(), true, &path, &key);
+    let calls = upstream.calls().len();
+    let res = build_router(state.clone())
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(upstream.calls().len(), calls);
+    stop(state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A streamed background submission is remembered as soon as its id shows, so after a restart
+/// its owner resumes the stream and the completion is billed once.
+#[tokio::test]
+async fn streamed_background_responses_resume_after_a_gateway_restart() {
+    let dir = temp_dir("background_stream_restart");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.db");
+    let key = LedgerKey::generate().unwrap();
+    let upstream = BackgroundUpstream::new();
+
+    let state = background_state_on(upstream.clone(), false, &path, &key);
+    let submit = r#"{"model":"gpt-5.4-mini","input":"hi","background":true,"stream":true}"#;
+    let res = build_router(state.clone())
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(read_body_text(res).await.contains("response.created"));
+    stop(state).await;
+
+    let state = background_state_on(upstream.clone(), false, &path, &key);
+    let app = build_router(state.clone());
+    let resume = |key: &str| {
+        authed(
+            Method::GET,
+            "/v1/responses/resp_bg1?stream=true&starting_after=1",
+            key,
+            "",
+        )
+    };
+    let res = app.clone().oneshot(resume("vk_bob")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let res = app.clone().oneshot(resume("vk_alice")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(read_body_text(res).await.contains("response.completed"));
+    let total = alice_spent(&state).await;
+    assert!((2990..=3005).contains(&total), "{total}");
+    stop(state).await;
+
+    let state = background_state_on(upstream.clone(), false, &path, &key);
+    let res = build_router(state.clone())
+        .oneshot(resume("vk_alice"))
+        .await
+        .unwrap();
+    assert!(read_body_text(res).await.contains("response.completed"));
+    assert_eq!(alice_spent(&state).await, total);
+    stop(state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `gemini_stream_resume` on a `gemini_generate` endpoint resumes a stream that drops after a
 /// checkpoint; without it the stream ends with an error after the partial output.
 #[tokio::test]

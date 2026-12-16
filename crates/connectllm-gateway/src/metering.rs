@@ -155,6 +155,8 @@ pub(crate) struct Outcome {
     pub finish_reasons: Vec<String>,
     /// Low-cardinality failure code (`error.type`); the status code is used when unset.
     pub error_type: Option<String>,
+    /// A background response change written in the same ledger transaction as the event.
+    pub background: Option<crate::ledger::BackgroundWrite>,
 }
 
 /// One metered call: holds the budget reservation and rate ticket until it is settled.
@@ -367,30 +369,34 @@ impl Meter {
             .saturating_mul(self.plan.mode.runs.max(1)))
     }
 
-    /// Settles the call, waits for the ledger write and fails if it does not succeed.
-    pub(crate) async fn settle(mut self, outcome: Outcome) -> Result<(), GatewayError> {
+    /// Settles the call, waits for the ledger write and fails if it does not succeed. Returns
+    /// false when the outcome's [`BackgroundWrite::Settle`](crate::ledger::BackgroundWrite)
+    /// found the response already settled, so nothing was recorded.
+    pub(crate) async fn settle(mut self, mut outcome: Outcome) -> Result<bool, GatewayError> {
         self.done = true;
+        let background = outcome.background.take();
         let entry = self.finish(&outcome);
         let reply = self
             .settlement
             .take()
             .expect("dispatch reserved ledger capacity")
-            .settle(entry);
-        reply
+            .settle(entry, background);
+        let written = reply
             .await
             .map_err(|_| crate::ledger::LedgerError::WriterGone)??;
-        Ok(())
+        Ok(written.is_some())
     }
 
     /// Settles without waiting for the ledger write (for `Drop`).
-    fn settle_detached(&mut self, outcome: Outcome) {
+    fn settle_detached(&mut self, mut outcome: Outcome) {
         self.done = true;
+        let background = outcome.background.take();
         let entry = self.finish(&outcome);
         drop(
             self.settlement
                 .take()
                 .expect("dispatch reserved ledger capacity")
-                .settle(entry),
+                .settle(entry, background),
         );
     }
 
@@ -576,6 +582,8 @@ pub(crate) struct StreamMeter {
     pub finish_reasons: Vec<String>,
     /// Why the stream stopped early, when it did (`error.type`).
     pub error_type: Option<String>,
+    /// A background response change to write with the stream's ledger event.
+    pub background: Option<crate::ledger::BackgroundWrite>,
 }
 
 impl StreamMeter {
@@ -594,6 +602,7 @@ impl StreamMeter {
             response_id: None,
             finish_reasons: Vec::new(),
             error_type: None,
+            background: None,
         }
     }
 
@@ -630,6 +639,7 @@ impl StreamMeter {
                 self.finish_reasons.clone()
             },
             error_type: self.error_type.clone(),
+            background: self.background.take(),
         }
     }
 

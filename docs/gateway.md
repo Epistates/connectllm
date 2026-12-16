@@ -10,6 +10,8 @@ front of your configured local and cloud endpoints. `connectllm serve --config <
 | :--- | :--- | :--- |
 | `/v1/responses` | `POST` | OpenAI Responses (unary JSON and SSE) |
 | `/v1/responses/input_tokens` | `POST` | OpenAI Responses input token count |
+| `/v1/responses/{id}` | `GET` | Retrieve (or with `stream=true`, resume) a background response the caller's key submitted |
+| `/v1/responses/{id}/cancel` | `POST` | Cancel a background response the caller's key submitted |
 | `/v1/chat/completions` | `POST` | OpenAI Chat Completions (unary JSON and SSE) |
 | `/v1/messages` | `POST` | Anthropic Messages (unary JSON and SSE) |
 | `/v1/messages/count_tokens` | `POST` | Anthropic token count |
@@ -209,17 +211,24 @@ the shared format cannot carry is a 400 (`invalid_request_error`), never silentl
   (translated, a different upstream API, pass-through off, a model rewrite) it is a 400 that
   says so, before anything is sent. Because the provider keeps a background response's data
   while it runs, a route that requires zero data retention, or an endpoint declared `zdr`,
-  refuses it with a 403. The gateway remembers the key and endpoint of each background response
-  it submits (the last 10,000, in memory), and forwards these to that endpoint with the
+  refuses it with a 403. The gateway records the key, endpoint and model of each background
+  response it submits in the ledger database, and forwards these to that endpoint with the
   upstream's own credentials: `GET /v1/responses/{id}` (retrieve; `stream=true` with
   `starting_after=N` resumes the event stream; `include` and `include_obfuscation` pass), and
   `POST /v1/responses/{id}/cancel`. Another key gets 404 for the id, and so does any id the
-  gateway did not submit since it started, so a restart ends access to responses still running
-  at the provider. Other query parameters are 400s. Billing: the queued reply has no usage, so
-  the submission is billed at the input estimate; the first retrieve, cancel or resumed stream
-  that shows the response stopped is billed once more for the provider's usage less that
-  estimate, with a second ledger entry. A response never fetched again is billed only at the
-  estimate. Completion windows (`background_options`) pass through, but the provider's
+  gateway did not submit or no longer keeps. The records survive a restart, so a response still
+  running at the provider can be fetched, cancelled and billed after one. The ledger keeps the
+  newest 10,000 records and none older than 30 days (OpenAI's default for a stored response);
+  the oldest are dropped as new ones are added. A gateway on an in-memory ledger (an embedder's
+  `AuditLedger::open_in_memory`) keeps them only while it runs. Other query parameters are 400s.
+  Billing: the queued reply has no usage, so the submission is billed at the input estimate;
+  the first retrieve, cancel or resumed stream that shows the response stopped is billed once
+  more for the provider's usage less that estimate, with a second ledger entry. That entry and
+  the record's "settled" mark are written in one transaction, so a crash can neither bill the
+  usage twice nor lose the mark, before or after a restart. A unary submission's record is
+  written in the transaction that bills the submission; a streamed one's as soon as the stream
+  shows the response id, before the client sees it. A response never fetched again is billed
+  only at the estimate. Completion windows (`background_options`) pass through, but the provider's
   discount for `2h` and `8h` is not applied to the gateway's price. Retrievals count against
   the concurrency limits, not a key's request or token rates.
 - Mapped request fields include `store`, `service_tier`, `parallel_tool_calls`,
@@ -354,6 +363,12 @@ Each event is chained to the previous one with HMAC-SHA256, including its sequen
 MAC'd head row records the latest event. `UPDATE` and `DELETE` are blocked by triggers. Editing,
 deleting, re-ordering or truncating events is detected by anyone who holds the ledger key.
 
+The same database keeps the background response records (`background_responses`, see
+[Dialect Translation](#dialect-translation) above). They are not events: a record is updated
+when its final usage is billed and deleted when it ages out. Each row has its own MAC, so an edited record (another
+owner, say) is detected and treated as tampering; deleting a record only ends access to that
+response.
+
 The key comes from, in order:
 1. `CONNECTLLM_LEDGER_KEY` (hex, at least 32 bytes);
 2. the file at `ledger_key_path`;
@@ -366,8 +381,9 @@ stand up to tampering. The gateway refuses to open a ledger with the wrong key o
 ### Upgrading and recovering a ledger
 
 1. Stop the writer before upgrading. Take a consistent SQLite backup including committed WAL
-   data and separately preserve the matching key. Test on a copy first. Opening schema v2 or
-   v3 read-write, even with a CLI ledger command, upgrades it to v4 in a transaction; a
+   data and separately preserve the matching key. Test on a copy first. Opening schema v2, v3
+   or v4 read-write, even with a CLI ledger command, upgrades it to v5 (which adds the
+   background response records) in a transaction; a
    read-only open refuses a ledger that needs the upgrade. Older event hashes remain
    verifiable. Rolling back requires the prior binary and its backup. Reconcile any
    subsequent spend before resuming traffic.

@@ -8,7 +8,7 @@ use crate::dialects::{
 };
 mod background;
 use crate::error::{ErrorDialect, ErrorShape, GatewayError};
-use crate::ledger::{AuditLedger, LedgerError, VerifyMode};
+use crate::ledger::{AuditLedger, BackgroundWrite, LedgerError, VerifyMode};
 use crate::metering::{
     BudgetBook, Meter, MeterPlan, Outcome, RequestedMode, StreamMeter, estimate_chat_input_tokens,
     estimate_text_tokens, max_output_tokens, observe_sse_event, response_model_of, settled_usage,
@@ -2032,8 +2032,25 @@ async fn passthrough_unary(
             &mut finish_reasons,
         );
     }
-    let billed_input = meter.input_estimate();
-    let endpoint = pt_ep.clone();
+    // A background submission is remembered in the transaction that bills it.
+    let remember = match (&route.background, success, &value) {
+        (Some(submit), true, Some(v)) => v.get("id").and_then(Value::as_str).map(|id| {
+            let stopped = v
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(background::is_stopped)
+                && v.get("usage").is_some_and(Value::is_object);
+            BackgroundWrite::Remember(background::record(
+                submit,
+                id,
+                &pt_ep,
+                &route.effective_model,
+                meter.input_estimate(),
+                stopped,
+            ))
+        }),
+        _ => None,
+    };
     meter
         .settle(Outcome {
             endpoint: pt_ep,
@@ -2043,27 +2060,10 @@ async fn passthrough_unary(
             status: raw_resp.status,
             response_id,
             finish_reasons,
+            background: remember,
             ..Default::default()
         })
         .await?;
-    if let (Some(submit), true, Some(v)) = (&route.background, success, &value)
-        && let Some(id) = v.get("id").and_then(Value::as_str)
-    {
-        let stopped = v
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(background::is_stopped)
-            && v.get("usage").is_some_and(Value::is_object);
-        background::remember(
-            &state,
-            submit,
-            id,
-            &endpoint,
-            &route.effective_model,
-            billed_input,
-            stopped,
-        );
-    }
 
     let status = StatusCode::from_u16(raw_resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut resp = Response::new(Body::from(raw_resp.body));
@@ -2300,7 +2300,11 @@ async fn passthrough_stream(
                         }
                     }
                     if let (Some((submit, model)), Some(id)) = (&background, &stream_meter.response_id) {
-                        background::remember(&state, submit, id, &stream_meter.endpoint, model, billed_input, false);
+                        // Remembered before the client sees the id, so it can follow up at once.
+                        let record = background::record(submit, id, &stream_meter.endpoint, model, billed_input, false);
+                        if let Err(err) = state.ledger.remember_background(record).await {
+                            tracing::error!(error = %err, "failed remembering a background response");
+                        }
                         remembered = Some(id.clone());
                         background = None;
                     }
@@ -2332,11 +2336,12 @@ async fn passthrough_stream(
             yield Ok::<Bytes, std::io::Error>(joined(tail.render_error(&err)));
         }
         complete &= !failed;
-        if let Some(id) = remembered.as_deref()
+        if let Some(id) = remembered
             && complete
             && stream_meter.usage_final
         {
-            background::mark_settled(&state, id);
+            // The stream's own event billed the final usage; mark it in the same transaction.
+            stream_meter.background = Some(BackgroundWrite::MarkSettled(id));
         }
         stream_meter.finish(complete).await;
     };

@@ -25,6 +25,13 @@
 //! retiring a reservation updates the digest in constant time, so a write costs the same with
 //! one outstanding call or ten thousand. Without the key the PRF values are unknown, so rows
 //! cannot be removed, added or edited without the head failing to verify.
+//!
+//! The same database keeps the gateway's OpenAI background responses (`background_responses`):
+//! who submitted each one, where it runs, the input already billed and whether its final usage
+//! was billed. Each row carries its own MAC. Marking a response settled happens in the same
+//! transaction as the event that bills its final usage, so a crash leaves both or neither. The
+//! table keeps at most [`BACKGROUND_MAX_RECORDS`] rows, none older than
+//! [`BACKGROUND_MAX_AGE_MS`]; the oldest are dropped when a new one is added.
 
 use aws_lc_rs::hmac;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -38,9 +45,27 @@ use std::sync::{
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
-/// Schema version written to `PRAGMA user_version`. Versions 2 and 3 are upgraded atomically
+/// Schema version written to `PRAGMA user_version`. Versions 2 to 4 are upgraded atomically
 /// on open.
-pub const LEDGER_SCHEMA_VERSION: i64 = 4;
+pub const LEDGER_SCHEMA_VERSION: i64 = 5;
+
+/// The most background responses the ledger remembers. The oldest are forgotten first.
+pub(crate) const BACKGROUND_MAX_RECORDS: u64 = 10_000;
+
+/// How long the ledger remembers a background response: 30 days, as long as OpenAI keeps a
+/// stored response by default.
+pub(crate) const BACKGROUND_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+const BACKGROUND_TABLE: &str = "CREATE TABLE IF NOT EXISTS background_responses(
+    id TEXT PRIMARY KEY,
+    owner TEXT,
+    endpoint TEXT NOT NULL,
+    model TEXT NOT NULL,
+    billed_input INTEGER NOT NULL,
+    settled INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL,
+    mac TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS background_responses_created ON background_responses(created_ms);";
 
 /// Environment variable that holds the ledger HMAC key as hex.
 pub const LEDGER_KEY_ENV: &str = "CONNECTLLM_LEDGER_KEY";
@@ -327,6 +352,36 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), LedgerError> {
     Ok(())
 }
 
+/// A background response the gateway submitted, as the ledger keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackgroundRecord {
+    /// The provider's response id.
+    pub id: String,
+    /// The virtual key that submitted it; `None` on a gateway without keys.
+    pub owner: Option<String>,
+    pub endpoint: String,
+    pub model: String,
+    /// Input tokens already billed at submission, from the estimate.
+    pub billed_input: u64,
+    /// True once the provider's final usage was billed.
+    pub settled: bool,
+    /// When the gateway submitted it, in milliseconds since the Unix epoch.
+    pub created_ms: u64,
+}
+
+/// A change to a background response written in the same transaction as an audit event.
+#[derive(Debug, Clone)]
+pub(crate) enum BackgroundWrite {
+    /// The event bills the submission: remember the response.
+    Remember(BackgroundRecord),
+    /// The event bills the submission and the stream showed the final usage: mark the response
+    /// (remembered earlier) settled.
+    MarkSettled(String),
+    /// The event bills the final usage: append it only if the response is remembered and not
+    /// settled yet, and mark it settled.
+    Settle(String),
+}
+
 type Job = Box<dyn FnOnce(&mut LedgerDb) + Send>;
 
 /// Capacity acquired before dispatch. Sending on this permit cannot suspend, even if
@@ -355,11 +410,15 @@ impl WriteSlot {
         rx
     }
 
+    /// Appends `entry`, with `background` in the same transaction. The reply is `None` when a
+    /// [`BackgroundWrite::Settle`] found the response already settled or unknown, and nothing
+    /// was written.
     pub(crate) fn settle(
         self,
         entry: AuditEntry,
-    ) -> oneshot::Receiver<Result<String, LedgerError>> {
-        self.enqueue(move |db| db.append(&entry))
+        background: Option<BackgroundWrite>,
+    ) -> oneshot::Receiver<Result<Option<String>, LedgerError>> {
+        self.enqueue(move |db| db.append_with(&entry, false, background.as_ref()))
     }
 
     pub(crate) fn hold(
@@ -502,6 +561,35 @@ impl AuditLedger {
         self.call(move |db| db.append(&entry)).await
     }
 
+    /// Remembers a background response before the event that bills its submission, for a
+    /// stream that shows the response id before it ends. Drops the oldest records past the
+    /// retention limits.
+    pub(crate) async fn remember_background(
+        &self,
+        record: BackgroundRecord,
+    ) -> Result<(), LedgerError> {
+        self.call(move |db| {
+            let tx = db
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            insert_background(&tx, &db.key, &record, BACKGROUND_MAX_RECORDS)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The background response `id`, checked against its MAC, or `None` when the ledger does
+    /// not know it.
+    pub(crate) async fn background_response(
+        &self,
+        id: &str,
+    ) -> Result<Option<BackgroundRecord>, LedgerError> {
+        let id = id.to_owned();
+        self.call(move |db| read_background(&db.conn, &db.key, &id))
+            .await
+    }
+
     /// Lists verified outstanding estimates. A live request may still be settling.
     pub async fn pending_spend(&self) -> Result<Vec<PendingSpend>, LedgerError> {
         self.call_read(|db| {
@@ -518,7 +606,9 @@ impl AuditLedger {
         self.call(move |db| {
             db.verify(VerifyMode::Full)?;
             db.holds()?;
-            db.append_checked(&entry, true)
+            Ok(db
+                .append_with(&entry, true, None)?
+                .expect("an event without a background write is always appended"))
         })
         .await
     }
@@ -844,21 +934,25 @@ impl LedgerDb {
         let version = if fresh { 2 } else { version };
         if version != LEDGER_SCHEMA_VERSION {
             let tx = conn.transaction()?;
-            let (seq, hash, mac) = read_head_row(&tx)?;
-            if version == 2 {
-                if mac != head_mac(&hmac_key, seq, &hash) {
-                    return Err(LedgerError::ChainBroken("invalid v2 ledger head".into()));
-                }
-                tx.execute_batch("ALTER TABLE audit_events ADD COLUMN usage_source TEXT;
+            if version < 4 {
+                let (seq, hash, mac) = read_head_row(&tx)?;
+                if version == 2 {
+                    if mac != head_mac(&hmac_key, seq, &hash) {
+                        return Err(LedgerError::ChainBroken("invalid v2 ledger head".into()));
+                    }
+                    tx.execute_batch("ALTER TABLE audit_events ADD COLUMN usage_source TEXT;
                     CREATE TABLE pending_spend(key_id TEXT NOT NULL,request_id TEXT PRIMARY KEY,amount INTEGER NOT NULL,mac TEXT NOT NULL);")?;
-            } else if mac != legacy_state_mac_v3(&tx, &hmac_key, seq, &hash)? {
-                return Err(LedgerError::ChainBroken("invalid v3 ledger head".into()));
+                } else if mac != legacy_state_mac_v3(&tx, &hmac_key, seq, &hash)? {
+                    return Err(LedgerError::ChainBroken("invalid v3 ledger head".into()));
+                }
+                let (pending, _) = scan_pending(&tx, &hmac_key)?;
+                tx.execute(
+                    "UPDATE ledger_head SET mac=?1 WHERE singleton=1",
+                    [state_mac(&hmac_key, seq, &hash, &pending)],
+                )?;
             }
-            let (pending, _) = scan_pending(&tx, &hmac_key)?;
-            tx.execute(
-                "UPDATE ledger_head SET mac=?1 WHERE singleton=1",
-                [state_mac(&hmac_key, seq, &hash, &pending)],
-            )?;
+            // Version 5 adds the background responses; the head is checked after the upgrade.
+            tx.execute_batch(BACKGROUND_TABLE)?;
             tx.execute_batch(&format!("PRAGMA user_version={LEDGER_SCHEMA_VERSION};"))?;
             tx.commit()?;
         }
@@ -940,14 +1034,19 @@ impl LedgerDb {
     }
 
     fn append(&mut self, entry: &AuditEntry) -> Result<String, LedgerError> {
-        self.append_checked(entry, false)
+        Ok(self
+            .append_with(entry, false, None)?
+            .expect("an event without a background write is always appended"))
     }
 
-    fn append_checked(
+    /// Appends `entry` and applies `background` in one transaction. Returns `None`, writing
+    /// nothing, when a [`BackgroundWrite::Settle`] finds the response settled or unknown.
+    fn append_with(
         &mut self,
         entry: &AuditEntry,
         require_hold: bool,
-    ) -> Result<String, LedgerError> {
+        background: Option<&BackgroundWrite>,
+    ) -> Result<Option<String>, LedgerError> {
         let Self {
             conn,
             key: mac_key,
@@ -955,6 +1054,21 @@ impl LedgerDb {
             ..
         } = self;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let skip = match background {
+            Some(BackgroundWrite::Remember(record)) => {
+                insert_background(&tx, mac_key, record, BACKGROUND_MAX_RECORDS)?;
+                false
+            }
+            Some(BackgroundWrite::MarkSettled(id)) => {
+                mark_background_settled(&tx, mac_key, id)?;
+                false
+            }
+            Some(BackgroundWrite::Settle(id)) => !mark_background_settled(&tx, mac_key, id)?,
+            None => false,
+        };
+        if skip {
+            return Ok(None);
+        }
         let mut next = current_state(&tx, mac_key, state)?;
         let seq = next.seq + 1;
         let entry_hash = entry_mac(mac_key, seq, &next.hash, entry);
@@ -1002,7 +1116,7 @@ impl LedgerDb {
         )?;
         tx.commit()?;
         *state = Some(next);
-        Ok(entry_hash)
+        Ok(Some(entry_hash))
     }
 
     fn verify(&mut self, mode: VerifyMode) -> Result<ChainStatus, LedgerError> {
@@ -1220,6 +1334,120 @@ fn retire_hold(
     Ok(Some(amount))
 }
 
+/// Inserts (or replaces) a background record and drops the oldest past the retention limits:
+/// older than [`BACKGROUND_MAX_AGE_MS`] before it, or more than `max_records` in all.
+fn insert_background(
+    conn: &Connection,
+    key: &hmac::Key,
+    record: &BackgroundRecord,
+    max_records: u64,
+) -> Result<(), LedgerError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO background_responses
+            (id, owner, endpoint, model, billed_input, settled, created_ms, mac)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            record.id,
+            record.owner,
+            record.endpoint,
+            record.model,
+            signed(record.billed_input)?,
+            i64::from(record.settled),
+            signed(record.created_ms)?,
+            background_mac(key, record),
+        ],
+    )?;
+    let cutoff = record.created_ms.saturating_sub(BACKGROUND_MAX_AGE_MS);
+    conn.execute(
+        "DELETE FROM background_responses WHERE created_ms < ?1",
+        [signed(cutoff)?],
+    )?;
+    conn.execute(
+        "DELETE FROM background_responses WHERE id IN (
+            SELECT id FROM background_responses ORDER BY created_ms DESC, rowid DESC
+            LIMIT -1 OFFSET ?1)",
+        [signed(max_records)?],
+    )?;
+    Ok(())
+}
+
+/// The background record `id`, checked against its MAC.
+fn read_background(
+    conn: &Connection,
+    key: &hmac::Key,
+    id: &str,
+) -> Result<Option<BackgroundRecord>, LedgerError> {
+    let Some((record, mac)) = conn
+        .query_row(
+            "SELECT owner, endpoint, model, billed_input, settled, created_ms, mac
+             FROM background_responses WHERE id = ?1",
+            [id],
+            |row| {
+                Ok((
+                    BackgroundRecord {
+                        id: id.to_owned(),
+                        owner: row.get(0)?,
+                        endpoint: row.get(1)?,
+                        model: row.get(2)?,
+                        billed_input: unsigned(row.get(3)?)?,
+                        settled: row.get::<_, i64>(4)? != 0,
+                        created_ms: unsigned(row.get(5)?)?,
+                    },
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if background_mac(key, &record) != mac {
+        return Err(LedgerError::ChainBroken(
+            "invalid background response record".into(),
+        ));
+    }
+    Ok(Some(record))
+}
+
+/// Marks the background record `id` settled. Returns false, changing nothing, when it is
+/// already settled or unknown.
+fn mark_background_settled(
+    conn: &Connection,
+    key: &hmac::Key,
+    id: &str,
+) -> Result<bool, LedgerError> {
+    let Some(mut record) = read_background(conn, key, id)? else {
+        return Ok(false);
+    };
+    if record.settled {
+        return Ok(false);
+    }
+    record.settled = true;
+    conn.execute(
+        "UPDATE background_responses SET settled = 1, mac = ?2 WHERE id = ?1",
+        params![id, background_mac(key, &record)],
+    )?;
+    Ok(true)
+}
+
+fn background_mac(key: &hmac::Key, record: &BackgroundRecord) -> String {
+    mac_hex(
+        key,
+        serde_json::json!([
+            "connectllm-background-v1",
+            record.id,
+            record.owner,
+            record.endpoint,
+            record.model,
+            record.billed_input,
+            record.settled,
+            record.created_ms
+        ])
+        .to_string()
+        .as_bytes(),
+    )
+}
+
 /// MAC of the head: the newest event and the digest of the pending reservations.
 fn state_mac(key: &hmac::Key, seq: u64, hash: &str, pending: &PendingDigest) -> String {
     let mut ctx = hmac::Context::with_key(key);
@@ -1316,6 +1544,171 @@ mod recovery_tests {
 
     fn key() -> LedgerKey {
         LedgerKey::from_bytes(&[11; 32]).unwrap()
+    }
+
+    fn background(id: &str, created_ms: u64) -> BackgroundRecord {
+        BackgroundRecord {
+            id: id.into(),
+            owner: Some("alice".into()),
+            endpoint: "oai".into(),
+            model: "gpt".into(),
+            billed_input: 10,
+            settled: false,
+            created_ms,
+        }
+    }
+
+    fn billing(request_id: &str) -> AuditEntry {
+        AuditEntry {
+            request_id: request_id.into(),
+            key_id: "alice".into(),
+            cost_microdollars: 7,
+            ..Default::default()
+        }
+    }
+
+    /// A background record survives a reopen; its final usage is billed once, in the same
+    /// transaction that marks it settled, and the mark survives a reopen too.
+    #[test]
+    fn background_records_survive_reopen_and_settle_once() {
+        let dir = std::env::temp_dir().join(format!("cllm_bg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("l.db");
+        let open = || LedgerDb::init(Connection::open(&path).unwrap(), key()).unwrap();
+        let mut db = open();
+        let record = background("resp_1", now());
+        let remember = BackgroundWrite::Remember(record.clone());
+        db.append_with(&billing("submit"), false, Some(&remember))
+            .unwrap()
+            .unwrap();
+        drop(db);
+
+        let mut db = open();
+        assert_eq!(
+            read_background(&db.conn, &db.key, "resp_1").unwrap(),
+            Some(record)
+        );
+        let settle = BackgroundWrite::Settle("resp_1".into());
+        assert!(
+            db.append_with(&billing("final"), false, Some(&settle))
+                .unwrap()
+                .is_some()
+        );
+        // A second settlement writes nothing: no event, no change.
+        assert!(
+            db.append_with(&billing("again"), false, Some(&settle))
+                .unwrap()
+                .is_none()
+        );
+        // An unknown response is never billed by a settlement.
+        let unknown = BackgroundWrite::Settle("resp_x".into());
+        assert!(
+            db.append_with(&billing("x"), false, Some(&unknown))
+                .unwrap()
+                .is_none()
+        );
+        drop(db);
+
+        let mut db = open();
+        assert!(
+            read_background(&db.conn, &db.key, "resp_1")
+                .unwrap()
+                .unwrap()
+                .settled
+        );
+        assert!(
+            db.append_with(&billing("after"), false, Some(&settle))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.verify(VerifyMode::Full).unwrap().event_count, 2);
+        assert_eq!(db.balances.get("alice"), Some(&14));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed event leaves no record behind, and a record that was edited is refused.
+    #[test]
+    fn background_records_are_atomic_with_their_event_and_tamper_evident() {
+        let mut db = LedgerDb::init(Connection::open_in_memory().unwrap(), key()).unwrap();
+        let entry = billing("dup");
+        db.append(&entry).unwrap();
+        db.conn
+            .execute_batch("CREATE UNIQUE INDEX one_request ON audit_events(request_id)")
+            .unwrap();
+        let remember = BackgroundWrite::Remember(background("resp_2", now()));
+        assert!(db.append_with(&entry, false, Some(&remember)).is_err());
+        assert_eq!(read_background(&db.conn, &db.key, "resp_2").unwrap(), None);
+
+        db.append_with(&billing("ok"), false, Some(&remember))
+            .unwrap()
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE background_responses SET owner = 'mallory' WHERE id = 'resp_2'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            read_background(&db.conn, &db.key, "resp_2"),
+            Err(LedgerError::ChainBroken(_))
+        ));
+    }
+
+    /// Adding a record drops those past the age limit and the oldest past the count limit.
+    #[test]
+    fn background_records_are_bounded_by_age_and_count() {
+        let db = LedgerDb::init(Connection::open_in_memory().unwrap(), key()).unwrap();
+        let t = now();
+        insert_background(
+            &db.conn,
+            &db.key,
+            &background("old", t - BACKGROUND_MAX_AGE_MS - 1),
+            3,
+        )
+        .unwrap();
+        for (n, id) in ["a", "b", "c", "d"].iter().enumerate() {
+            insert_background(&db.conn, &db.key, &background(id, t + n as u64), 3).unwrap();
+        }
+        let ids: Vec<String> = db
+            .conn
+            .prepare("SELECT id FROM background_responses ORDER BY created_ms")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids, ["b", "c", "d"]);
+    }
+
+    /// A version 4 ledger gains the background table on open and keeps its chain.
+    #[test]
+    fn v4_ledgers_upgrade_to_background_records() {
+        let mut db = LedgerDb::init(Connection::open_in_memory().unwrap(), key()).unwrap();
+        db.append(&billing("before")).unwrap();
+        db.conn
+            .execute_batch("DROP TABLE background_responses; PRAGMA user_version=4;")
+            .unwrap();
+        let mut db = LedgerDb::init(db.conn, key()).unwrap();
+        let version: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, LEDGER_SCHEMA_VERSION);
+        assert_eq!(db.verify(VerifyMode::Full).unwrap().event_count, 1);
+        let remember = BackgroundWrite::Remember(background("resp_3", now()));
+        db.append_with(&billing("after"), false, Some(&remember))
+            .unwrap()
+            .unwrap();
+        assert!(
+            read_background(&db.conn, &db.key, "resp_3")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    fn now() -> u64 {
+        crate::metering::now_ms()
     }
 
     #[test]

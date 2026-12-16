@@ -9,6 +9,13 @@
 //! The queued reply carries no usage, so the submission is billed at the input estimate. The
 //! first retrieval, cancellation or stream that shows the response stopped with usage is billed
 //! once more, for the usage the provider reports less the input already billed.
+//!
+//! The records live in the ledger database, so they survive a restart. A unary submission is
+//! remembered in the transaction that bills it; a streamed one as soon as the stream shows its
+//! id, before the client sees it. The final usage is billed in the transaction that marks the
+//! record settled, so a crash can neither bill it twice nor lose the mark after billing. The
+//! ledger keeps the newest [`BACKGROUND_MAX_RECORDS`] records, none older than
+//! [`BACKGROUND_MAX_AGE_MS`]. A gateway on an in-memory ledger forgets them when it stops.
 
 use super::{
     CancelOnDrop, GatewayState, StreamStop, authenticate, next_or_stop, next_request_id,
@@ -17,7 +24,10 @@ use super::{
 use crate::auth::VirtualKeyConfig;
 use crate::dialects::IngressDialect;
 use crate::error::GatewayError;
-use crate::metering::{Meter, MeterPlan, Outcome, RequestedMode, response_model_of};
+#[cfg(doc)]
+use crate::ledger::{BACKGROUND_MAX_AGE_MS, BACKGROUND_MAX_RECORDS};
+use crate::ledger::{BackgroundRecord, BackgroundWrite};
+use crate::metering::{Meter, MeterPlan, Outcome, RequestedMode, now_ms, response_model_of};
 use crate::otel::TraceContext;
 use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
@@ -28,24 +38,8 @@ use connectllm_core::{CallContext, RawHttpRequest};
 use connectllm_engine::protocols::{SseParser, parse_usage};
 use futures_util::StreamExt;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-
-/// The most background responses the gateway remembers. The oldest are forgotten first.
-const MAX_TRACKED: usize = 10_000;
-
-/// A background response the gateway submitted.
-#[derive(Debug, Clone)]
-pub(crate) struct BackgroundEntry {
-    /// The virtual key that submitted it; `None` on a gateway without keys.
-    owner: Option<String>,
-    endpoint: String,
-    model: String,
-    /// Input tokens already billed at submission, from the estimate.
-    billed_input: u64,
-    /// True once the provider's final usage was billed.
-    settled: bool,
-}
 
 /// Who submitted a background request, carried from routing to the response relay.
 #[derive(Debug, Clone)]
@@ -53,83 +47,48 @@ pub(crate) struct BackgroundSubmit {
     pub owner: Option<String>,
 }
 
-#[derive(Default)]
-struct Inner {
-    entries: HashMap<String, BackgroundEntry>,
-    order: VecDeque<String>,
-}
-
-/// The background responses this gateway process submitted, by provider response id.
+/// The background responses whose final usage this process is billing now. The ledger decides
+/// whether a response is settled; this only keeps two follow-ups of one response from both
+/// starting to bill it.
 #[derive(Default)]
 pub(crate) struct BackgroundRegistry {
-    inner: Mutex<Inner>,
+    settling: Mutex<HashSet<String>>,
 }
 
 impl BackgroundRegistry {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.settling.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn insert(&self, id: String, entry: BackgroundEntry) {
-        let mut inner = self.lock();
-        if inner.entries.insert(id.clone(), entry).is_none() {
-            inner.order.push_back(id);
-        }
-        while inner.order.len() > MAX_TRACKED {
-            if let Some(oldest) = inner.order.pop_front() {
-                inner.entries.remove(&oldest);
-            }
-        }
+    /// Takes the right to bill `id`'s final usage; false while another call holds it.
+    fn claim(&self, id: &str) -> bool {
+        self.lock().insert(id.to_string())
     }
 
-    /// The entry for `id`, when `owner` submitted it.
-    fn get(&self, id: &str, owner: Option<&str>) -> Option<BackgroundEntry> {
-        self.lock()
-            .entries
-            .get(id)
-            .filter(|e| e.owner.as_deref() == owner)
-            .cloned()
-    }
-
-    /// Takes the right to bill the final usage; `None` when it was already billed or is being.
-    fn claim_settlement(&self, id: &str) -> Option<BackgroundEntry> {
-        let mut inner = self.lock();
-        let entry = inner.entries.get_mut(id)?;
-        if entry.settled {
-            return None;
-        }
-        entry.settled = true;
-        Some(entry.clone())
-    }
-
-    fn release_settlement(&self, id: &str) {
-        if let Some(entry) = self.lock().entries.get_mut(id) {
-            entry.settled = false;
-        }
+    fn release(&self, id: &str) {
+        self.lock().remove(id);
     }
 }
 
-/// Remembers a response the gateway just submitted. `settled` is true when the submission
+/// The record of a response the gateway just submitted. `settled` is true when the submission
 /// reply already carried the final usage.
-pub(crate) fn remember(
-    state: &GatewayState,
+pub(crate) fn record(
     submit: &BackgroundSubmit,
     id: &str,
     endpoint: &str,
     model: &str,
     billed_input: u64,
     settled: bool,
-) {
-    state.background.insert(
-        id.to_string(),
-        BackgroundEntry {
-            owner: submit.owner.clone(),
-            endpoint: endpoint.to_string(),
-            model: model.to_string(),
-            billed_input,
-            settled,
-        },
-    );
+) -> BackgroundRecord {
+    BackgroundRecord {
+        id: id.to_string(),
+        owner: submit.owner.clone(),
+        endpoint: endpoint.to_string(),
+        model: model.to_string(),
+        billed_input,
+        settled,
+        created_ms: now_ms(),
+    }
 }
 
 /// True for a response status the provider will not change again.
@@ -197,12 +156,12 @@ fn retrieve_query(raw: Option<&str>) -> Result<(String, bool), GatewayError> {
 struct FollowUp {
     id: String,
     key: Option<VirtualKeyConfig>,
-    entry: BackgroundEntry,
+    entry: BackgroundRecord,
     ctx: CallContext,
     trace: TraceContext,
 }
 
-fn follow_up(
+async fn follow_up(
     state: &GatewayState,
     headers: &HeaderMap,
     id: String,
@@ -210,14 +169,19 @@ fn follow_up(
     let key = authenticate(state, headers)?;
     let unknown = || {
         GatewayError::NotFound(format!(
-            "no background response `{id}` is known to this gateway for this key: it serves only responses it submitted since it started"
+            "no background response `{id}` is known to this gateway for this key: it serves only responses it submitted, for as long as its ledger keeps them"
         ))
     };
     if !valid_id(&id) {
         return Err(unknown());
     }
     let owner = key.as_ref().map(|k| k.id.as_str());
-    let entry = state.background.get(&id, owner).ok_or_else(unknown)?;
+    let entry = state
+        .ledger
+        .background_response(&id)
+        .await?
+        .filter(|e| e.owner.as_deref() == owner)
+        .ok_or_else(unknown)?;
     if let Some(k) = &key
         && !k.allowed_endpoints.is_empty()
         && !k.allowed_endpoints.iter().any(|e| e == &entry.endpoint)
@@ -264,8 +228,21 @@ async fn settle_completion(state: &Arc<GatewayState>, call: &FollowUp, response:
     else {
         return;
     };
-    let Some(entry) = state.background.claim_settlement(&call.id) else {
+    if call.entry.settled || !state.background.claim(&call.id) {
         return;
+    }
+    // Another follow-up may have settled it since this one looked it up.
+    let entry = match state.ledger.background_response(&call.id).await {
+        Ok(Some(entry)) if !entry.settled => entry,
+        Ok(_) => {
+            state.background.release(&call.id);
+            return;
+        }
+        Err(err) => {
+            state.background.release(&call.id);
+            tracing::error!(error = %err, "failed reading a background response record");
+            return;
+        }
     };
     usage.input_tokens = usage.input_tokens.saturating_sub(entry.billed_input);
     if let Some(cached) = usage.cached_input_tokens.as_mut() {
@@ -308,20 +285,23 @@ async fn settle_completion(state: &Arc<GatewayState>, call: &FollowUp, response:
                     .and_then(Value::as_str)
                     .map(|s| vec![s.to_string()])
                     .unwrap_or_default(),
+                // Billed only if the ledger has not settled it yet, in the same transaction.
+                background: Some(BackgroundWrite::Settle(call.id.clone())),
                 ..Default::default()
             })
             .await
     }
     .await;
-    if let Err(err) = result {
-        state.background.release_settlement(&call.id);
-        tracing::error!(request_id = %req_id, error = %err, "failed settling a background response");
+    state.background.release(&call.id);
+    match result {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!(request_id = %req_id, "background response was already settled")
+        }
+        Err(err) => {
+            tracing::error!(request_id = %req_id, error = %err, "failed settling a background response")
+        }
     }
-}
-
-/// Marks the response as billed when a stream or submission already settled its final usage.
-pub(crate) fn mark_settled(state: &GatewayState, id: &str) {
-    state.background.claim_settlement(id);
 }
 
 /// `GET /v1/responses/{id}`: retrieves a background response, or with `stream=true` replays its
@@ -332,7 +312,7 @@ pub(super) async fn get_response(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Result<Response, GatewayError> {
-    let call = follow_up(&state, &headers, id)?;
+    let call = follow_up(&state, &headers, id).await?;
     let (query, stream) = retrieve_query(query.as_deref())?;
     let mut path = format!("/responses/{}", call.id);
     if !query.is_empty() {
@@ -358,7 +338,7 @@ pub(super) async fn cancel_response(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, GatewayError> {
-    let call = follow_up(&state, &headers, id)?;
+    let call = follow_up(&state, &headers, id).await?;
     let req = RawHttpRequest {
         method: http::Method::POST,
         relative_path: format!("/responses/{}/cancel", call.id),

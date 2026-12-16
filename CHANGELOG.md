@@ -111,7 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway serves `GET /v1/responses/{id}` (with `stream=true` and `starting_after=N` to resume
   the event stream, and `include`), and `POST /v1/responses/{id}/cancel` by forwarding them to
   the endpoint that holds the response. Only the key that submitted a response can reach it,
-  and only while this gateway process remembers it (the last 10,000). The submission is billed
+  and only while the ledger keeps its record (the newest 10,000, none older than 30 days; the
+  records survive a restart, see Fixed). The submission is billed
   at the input estimate; the first fetch that shows the response stopped is billed once for the
   provider's usage less that estimate. A zero-retention route or endpoint refuses `background`
   with a 403, and any route that cannot pass it through still answers 400 and names it.
@@ -215,6 +216,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is unaffected; older JSON without the fields reads as empty and false.
 - An Anthropic model that takes no system message in the middle of a conversation no longer
   drops one; see Changed for what it sends.
+- Gateway: the ledger schema is now v5 (`LEDGER_SCHEMA_VERSION`), for the background response
+  records (see Fixed). A read-write open upgrades a v2 to v4 ledger in place; after that, 0.1
+  builds refuse it, so back the ledger up before upgrading if you may need to roll back.
 - `ReasoningBlock::summary` is now `Vec<String>`, one string per summary part, instead of
   `Option<String>`; no summary is an empty vector. New `ReasoningBlock::summary_text()` gives
   the parts joined with `ReasoningBlock::SUMMARY_PART_SEPARATOR` (a blank line) for display.
@@ -260,6 +264,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Gateway: background response records (owner key, endpoint, model, input billed, settled)
+  were kept only in memory, so after a restart `GET /v1/responses/{id}` and `/cancel` were 404s
+  and the final usage was never billed. They are now kept in the ledger database, in a new
+  `background_responses` table (ledger schema v5; v2 to v4 ledgers upgrade on a read-write open,
+  and `LEDGER_SCHEMA_VERSION` is now 5). The final usage is billed in the same transaction that
+  marks the record settled, and a unary submission is recorded in the transaction that bills
+  it, so a crash cannot bill a response twice or lose its settlement. Each row has its own MAC.
+  The ledger keeps the newest 10,000 records, none older than 30 days. A gateway on an
+  in-memory ledger keeps them only while it runs, as before.
 - OpenAI Responses reasoning items with several summary parts were joined into one string and
   replayed as one `summary_text` part, so the model got back a different item than it sent and
   GPT-6.2 and later dropped the reasoning. Each part is now kept and replayed as it came, empty
