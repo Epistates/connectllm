@@ -253,10 +253,12 @@ client of another API receives it in a reversible envelope in its own API's fiel
 `signature` or `redacted_thinking.data`, Responses `encrypted_content`, Gemini
 `thoughtSignature`; Chat Completions has no such field and gets the text only). The envelope
 is standard base64 of `connectllm.reasoning.v1:` followed by JSON naming the provider, whether
-the block was redacted, the payload and any item id; it is accepted back in either base64
-alphabet, with or without padding, since Gemini SDKs re-encode `thoughtSignature` bytes. When
-the client sends the history back, the gateway unwraps the envelope, so the provider that
-issued the state gets its original bytes and item id. Envelopes are not authenticated: one
+the block was redacted, the payload, any item id and, for Anthropic and Gemini clients, the
+block's summary parts (their APIs show one text, so OpenAI's parts travel in the envelope); it
+is accepted back in either base64 alphabet, with or without padding, since Gemini SDKs
+re-encode `thoughtSignature` bytes. When the client sends the history back, the gateway
+unwraps the envelope, so the provider that issued the state gets its original bytes, item id
+and summary parts. Envelopes are not authenticated: one
 that names a provider the request is not routed to is dropped like any signature the upstream
 cannot replay (the block keeps its text; a redacted block is removed). Gemini signatures stay
 on the part they were issued on: the `functionCall` or text part, not a separate thought part.

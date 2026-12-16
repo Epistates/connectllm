@@ -37,16 +37,17 @@ pub(crate) fn parse_gemini_generate(
 
 /// The reasoning state in a `thoughtSignature`: a Gemini thought signature, or another
 /// provider's state the gateway sent in an envelope, with whether its block was redacted.
-fn thought_signature(raw: &str) -> (OpaqueToken, bool) {
+fn thought_signature(raw: &str) -> (OpaqueToken, envelope::Wrapped) {
     let (token, wrapped) = envelope::parse(PROTOCOL, raw);
-    (token, wrapped.unwrap_or(false))
+    (token, wrapped.unwrap_or_default())
 }
 
-fn signature_only((sig, redacted): (OpaqueToken, bool)) -> ContentBlock {
+fn signature_only((sig, wrapped): (OpaqueToken, envelope::Wrapped)) -> ContentBlock {
     ContentBlock::Reasoning({
         let mut block = ReasoningBlock::default();
         block.signature = Some(sig);
-        block.redacted = redacted;
+        block.redacted = wrapped.redacted;
+        envelope::restore_summary(&mut block, wrapped.summary);
         block
     })
 }
@@ -234,9 +235,10 @@ pub(crate) fn gemini_generate_value(
                 blocks.push(ContentBlock::Reasoning({
                     let mut block = ReasoningBlock::default();
                     block.text = str_field(p, "text");
-                    if let Some((sig, redacted)) = sig {
+                    if let Some((sig, wrapped)) = sig {
                         block.signature = Some(sig);
-                        block.redacted = redacted;
+                        block.redacted = wrapped.redacted;
+                        envelope::restore_summary(&mut block, wrapped.summary);
                     }
                     block
                 }));
@@ -404,13 +406,18 @@ fn usage_metadata(usage: &Usage) -> Value {
 }
 
 /// The `thoughtSignature` for a reasoning block or signature event: a Gemini thought
-/// signature as is, or another provider's reasoning state in an envelope.
-fn signature_value(sig: Option<&OpaqueToken>, redacted: bool) -> Option<String> {
+/// signature as is, or another provider's reasoning state (with the block's summary parts) in
+/// an envelope.
+fn signature_value(
+    sig: Option<&OpaqueToken>,
+    redacted: bool,
+    summary: &[String],
+) -> Option<String> {
     let sig = sig?;
     if sig.protocol == PROTOCOL && redacted {
         return None;
     }
-    envelope::render(PROTOCOL, sig, redacted)
+    envelope::render(PROTOCOL, sig, redacted, summary)
 }
 
 fn function_call_part(id: &str, name: &str, input: &Value) -> Value {
@@ -479,7 +486,10 @@ pub(super) fn render_gemini_generate(resp: &ChatResponse) -> Value {
                     .clone()
                     .or_else(|| rb.summary_text())
                     .filter(|t| !t.is_empty());
-                match (text, signature_value(rb.signature.as_ref(), rb.redacted)) {
+                match (
+                    text,
+                    signature_value(rb.signature.as_ref(), rb.redacted, &rb.summary),
+                ) {
                     (Some(text), sig) => {
                         if let Some(prev) = writer.pending.take() {
                             writer
@@ -574,7 +584,8 @@ impl GeminiSse {
                 signature,
                 redacted,
             } => {
-                if let Some(value) = signature_value(Some(signature), *redacted) {
+                let summary = self.reasoning.summary(*block_index);
+                if let Some(value) = signature_value(Some(signature), *redacted, summary) {
                     if self.thought_blocks.contains(block_index) {
                         // Closes the thought part it signs.
                         frames.push(chunk(vec![json!({

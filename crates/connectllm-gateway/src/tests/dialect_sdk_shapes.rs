@@ -891,6 +891,35 @@ fn reasoning_summary_parts_stay_separate() {
             }
         }
         assert_eq!(streamed, unary, "{dialect:?}");
+
+        // A client without summary parts gets them back to the upstream through the envelope,
+        // from the unary response and from the stream alike.
+        if matches!(
+            dialect,
+            IngressDialect::AnthropicMessages | IngressDialect::GeminiGenerate
+        ) {
+            for rendered in [&unary, &streamed] {
+                let back = history(dialect, rendered);
+                let signed: Vec<_> = back.request.messages[1]
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        connectllm_core::ContentBlock::Reasoning(rb) if rb.signature.is_some() => {
+                            Some((rb.summary.clone(), rb.text.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    signed,
+                    [(
+                        vec!["Plan ahead.".to_string(), "Check twice.".to_string()],
+                        None
+                    )],
+                    "{dialect:?}"
+                );
+            }
+        }
     }
 }
 

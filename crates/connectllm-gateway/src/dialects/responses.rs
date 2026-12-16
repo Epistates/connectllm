@@ -238,10 +238,11 @@ fn input_item(
             // Another provider's reasoning state the gateway sent in an envelope goes back to
             // that provider as it was, with its own item id (if any) instead of this item's.
             if let Some(enc) = item.get("encrypted_content").and_then(Value::as_str)
-                && let Some((token, redacted)) = envelope::unwrap(enc)
+                && let Some((token, wrapped)) = envelope::open(enc)
             {
+                // This API carries the summary parts itself, so the envelope holds none.
                 block.signature = Some(token);
-                block.redacted = redacted;
+                block.redacted = wrapped.redacted;
             }
             push_turn(
                 messages,
@@ -480,7 +481,7 @@ fn message_item(id: &str, status: &str, parts: Vec<Value>) -> Value {
 /// A reasoning item's `encrypted_content`: a Responses upstream's encrypted reasoning as is,
 /// or another provider's reasoning state in an envelope.
 fn encrypted_content(signature: Option<&OpaqueToken>, redacted: bool) -> Option<String> {
-    signature.and_then(|sig| envelope::render(PROTOCOL, sig, redacted))
+    signature.and_then(|sig| envelope::render(PROTOCOL, sig, redacted, &[]))
 }
 
 /// A Responses upstream's reasoning state: its encrypted content, or (for a stored response)

@@ -376,7 +376,7 @@ fn refusal_fallbacks(val: &Value) -> Result<RefusalFallbacks, String> {
 /// The reasoning state in a thinking block's `field`: an Anthropic signature, or another
 /// provider's state the gateway sent in an envelope (with whether its block was redacted).
 /// `None` when the field is empty (an unsigned block).
-fn signature(item: &Value, field: &str) -> Option<(OpaqueToken, Option<bool>)> {
+fn signature(item: &Value, field: &str) -> Option<(OpaqueToken, Option<envelope::Wrapped>)> {
     item.get(field)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
@@ -391,11 +391,12 @@ fn reasoning_block(item: &Value, field: &str, redacted: bool) -> ReasoningBlock 
         block.text = str_field(item, "thinking");
     }
     if let Some((token, wrapped)) = signature(item, field) {
-        if let Some(wrapped_redacted) = wrapped {
-            // Restored as the other provider produced it: redacted or not, and without the
-            // empty text a thinking block needs but the original did not have.
-            block.redacted = wrapped_redacted;
+        if let Some(wrapped) = wrapped {
+            // Restored as the other provider produced it: redacted or not, its summary parts,
+            // and without the empty text a thinking block needs but the original did not have.
+            block.redacted = wrapped.redacted;
             block.text = block.text.filter(|t| !t.is_empty());
+            envelope::restore_summary(&mut block, wrapped.summary);
         }
         block.signature = Some(token);
     }
@@ -737,7 +738,7 @@ fn thinking_block(rb: &ReasoningBlock) -> Option<Value> {
     let sig = rb
         .signature
         .as_ref()
-        .and_then(|s| envelope::render(PROTOCOL, s, rb.redacted));
+        .and_then(|s| envelope::render(PROTOCOL, s, rb.redacted, &rb.summary));
     if rb.redacted {
         return sig.map(|data| json!({"type": "redacted_thinking", "data": data}));
     }
@@ -1115,7 +1116,8 @@ impl AnthropicSse {
                 redacted,
             } => {
                 // Another provider's state goes in an envelope, so it can be replayed to it.
-                if let Some(value) = envelope::render(PROTOCOL, signature, *redacted) {
+                let summary = self.reasoning.summary(*block_index);
+                if let Some(value) = envelope::render(PROTOCOL, signature, *redacted, summary) {
                     if *redacted {
                         self.close_block(&mut frames);
                         self.whole_block(

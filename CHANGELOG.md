@@ -285,6 +285,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   response does the same). Before, the Responses dialect joined them with a newline and the
   streamed text glued them together. Empty reasoning deltas no longer produce an empty
   `reasoning_content` chunk on the Chat Completions dialect.
+- Gateway: an Anthropic or Gemini client served by an OpenAI Responses upstream sent the
+  reasoning back with an empty summary, since its API holds only the joined text, so the
+  upstream got a different reasoning item than it issued. The reasoning envelope now also
+  carries the block's summary parts (a new optional `summary` field; older envelopes still
+  read), and they replace the joined text when the history comes back.
 - Anthropic text blocks that carry `citations` (web search, web fetch, search results, document
   citations) lost them on decode, in the IR and on encode, and so did any other field the IR
   does not model on a text block and `caller` on a `tool_use` block. Resending such an assistant

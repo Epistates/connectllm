@@ -217,6 +217,9 @@ pub(super) fn drop_opaque(provider: &str, dialect: IngressDialect) {
 pub(super) struct ReasoningFlattener {
     /// The engine block and summary part of the last summary text sent.
     last: Option<(usize, usize)>,
+    /// The summary parts streamed so far, by engine block, for the envelope that carries them
+    /// back to the provider.
+    parts: std::collections::HashMap<usize, Vec<String>>,
 }
 
 impl ReasoningFlattener {
@@ -231,9 +234,17 @@ impl ReasoningFlattener {
         if let Some(text) = text_delta {
             return text.to_string();
         }
-        let Some(delta) = summary_delta.filter(|d| !d.is_empty()) else {
+        let Some(delta) = summary_delta else {
             return String::new();
         };
+        let parts = self.parts.entry(block_index).or_default();
+        if parts.len() <= summary_index {
+            parts.resize(summary_index + 1, String::new());
+        }
+        parts[summary_index].push_str(delta);
+        if delta.is_empty() {
+            return String::new();
+        }
         let new_part = matches!(
             self.last,
             Some((block, part)) if block == block_index && part != summary_index
@@ -247,6 +258,11 @@ impl ReasoningFlattener {
         } else {
             delta.to_string()
         }
+    }
+
+    /// The summary parts streamed so far for engine block `block_index`.
+    pub(super) fn summary(&self, block_index: usize) -> &[String] {
+        self.parts.get(&block_index).map_or(&[], Vec::as_slice)
     }
 }
 

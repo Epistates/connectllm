@@ -9,7 +9,10 @@
 //! item id. State issued by the client's own API is never wrapped.
 //!
 //! The envelope is standard base64 of `connectllm.reasoning.v1:` followed by JSON
-//! `{"provider", "kind", "payload", "item_id"?}`. It has to be base64 itself because Gemini SDKs
+//! `{"provider", "kind", "payload", "item_id"?, "summary"?}`. `summary` holds the block's
+//! summary parts when the client's API has no parts (Anthropic, Gemini): the client sees them
+//! joined into one text, and the provider gets the same parts back, since OpenAI drops a
+//! reasoning item whose summary changed. It has to be base64 itself because Gemini SDKs
 //! hold `thoughtSignature` as bytes: they decode it and encode it again (the Python SDK with the
 //! URL-safe alphabet), so [`unwrap`] accepts either alphabet, with or without padding. The
 //! 24-byte marker keeps the version in the data and gives every envelope the same 32-character
@@ -72,20 +75,43 @@ struct Envelope {
     payload: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    summary: Vec<String>,
+}
+
+/// What an envelope held besides the token.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Wrapped {
+    /// The block was redacted.
+    pub redacted: bool,
+    /// The block's summary parts, when the client's API could not carry them.
+    pub summary: Vec<String>,
 }
 
 /// The value a client of the API whose tokens are named `client_protocol` sees for `token`:
-/// the token itself when that API issued it, else an envelope. `None` for a token with
-/// nothing to carry.
-pub(super) fn render(client_protocol: &str, token: &OpaqueToken, redacted: bool) -> Option<String> {
+/// the token itself when that API issued it, else an envelope carrying `summary` too. `None`
+/// for a token with nothing to carry.
+pub(super) fn render(
+    client_protocol: &str,
+    token: &OpaqueToken,
+    redacted: bool,
+    summary: &[String],
+) -> Option<String> {
     if token.protocol == client_protocol {
         return (!token.value.is_empty()).then(|| token.value.clone());
     }
-    wrap(token, redacted)
+    wrap_with_summary(token, redacted, summary)
 }
 
 /// `token` in an envelope, or `None` when it holds neither a payload nor an item id.
+#[cfg(test)]
 pub(super) fn wrap(token: &OpaqueToken, redacted: bool) -> Option<String> {
+    wrap_with_summary(token, redacted, &[])
+}
+
+/// `token` and the block's summary parts in an envelope, or `None` when the token holds
+/// neither a payload nor an item id.
+fn wrap_with_summary(token: &OpaqueToken, redacted: bool, summary: &[String]) -> Option<String> {
     if token.value.is_empty() && token.item_id.is_none() {
         return None;
     }
@@ -98,6 +124,7 @@ pub(super) fn wrap(token: &OpaqueToken, redacted: bool) -> Option<String> {
         },
         payload: token.value.clone(),
         item_id: token.item_id.clone(),
+        summary: summary.to_vec(),
     };
     let mut bytes = MARKER.to_vec();
     bytes.extend(serde_json::to_vec(&envelope).ok()?);
@@ -105,7 +132,13 @@ pub(super) fn wrap(token: &OpaqueToken, redacted: bool) -> Option<String> {
 }
 
 /// The token in `raw` and whether it came from a redacted block, when `raw` is an envelope.
+#[cfg(test)]
 pub(crate) fn unwrap(raw: &str) -> Option<(OpaqueToken, bool)> {
+    open(raw).map(|(token, wrapped)| (token, wrapped.redacted))
+}
+
+/// The token in `raw` and what came with it, when `raw` is an envelope.
+pub(crate) fn open(raw: &str) -> Option<(OpaqueToken, Wrapped)> {
     // Cheap rejection first: every envelope starts with the base64 of the marker.
     if !raw.starts_with(PREFIX) {
         return None;
@@ -126,16 +159,29 @@ pub(crate) fn unwrap(raw: &str) -> Option<(OpaqueToken, bool)> {
     }
     let mut token = OpaqueToken::new(envelope.provider, envelope.payload);
     token.item_id = envelope.item_id;
-    Some((token, envelope.kind == Kind::Redacted))
+    let wrapped = Wrapped {
+        redacted: envelope.kind == Kind::Redacted,
+        summary: envelope.summary,
+    };
+    Some((token, wrapped))
 }
 
 /// The reasoning state in `raw`, a signature field sent by a client of the API whose tokens are
-/// named `client_protocol`: the unwrapped token with `Some(redacted)` when `raw` is an
+/// named `client_protocol`: the unwrapped token with what came with it when `raw` is an
 /// envelope, else the API's own token with `None`.
-pub(super) fn parse(client_protocol: &str, raw: &str) -> (OpaqueToken, Option<bool>) {
-    match unwrap(raw) {
-        Some((token, redacted)) => (token, Some(redacted)),
+pub(super) fn parse(client_protocol: &str, raw: &str) -> (OpaqueToken, Option<Wrapped>) {
+    match open(raw) {
+        Some((token, wrapped)) => (token, Some(wrapped)),
         None => (OpaqueToken::new(client_protocol, raw), None),
+    }
+}
+
+/// Restores a reasoning block's summary parts from its envelope: the parts replace the text
+/// the client saw, which was those parts joined.
+pub(super) fn restore_summary(block: &mut connectllm_core::ReasoningBlock, summary: Vec<String>) {
+    if !summary.is_empty() {
+        block.summary = summary;
+        block.text = None;
     }
 }
 
@@ -201,7 +247,7 @@ mod tests {
     fn native_tokens_and_other_values_are_not_envelopes() {
         let own = OpaqueToken::new("anthropic", "EqQBCkYIBxgCKkD");
         assert_eq!(
-            render("anthropic", &own, false).as_deref(),
+            render("anthropic", &own, false, &[]).as_deref(),
             Some("EqQBCkYIBxgCKkD")
         );
         for raw in ["", "EqQBCkYIBxgCKkD", PREFIX, "not base64!"] {
