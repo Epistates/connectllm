@@ -642,7 +642,13 @@ fn server_tool_and_mcp_blocks_stream_as_opaque_and_replay_verbatim() {
     assert_eq!(replayed[0]["input"], json!({"query": "rust"}));
     assert_eq!(replayed[1], result);
     assert_eq!(replayed[3], mcp_result);
-    assert_eq!(replayed[4], json!({"type": "text", "text": "Done."}));
+    // The citation streamed with the text goes back with it.
+    assert_eq!(
+        replayed[4],
+        json!({"type": "text", "text": "Done.", "citations": [{
+            "type": "web_search_result_location", "url": "https://example.com",
+            "title": "T", "cited_text": "x", "encrypted_index": "i"}]})
+    );
     assert!(!replayed.iter().any(|b| b["type"] == "tool_result"));
 }
 
