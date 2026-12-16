@@ -1441,7 +1441,7 @@ async fn live_model_listing_is_rate_limited() {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn passthrough_forwards_traceparent_and_refuses_betas_outside_the_allowlist() {
+async fn passthrough_forwards_traceparent_and_betas_as_sent_and_refuses_unlisted_unpriced_ones() {
     let raw = Arc::new(ScriptedRaw::new(anthropic_ok_unary, no_stream));
     let client = Client::builder()
         .register_endpoint(raw_endpoint(
@@ -1451,7 +1451,7 @@ async fn passthrough_forwards_traceparent_and_refuses_betas_outside_the_allowlis
         ))
         .build();
     let mut state = GatewayState::new(client, VirtualKeyStore::default(), mem_ledger());
-    state.anthropic_beta_allowlist = vec!["interleaved-thinking-2025-05-14".into()];
+    state.anthropic_beta_allowlist = vec!["code-execution-2025-08-25".into()];
     let app = build_router(Arc::new(state));
     let parent_trace = "4bf92f3577b34da6a3ce929d0e0e4736";
     let resp = app.clone()
@@ -1459,7 +1459,10 @@ async fn passthrough_forwards_traceparent_and_refuses_betas_outside_the_allowlis
             "/v1/messages",
             &[
                 ("x-connectllm-endpoint", "ant"),
-                ("anthropic-beta", "interleaved-thinking-2025-05-14"),
+                (
+                    "anthropic-beta",
+                    "interleaved-thinking-2025-05-14, fast-mode-2026-02-01,future-beta-2099-01-01",
+                ),
                 ("traceparent", &format!("00-{parent_trace}-00f067aa0ba902b7-01")),
             ],
             r#"{"model":"claude-sonnet-4-6","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#,
@@ -1479,7 +1482,7 @@ async fn passthrough_forwards_traceparent_and_refuses_betas_outside_the_allowlis
     };
     assert_eq!(
         get("anthropic-beta").as_deref(),
-        Some("interleaved-thinking-2025-05-14")
+        Some("interleaved-thinking-2025-05-14, fast-mode-2026-02-01,future-beta-2099-01-01")
     );
     // The client's own traceparent is not copied; the context carries the gateway's.
     assert_eq!(get("traceparent"), None);
@@ -1490,32 +1493,98 @@ async fn passthrough_forwards_traceparent_and_refuses_betas_outside_the_allowlis
         "upstream must see the gateway span as parent: {tp}"
     );
 
-    // A beta outside the list is refused and named, not quietly dropped from the header while
-    // the body keeps the field it unlocks. The upstream is not called.
-    let resp = app
-        .oneshot(post_with(
+    // A beta the ledger cannot price is forwarded when the operator listed it, and refused and
+    // named when not, never dropped from the header while the body keeps what it unlocks.
+    let send = |app: axum::Router, beta: &'static str| async move {
+        app.oneshot(post_with(
             "/v1/messages",
-            &[
-                ("x-connectllm-endpoint", "ant"),
-                ("anthropic-beta", "interleaved-thinking-2025-05-14, context-1m-2025-08-07"),
-            ],
+            &[("x-connectllm-endpoint", "ant"), ("anthropic-beta", beta)],
             r#"{"model":"claude-sonnet-4-6","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#,
         ))
         .await
-        .unwrap();
+        .unwrap()
+    };
+    let resp = send(app.clone(), "code-execution-2025-08-25").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(raw.seen.lock().unwrap().paths.len(), 2);
+    let resp = send(app, "context-1m-2025-08-07, skills-2025-10-02").await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let error = read_body_json(resp).await;
     assert!(
         error["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("context-1m-2025-08-07"),
+            .contains("skills-2025-10-02"),
         "{error}"
     );
-    assert_eq!(raw.seen.lock().unwrap().paths.len(), 1);
+    assert_eq!(raw.seen.lock().unwrap().paths.len(), 2);
 }
 
-/// With no allowlist, a request with `context_management` reaches the Anthropic upstream with
+/// Fast mode is priced, not refused: with an empty allowlist its beta is forwarded, and the
+/// speed the response reports in `usage.speed` prices the call at the fast rate.
+#[tokio::test]
+async fn fast_mode_beta_is_forwarded_and_billed_at_the_fast_rate() {
+    let raw = Arc::new(ScriptedRaw::new(
+        |body| {
+            // Anthropic reports the speed that served the call in `usage.speed`.
+            let speed = body.get("speed").cloned().unwrap_or(json!("standard"));
+            let out = json!({
+                "id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
+                "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1000, "output_tokens": 500, "speed": speed}
+            });
+            (200, Bytes::from(serde_json::to_vec(&out).unwrap()))
+        },
+        no_stream,
+    ));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint(
+            "ant",
+            WireProtocol::AnthropicMessages,
+            raw.clone(),
+        ))
+        .build();
+    let mut state = GatewayState::new(client, VirtualKeyStore::default(), mem_ledger());
+    // $1 per million tokens each way; fast mode costs six times as much.
+    state.fallback_pricing =
+        Some(ModelPricing::new(1_000_000, 1_000_000).with_multiplier("speed:fast", 6_000));
+    let state = Arc::new(state);
+    for speed in [None, Some("fast")] {
+        let mut body = json!({"model": "unlisted-claude", "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}]});
+        if let Some(speed) = speed {
+            body["speed"] = json!(speed);
+        }
+        let before = state.ledger.summary_by_key().await.unwrap();
+        let before = before.first().map_or(0, |s| s.spent_microdollars);
+        let resp = build_router(state.clone())
+            .oneshot(post_with(
+                "/v1/messages",
+                &[
+                    ("x-connectllm-endpoint", "ant"),
+                    ("anthropic-beta", "fast-mode-2026-02-01"),
+                ],
+                body.to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{speed:?}");
+        let after = state.ledger.summary_by_key().await.unwrap()[0].spent_microdollars;
+        // The first call costs 1,500; the fast one 6 x 1,500 = 9,000.
+        assert_eq!(after - before, if speed.is_some() { 9_000 } else { 1_500 },);
+        let seen = raw.seen.lock().unwrap();
+        let sent = seen
+            .headers
+            .last()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == "anthropic-beta")
+            .map(|(_, v)| v.clone());
+        assert_eq!(sent.as_deref(), Some("fast-mode-2026-02-01"));
+    }
+}
+
+/// With an empty allowlist, a request with `context_management` reaches the Anthropic upstream with
 /// its body and its `anthropic-beta` header as sent, and the response's `context_management`
 /// comes back to the caller, unary and streamed.
 #[tokio::test]

@@ -263,10 +263,11 @@ pub struct GatewayConfig {
     /// call unpriced remote models.
     #[serde(default)]
     pub fallback_pricing: Option<ModelPricing>,
-    /// Restricts the `anthropic-beta` values a pass-through request may carry. Empty (the
-    /// default) forwards the header exactly as sent. When set, a request that names another beta
-    /// is refused with a 400 instead of being forwarded without it. The thinking-binding and
-    /// mid-conversation system message betas always pass.
+    /// `anthropic-beta` values the operator accepts the cost risk of. Pass-through forwards the
+    /// header exactly as the client sent it, except that the code execution (`code-execution-*`)
+    /// and skills (`skills-*`) betas are billed by container time, which the ledger cannot see,
+    /// so a request naming one is refused with a 400 unless that exact value is listed here.
+    /// Fast mode and the other betas are priced and always forwarded.
     #[serde(default)]
     pub anthropic_beta_allowlist: Vec<String>,
     /// HTTP(S) proxy for all upstream calls.

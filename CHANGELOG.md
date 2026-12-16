@@ -102,14 +102,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `..`. `StreamEvent::Citation` has a new `citation` field and `StreamEvent` has a new variant,
   `BlockExtra`. The serialized forms are unchanged when the fields are empty, and older JSON
   without them still reads.
-- Gateway: `anthropic_beta_allowlist` no longer drops a beta. Empty (the default) now forwards
-  the client's `anthropic-beta` header to a pass-through upstream exactly as sent; before, it
-  forwarded none, which left body fields such as `context_management` without the beta that
-  enables them. When the list is set, a request that names a beta outside it (other than the
-  thinking-binding and mid-conversation system message betas) is refused with a 400 that names
-  the beta, where before the beta was removed and the request went on. Set the list to keep
-  betas from reaching the upstream. `GatewayState::anthropic_beta_allowlist` has the same
-  meaning.
+- Gateway: pass-through now forwards the client's `anthropic-beta` header exactly as sent. Before,
+  `anthropic_beta_allowlist` (empty by default) dropped every beta it did not list, which left
+  body fields such as `context_management` without the beta that enables them. The allowlist
+  now has one job: the code execution (`code-execution-*`) and skills (`skills-*`) betas are
+  billed by container time, which the ledger cannot see, so a request that names one is refused
+  with a 400 that names it, unless that exact value is listed in `anthropic_beta_allowlist`
+  (listing it accepts the cost risk). Every other beta is forwarded, including fast mode, which
+  is priced from the speed the response reports in `usage.speed`, and betas this version does
+  not know. A beta is never removed from the header. `GatewayState::anthropic_beta_allowlist`
+  has the same meaning.
 - Gateway: a Responses request with `background: true` is no longer always a 400. See Added.
 
 ### Changed

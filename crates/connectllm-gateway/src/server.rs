@@ -98,8 +98,9 @@ pub struct GatewayState {
     pub metrics_token_sha256: Option<String>,
     /// Price for models missing from the catalog.
     pub fallback_pricing: Option<ModelPricing>,
-    /// Restricts the `anthropic-beta` values a pass-through request may carry; empty forwards
-    /// the header as sent. See [`GatewayConfig::anthropic_beta_allowlist`](crate::GatewayConfig).
+    /// Betas the operator accepts the cost risk of. Pass-through forwards `anthropic-beta` as
+    /// sent, but refuses the code execution and skills betas unless listed here. See
+    /// [`GatewayConfig::anthropic_beta_allowlist`](crate::GatewayConfig).
     pub anthropic_beta_allowlist: Vec<String>,
     pub(crate) budgets: BudgetBook,
     pub(crate) background: BackgroundRegistry,
@@ -2520,21 +2521,21 @@ fn select_passthrough_endpoint<'a>(
     (ep.protocol == target_proto && ep.raw.is_some()).then_some(ep.id.as_str())
 }
 
-/// Betas that pass even when `anthropic_beta_allowlist` is set: they change how the request is
-/// checked or ordered, not what it costs, and the body fields they unlock
-/// (`thinking.block_binding`, a system message's `clear_at`) fail without them.
-const ALWAYS_FORWARDED_BETAS: [&str; 2] = [
-    "thinking-binding-controls-",
-    "mid-conversation-system-clear-at-",
-];
+/// Known `anthropic-beta` value prefixes whose extra cost the ledger cannot see: the code
+/// execution tool and the skills that run on it are billed by container time, which a response
+/// does not report. A request that names one is refused unless the operator lists that exact
+/// value in `anthropic_beta_allowlist`, which accepts the cost risk. Every other beta is
+/// forwarded as sent: fast mode, 1M context, cache TTLs, compaction, fallbacks and the like
+/// are priced from the request's `speed` and the response's usage.
+const UNPRICED_BETAS: [&str; 2] = ["code-execution-", "skills-"];
 
 /// Headers forwarded on pass-through.
 ///
 /// `anthropic-beta` goes to the upstream exactly as the client sent it, because a beta that is
 /// dropped while the body field it unlocks stays (`context_management`, `thinking.block_binding`
-/// and so on) makes the provider fail or ignore the field. When `beta_allowlist` is set, a
-/// request that names a beta outside it, other than [`ALWAYS_FORWARDED_BETAS`], is refused with a
-/// 400 that names the beta; nothing is stripped. An empty allowlist forwards every beta.
+/// and so on) makes the provider fail or ignore the field. The one exception is a beta in
+/// [`UNPRICED_BETAS`] that `beta_allowlist` does not list: the request is refused with a 400
+/// that names it, and nothing is stripped.
 fn filter_passthrough_headers(
     headers: &HeaderMap,
     beta_allowlist: &[String],
@@ -2546,15 +2547,12 @@ fn filter_passthrough_headers(
         match name.as_str() {
             "anthropic-version" | "content-type" => out.push((name, val.to_string())),
             "anthropic-beta" => {
-                if !beta_allowlist.is_empty()
-                    && let Some(refused) = val.split(',').map(str::trim).find(|b| {
-                        !b.is_empty()
-                            && !beta_allowlist.iter().any(|a| a == b)
-                            && !ALWAYS_FORWARDED_BETAS.iter().any(|p| b.starts_with(p))
-                    })
-                {
+                if let Some(refused) = val.split(',').map(str::trim).find(|b| {
+                    UNPRICED_BETAS.iter().any(|p| b.starts_with(p))
+                        && !beta_allowlist.iter().any(|a| a == b)
+                }) {
                     return Err(GatewayError::BadRequest(format!(
-                        "the `anthropic-beta` value `{refused}` is not on this gateway's `anthropic_beta_allowlist`; remove it from the request, or ask the operator to allow it"
+                        "the `anthropic-beta` value `{refused}` adds a cost this gateway's ledger cannot price (container time); remove it from the request, or ask the operator to list it in `anthropic_beta_allowlist`"
                     )));
                 }
                 out.push((name, val.to_string()));
@@ -2617,32 +2615,39 @@ mod boundary_tests {
     }
 
     #[test]
-    fn pass_through_forwards_betas_as_sent_and_refuses_what_an_allowlist_excludes() {
-        let sent = "thinking-binding-controls-2026-08-01, context-management-2025-06-27,fast-mode-2026-02-01";
-        let mut headers = HeaderMap::new();
-        headers.insert("anthropic-beta", HeaderValue::from_static(sent));
-        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-        let beta = |allowlist: &[String]| {
+    fn pass_through_forwards_betas_as_sent_and_refuses_unpriced_ones_an_operator_has_not_listed() {
+        let beta_of = |sent: &'static str, allowlist: &[String]| {
+            let mut headers = HeaderMap::new();
+            headers.insert("anthropic-beta", HeaderValue::from_static(sent));
             filter_passthrough_headers(&headers, allowlist).map(|out| {
                 out.into_iter()
                     .find(|(name, _)| name == "anthropic-beta")
                     .map(|(_, value)| value)
             })
         };
-        // No allowlist: the header reaches the upstream byte for byte.
-        assert_eq!(beta(&[]).unwrap().as_deref(), Some(sent));
-        // An allowlist that covers the rest (the binding beta always passes): same.
-        let listed = [
-            "context-management-2025-06-27".to_string(),
-            "fast-mode-2026-02-01".into(),
-        ];
-        assert_eq!(beta(&listed).unwrap().as_deref(), Some(sent));
-        // A beta outside it refuses the request and names the beta; none is dropped quietly.
-        let err = beta(&["context-management-2025-06-27".to_string()]).unwrap_err();
+        // Known priced betas, a future beta and odd spacing all go through byte for byte, with
+        // an empty list or a list that names something else.
+        let sent =
+            "thinking-binding-controls-2026-08-01, fast-mode-2026-02-01,future-beta-2099-01-01";
+        assert_eq!(beta_of(sent, &[]).unwrap().as_deref(), Some(sent));
+        assert_eq!(
+            beta_of(sent, &["other".to_string()]).unwrap().as_deref(),
+            Some(sent)
+        );
+        // A beta the ledger cannot price is refused by name, unless the operator lists it.
+        let unpriced = "context-management-2025-06-27, code-execution-2025-08-25";
+        let err = beta_of(unpriced, &[]).unwrap_err();
         assert!(
-            matches!(&err, GatewayError::BadRequest(m) if m.contains("fast-mode-2026-02-01")),
+            matches!(&err, GatewayError::BadRequest(m) if m.contains("code-execution-2025-08-25")),
             "{err:?}"
         );
+        let listed = ["code-execution-2025-08-25".to_string()];
+        assert_eq!(
+            beta_of(unpriced, &listed).unwrap().as_deref(),
+            Some(unpriced)
+        );
+        // Listing one version does not allow another.
+        assert!(beta_of("skills-2025-10-02", &listed).is_err());
     }
 
     #[tokio::test]

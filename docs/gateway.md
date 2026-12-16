@@ -157,12 +157,16 @@ Keys, PII policy, budget and metering apply on both paths.
   requests with `context_management` (`clear_tool_uses_20250919`, `clear_thinking_20251015`,
   `compact_20260112`), refusal fallbacks, `thinking.block_binding` or a system message's
   `clear_at` therefore work with the betas their SDK sends, and the response's
-  `context_management` fields come back unchanged. To restrict betas (they can switch on paid
-  features the cost model does not price), set `anthropic_beta_allowlist`. A request that names
-  a beta outside the list is then refused with a 400 that names it, instead of being forwarded
-  without it. `thinking-binding-controls-*` and `mid-conversation-system-clear-at-*` pass even
-  when they are not listed, because they price nothing and their body fields fail without
-  them. Translated requests get their betas from the adapter. Metering prices each entry of
+  `context_management` fields come back unchanged. The one exception is a beta whose cost the
+  ledger cannot see: the code execution (`code-execution-*`) and skills (`skills-*`) betas are
+  billed by container time, which a response does not report. A request that names one is
+  refused with a 400 that names it, unless that exact value is listed in
+  `anthropic_beta_allowlist`; listing it means the operator accepts the cost risk. The refusal
+  list is a small constant in the gateway code. Fast mode, 1M context, cache TTLs, compaction,
+  refusal fallbacks and betas this version does not know are forwarded as sent. Fast mode is
+  priced from the speed the response reports in `usage.speed` (the hold uses the request's
+  `speed`), so a response that reports `fast` is billed at the fast rate.
+  Translated requests get their betas from the adapter. Metering prices each entry of
   `usage.iterations` (compaction passes, declined and fallback attempts) at its own model's
   rates. Pass-through relays the body and the response unchanged, so thinking blocks with
   empty text, `block_binding` and `input_transformations` reach their destination as sent. A
