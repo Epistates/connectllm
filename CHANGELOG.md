@@ -33,9 +33,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `LlmError::ContextOverflow` carrying a limit and the endpoint that refused (limits under 1,024 tokens are ignored; an
   overflow with no endpoint is not learned from). Turn it off with
   `ClientBuilder::with_context_window_learning(false)`.
+- Anthropic preserved thinking (Fable and Mythos 5.1 and later, Opus, Sonnet and Haiku 5.5 and
+  later), where each thinking block is bound to what came before it:
+  - `ModelCapabilities::preserved_thinking` (and `with_preserved_thinking`) says a model
+    runs the prefix check. The adapters read it from the model id, dated ids and Bedrock ids
+    included; the built-in catalog sets it for `claude-fable-5-2`, `claude-fable-5-1`,
+    `claude-opus-5-5`, `claude-sonnet-5-5` and `claude-haiku-5-5`, and `Client::capabilities`
+    and the client's `ChatModel::capabilities` also read the catalog, so an alias such as
+    `claude-fable` reports it.
+  - `ReasoningConfig::prefix_mismatch_behavior` (`with_prefix_mismatch_behavior`) with the new
+    `PrefixMismatchBehavior { Error, DropBlock }` sends
+    `thinking.block_binding.prefix_mismatch_behavior` and its beta
+    `thinking-binding-controls-2026-08-01` on Anthropic Messages (also for token counting and
+    batches) and on Bedrock Converse (`additionalModelRequestFields`, with `anthropic_beta`).
+    A request that sets it and turns thinking off fails with `LlmError::InvalidRequest` before
+    it is sent, instead of a provider 400.
+  - `ResponseMeta::input_transformations` lists the thinking blocks the provider dropped or let
+    through (`InputTransformation::ThinkingDropped`, `ThinkingMismatchAllowed`, and `Other`
+    for any entry of another type, kept verbatim), from a unary body or a stream's
+    `message_start` and final `message_delta`. On a stream it is set on `MessageEnd`.
+  - `LlmError::ThinkingBindingMismatch { message, path, provenance }` for the 400 "The block is
+    bound to a different conversation", with the path the provider named. A host recovers by
+    sending that conversation with `PrefixMismatchBehavior::DropBlock`; ConnectLLM does not do
+    it by itself.
+- Mid-conversation system messages. `Message::clear_at` (`ClearAt { Never, NextUserMessage }`;
+  `Message::system_in_place`, `system_reminder`, `with_clear_at`) marks a `Role::System` message
+  to be sent in place as a `role: "system"` entry in `messages` instead of in `system`, so new
+  instructions only add to the conversation and earlier thinking stays valid. A turn-scoped one
+  sends `clear_at` with the beta `mid-conversation-system-clear-at-2026-08-21`. Models that
+  don't accept them (Sonnet 5, Opus before 4.8, Haiku before 5.5 and so on) leave the message
+  out with a warning, or fail under `Strict`. Messages without `clear_at` still join `system`.
+- The gateway's Anthropic dialect maps `thinking.block_binding` and a system message's
+  `clear_at` into the request, and returns `input_transformations` on the message and on the
+  final `message_delta` of a stream.
+
 
 ### Breaking
 
+- A 400 that says a thinking block "is bound to a different conversation" is now
+  `LlmError::ThinkingBindingMismatch` (still `HaltPipeline`) instead of `LlmError::InvalidRequest`;
+  code that matched `InvalidRequest` for it must match the new variant too. On the gateway it is
+  still a 400, with the code `thinking_bound_to_a_different_conversation`.
 - `RawTransport::send_raw_stream` and `Client::send_raw_stream` return a non-2xx upstream
   response as a response, as `send_raw` does, instead of failing with the mapped error: the
   status, all headers (`retry-after`, request ids, `content-type`) and the body, read up to
@@ -44,6 +82,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the error from `send_raw_stream` must now check `status`.
 ### Changed
 
+- The gateway's pass-through always forwards `anthropic-beta` values starting with
+  `thinking-binding-controls-` or `mid-conversation-system-clear-at-`, whatever
+  `anthropic_beta_allowlist` says. Without them a forwarded `thinking.block_binding` or `clear_at`
+  was a provider 400.
+- A `role: "system"` message in an Anthropic Messages request to the gateway, when the upstream
+  is Anthropic and the request is translated, is sent in place instead of being merged into
+  `system`, which changed the prefix of every thinking block after it.
 - The gateway's pass-through relays the upstream's error content type, `retry-after`,
   `retry-after-ms`, rate-limit headers and request id, on both the unary and the streaming
   routes. It used to answer every pass-through with a fixed content type and no upstream

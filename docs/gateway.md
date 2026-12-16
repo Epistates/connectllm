@@ -157,7 +157,16 @@ Keys, PII policy, budget and metering apply on both paths.
   listed (`context-management-2025-06-27`, `compact-2026-01-12`, `compact-2026-09-04`,
   `server-side-fallback-2026-07-01`); translated requests get them from the adapter. Metering
   prices each entry of `usage.iterations` (compaction passes, declined and fallback attempts)
-  at its own model's rates.
+  at its own model's rates. Two betas are forwarded whatever the list says, because they price
+  nothing and their body fields fail without them: `thinking-binding-controls-*`
+  (`thinking.block_binding` and the response's `input_transformations`) and
+  `mid-conversation-system-clear-at-*` (a system message's `clear_at`). Pass-through relays the
+  body and the response unchanged, so thinking blocks with empty text, `block_binding` and
+  `input_transformations` reach their destination as sent. A translated Anthropic request keeps
+  `role: "system"` messages in place for an Anthropic upstream, maps `block_binding` and
+  `clear_at`, and returns `input_transformations` on the message, or on the final
+  `message_delta` of a stream (the stream's `message_start` goes out before the upstream
+  answers).
 - The gateway's own span continues the caller's W3C `traceparent`; the caller's header is not
   copied upstream.
 - A non-JSON 2xx upstream body returns 502 and is billed at the estimate.
