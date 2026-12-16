@@ -825,6 +825,20 @@ impl Message {
         self
     }
 
+    /// Whether this message is sent in place in the conversation rather than joining the
+    /// system prompt: a [`Role::System`] message with [`clear_at`](Self::clear_at) set or
+    /// holding a tool change.
+    pub fn is_in_place_system(&self) -> bool {
+        self.role == Role::System
+            && (self.clear_at.is_some()
+                || self.content.iter().any(|b| {
+                    matches!(
+                        b,
+                        ContentBlock::ToolAddition { .. } | ContentBlock::ToolRemoval { .. }
+                    )
+                }))
+    }
+
     /// Sets [`clear_at`](Self::clear_at).
     #[must_use]
     pub fn with_clear_at(mut self, clear_at: ClearAt) -> Self {

@@ -1,4 +1,6 @@
-use crate::{CacheControl, ChatResponse, ErrorDisposition, Message, ResponseMeta, Role, Usage};
+use crate::{
+    CacheControl, ChatResponse, ContentBlock, ErrorDisposition, Message, ResponseMeta, Role, Usage,
+};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -934,7 +936,88 @@ impl BackgroundOptions {
     }
 }
 
+/// An in-place system message the Anthropic API would reject for where it sits. See
+/// [`ChatRequest::misplaced_system_messages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MisplacedSystemMessage {
+    /// Index of the message in [`ChatRequest::messages`].
+    pub index: usize,
+    /// What is wrong with its position.
+    pub reason: String,
+}
+
 impl ChatRequest {
+    /// The in-place system messages (see [`Message::is_in_place_system`]) that sit where the
+    /// Anthropic API answers 400: it accepts one only right after a user turn (a user message,
+    /// tool results included, or an assistant turn that ends in a server tool result), and
+    /// only at the end of the conversation or right before an assistant turn. A run of
+    /// consecutive ones is checked together. Messages that join the system prompt are not
+    /// part of the sequence, and a message with no content is left out. Check before sending
+    /// a conversation with such messages; Anthropic Messages and Bedrock InvokeModel fail the
+    /// call with [`LlmError::InvalidRequest`](crate::LlmError::InvalidRequest) naming the
+    /// message otherwise.
+    pub fn misplaced_system_messages(&self) -> Vec<MisplacedSystemMessage> {
+        // The messages that exist on the wire: not the ones that join the system prompt.
+        let wire: Vec<(usize, &Message)> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                !matches!(m.role, Role::System | Role::Developer) || m.is_in_place_system()
+            })
+            .filter(|(_, m)| !(m.is_in_place_system() && m.content.is_empty()))
+            .collect();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < wire.len() {
+            if !wire[at].1.is_in_place_system() {
+                at += 1;
+                continue;
+            }
+            let end = (at..wire.len())
+                .find(|&i| !wire[i].1.is_in_place_system())
+                .unwrap_or(wire.len());
+            let after_user_turn = match at.checked_sub(1).map(|i| wire[i].1) {
+                Some(prev) => match prev.role {
+                    Role::User | Role::Tool => true,
+                    Role::Assistant => matches!(
+                        prev.content.last(),
+                        Some(ContentBlock::Opaque { item, .. })
+                            if item
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| t.ends_with("_tool_result"))
+                    ),
+                    _ => false,
+                },
+                None => false,
+            };
+            let before_assistant_or_end = wire
+                .get(end)
+                .is_none_or(|(_, next)| next.role == Role::Assistant);
+            let reason = if !after_user_turn {
+                Some("an in-place system message must come right after a user turn")
+            } else if !before_assistant_or_end {
+                Some(
+                    "an in-place system message must end the conversation or come right before an assistant turn",
+                )
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                for (index, _) in &wire[at..end] {
+                    out.push(MisplacedSystemMessage {
+                        index: *index,
+                        reason: reason.to_string(),
+                    });
+                }
+            }
+            at = end;
+        }
+        out
+    }
+
     /// A request for `model` with `messages` and every option unset.
     pub fn new(model: impl Into<String>, messages: Vec<Message>) -> Self {
         Self {

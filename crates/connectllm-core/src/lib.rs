@@ -662,4 +662,75 @@ mod tests {
         assert!(!dbg.contains("super-secret-header-val"));
         assert!(!dbg.contains("hf_secret_token_987"));
     }
+
+    #[test]
+    fn misplaced_system_messages_name_where_the_api_would_answer_400() {
+        let at = |messages: Vec<Message>| -> Vec<usize> {
+            ChatRequest::new("m", messages)
+                .misplaced_system_messages()
+                .into_iter()
+                .map(|m| m.index)
+                .collect()
+        };
+        // After a user turn, ending the conversation or before an assistant turn: fine.
+        assert!(at(vec![Message::user("a"), Message::system_in_place("s")]).is_empty());
+        assert!(
+            at(vec![
+                Message::user("a"),
+                Message::system_in_place("s"),
+                Message::system_reminder("t"),
+                Message::assistant("b"),
+            ])
+            .is_empty()
+        );
+        // Ordinary system messages join the system prompt and are not part of the sequence.
+        assert!(
+            at(vec![
+                Message::system("top"),
+                Message::user("a"),
+                Message::system("also top"),
+                Message::system_in_place("s"),
+            ])
+            .is_empty()
+        );
+        // Right after an assistant turn.
+        assert_eq!(
+            at(vec![
+                Message::user("a"),
+                Message::assistant("b"),
+                Message::system_in_place("s"),
+            ]),
+            [2]
+        );
+        // First, or right before a user message; a run is reported whole.
+        assert_eq!(
+            at(vec![Message::system_in_place("s"), Message::user("a")]),
+            [0]
+        );
+        assert_eq!(
+            at(vec![
+                Message::user("a"),
+                Message::system_in_place("s"),
+                Message::system_reminder("t"),
+                Message::user("b"),
+            ]),
+            [1, 2]
+        );
+        // After an assistant turn that ends in a server tool result.
+        let server_result = Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Opaque {
+                provider: "anthropic".into(),
+                item: serde_json::json!({"type": "web_search_tool_result"}),
+            }],
+        );
+        assert!(
+            at(vec![
+                Message::user("a"),
+                server_result,
+                Message::system_in_place("s")
+            ])
+            .is_empty()
+        );
+    }
 }
