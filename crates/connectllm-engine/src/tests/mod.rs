@@ -36,6 +36,8 @@ mod api_coverage;
     feature = "batch"
 ))]
 mod aws_and_providers;
+#[cfg(feature = "bedrock")]
+mod bedrock_fidelity;
 #[cfg(all(feature = "anthropic", feature = "openai"))]
 mod block_extras;
 #[cfg(feature = "anthropic")]

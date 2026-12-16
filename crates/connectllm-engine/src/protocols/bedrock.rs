@@ -15,11 +15,11 @@ use crate::transport::{HttpTransport, RawHttpEndpoint, extract_request_id, forwa
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use connectllm_core::{
     AuthSigner, BlobStager, BoxFuture, BoxStream, CallContext, CapabilityLevel, ChatModel,
-    ChatRequest, ChatResponse, ContentBlock, DegradationPolicy, DiscoveredModel, EmbeddingModel,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingTask, ErrorProvenance, FinishReason, LlmError,
-    MediaKind, MediaSource, Message, ModelCapabilities, ModelDiscovery, OpaqueToken,
-    ReasoningBlock, ReasoningEffort, RerankModel, RerankRequest, RerankResponse, RerankResult,
-    ResponseMeta, Role, SecretString, StreamEvent, TokenCountInput, TokenCountModel,
+    ChatRequest, ChatResponse, Citation, ClearAt, ContentBlock, DegradationPolicy, DiscoveredModel,
+    EmbeddingModel, EmbeddingRequest, EmbeddingResponse, EmbeddingTask, ErrorProvenance,
+    FinishReason, LlmError, MediaKind, MediaSource, Message, ModelCapabilities, ModelDiscovery,
+    OpaqueToken, ReasoningBlock, ReasoningEffort, RerankModel, RerankRequest, RerankResponse,
+    RerankResult, ResponseMeta, Role, SecretString, StreamEvent, TokenCountInput, TokenCountModel,
     TokenCountRequest, TokenCountResponse, ToolChoice, Usage, WireProtocol,
 };
 #[cfg(feature = "batch")]
@@ -342,6 +342,17 @@ impl BedrockConverseAdapter {
         for msg in &req.messages {
             match msg.role {
                 Role::System | Role::Developer => {
+                    if let Some(clear_at) = msg.clear_at {
+                        // Only InvokeModel takes a `role: "system"` message in `messages`.
+                        warnings.push(format!(
+                            "AWS Bedrock Converse takes no system message in the middle of a conversation; sent it in `system`{}",
+                            if clear_at == ClearAt::NextUserMessage {
+                                ", where the next user message does not clear it"
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
                     for block in &msg.content {
                         if let ContentBlock::Text {
                             text,
@@ -368,9 +379,20 @@ impl BedrockConverseAdapter {
                             ContentBlock::Text {
                                 text,
                                 cache_control,
-                                ..
+                                citations,
+                                extra,
                             } => {
-                                content_blocks.push(json!({ "text": text }));
+                                let cited = converse_citations_to_wire(citations);
+                                if cited.is_empty() {
+                                    content_blocks.push(json!({ "text": text }));
+                                } else {
+                                    content_blocks.push(json!({
+                                        "citationsContent": {
+                                            "content": generated_content(text, extra),
+                                            "citations": cited,
+                                        }
+                                    }));
+                                }
                                 if let Some(cc) = cache_control {
                                     content_blocks.push(encode_bedrock_cache_point(cc));
                                 }
@@ -434,12 +456,12 @@ impl BedrockConverseAdapter {
                                             parts.push(json!({ "json": value }));
                                         }
                                         connectllm_core::ToolResultContent::Media {
-                                            extra: _,
+                                            extra,
                                             kind,
                                             source,
                                         } => {
                                             if let Some(v) =
-                                                media.encode(*kind, source, &mut warnings)?
+                                                media.encode(*kind, source, extra, &mut warnings)?
                                             {
                                                 parts.push(v);
                                             }
@@ -484,9 +506,12 @@ impl BedrockConverseAdapter {
                                 kind,
                                 source,
                                 cache_control,
+                                extra,
                                 ..
                             } => {
-                                if let Some(encoded) = media.encode(*kind, source, &mut warnings)? {
+                                if let Some(encoded) =
+                                    media.encode(*kind, source, extra, &mut warnings)?
+                                {
                                     content_blocks.push(encoded);
                                     if let Some(cc) = cache_control {
                                         content_blocks.push(encode_bedrock_cache_point(cc));
@@ -771,6 +796,17 @@ impl BedrockConverseAdapter {
                 }
                 body.insert("additionalModelRequestFields".into(), fields);
             }
+            if req
+                .reasoning
+                .as_ref()
+                .is_some_and(|r| r.prefix_mismatch_behavior.is_some())
+            {
+                // Without the path the response leaves out which thinking blocks were dropped.
+                body.insert(
+                    "additionalModelResponseFieldPaths".into(),
+                    json!(["/input_transformations"]),
+                );
+            }
             if let Some(eff) = plan.effort {
                 // Converse takes effort natively, beside any `textFormat`.
                 let output = body
@@ -897,6 +933,8 @@ impl BedrockConverseAdapter {
             for item in items {
                 if let Some(t) = item.get("text").and_then(Value::as_str) {
                     blocks.push(ContentBlock::text(t));
+                } else if let Some(cited) = item.get("citationsContent") {
+                    blocks.push(citations_content_block(cited));
                 } else if let Some(rc) = item.get("reasoningContent") {
                     if let Some(rt) = rc.get("reasoningText") {
                         let text = rt.get("text").and_then(Value::as_str).map(str::to_string);
@@ -970,6 +1008,8 @@ impl BedrockConverseAdapter {
                 meta.total_latency_ms = total_latency_ms;
                 meta.attempt_count = 1;
                 meta.warnings = warnings;
+                meta.input_transformations =
+                    converse_input_transformations(val.get("additionalModelResponseFields"));
                 meta
             };
             resp.raw = Some(val);
@@ -2157,6 +2197,7 @@ impl BedrockMediaEncoder<'_> {
         &mut self,
         kind: MediaKind,
         source: &MediaSource,
+        extra: &Map<String, Value>,
         warnings: &mut Vec<String>,
     ) -> Result<Option<Value>, LlmError> {
         let mime = match source {
@@ -2208,6 +2249,14 @@ impl BedrockMediaEncoder<'_> {
         if kind == MediaKind::Document {
             self.documents += 1;
             block["name"] = Value::String(format!("document-{}", self.documents));
+            // Anthropic's `citations: {"enabled": true}` and `context` on a document carry over.
+            // Cited answers come back as `citationsContent` blocks.
+            if extra.get("citations").and_then(|c| c.get("enabled")) == Some(&Value::Bool(true)) {
+                block["citations"] = json!({ "enabled": true });
+            }
+            if let Some(context) = extra.get("context").and_then(Value::as_str) {
+                block["context"] = Value::String(context.into());
+            }
         }
         Ok(Some(json!({ block_key: block })))
     }
@@ -2275,6 +2324,92 @@ fn bedrock_video_format(mime: &str) -> Option<&'static str> {
         "video/x-ms-wmv" => Some("wmv"),
         "video/3gpp" => Some("three_gp"),
         _ => None,
+    }
+}
+
+/// A Converse citation as a [`Citation`]: its `title` is typed, `kind` names the location
+/// (`web`, `documentChar`, `documentPage`, `documentChunk` or `searchResultLocation`), and
+/// `source`, `sourceContent` and `location` stay in `extra` as Converse sent them.
+fn converse_citation(wire: &Value) -> Option<Citation> {
+    let mut citation = Citation::from_wire("bedrock", wire)?;
+    citation.kind = wire
+        .get("location")
+        .and_then(Value::as_object)
+        .and_then(|loc| loc.keys().next().cloned())
+        .unwrap_or_default();
+    Some(citation)
+}
+
+/// The Converse objects of the citations `bedrock` issued. Converse citations have no `type`.
+fn converse_citations_to_wire(citations: &[Citation]) -> Vec<Value> {
+    Citation::list_to_wire("bedrock", citations)
+        .into_iter()
+        .map(|mut wire| {
+            if let Some(obj) = wire.as_object_mut() {
+                obj.remove("type");
+            }
+            wire
+        })
+        .collect()
+}
+
+/// The `content` of a `citationsContent` block for `text`: the parts Converse sent when they
+/// still add up to the text, one part otherwise.
+fn generated_content(text: &str, extra: &Map<String, Value>) -> Value {
+    let parts = extra.get("content").and_then(Value::as_array);
+    let joined: Option<String> = parts.map(|parts| {
+        parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect()
+    });
+    match (parts, joined) {
+        (Some(parts), Some(joined)) if joined == text => Value::Array(parts.clone()),
+        _ => json!([{ "text": text }]),
+    }
+}
+
+/// The text block a `citationsContent` block decodes to.
+fn citations_content_block(block: &Value) -> ContentBlock {
+    let parts = block
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let text: String = parts
+        .iter()
+        .filter_map(|p| p.get("text").and_then(Value::as_str))
+        .collect();
+    let citations = block
+        .get("citations")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(converse_citation).collect())
+        .unwrap_or_default();
+    let mut out = ContentBlock::text_with_citations(text, citations);
+    if let ContentBlock::Text { extra, .. } = &mut out {
+        extra.insert("content".into(), Value::Array(parts));
+    }
+    out
+}
+
+/// The `input_transformations` of a Converse `additionalModelResponseFields`.
+fn converse_input_transformations(
+    fields: Option<&Value>,
+) -> Vec<connectllm_core::InputTransformation> {
+    connectllm_core::InputTransformation::list_from_value(
+        fields.and_then(|f| f.get("input_transformations")),
+    )
+}
+
+/// A `citation` delta of a ConverseStream text block.
+fn citation_event(block_index: usize, citation: &Value) -> StreamEvent {
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
+    StreamEvent::Citation {
+        block_index,
+        title: text(citation.get("title")),
+        url: text(citation.pointer("/location/web/url")),
+        span: None,
+        citation: converse_citation(citation),
     }
 }
 
@@ -2562,6 +2697,8 @@ pub(crate) struct BedrockConverseStreamDecoder {
     usage: Usage,
     /// Set by `messageStop`; `MessageEnd` follows the `metadata` event (or end of stream).
     finish_reason: Option<FinishReason>,
+    /// `input_transformations` from `messageStop`'s `additionalModelResponseFields`.
+    input_transformations: Vec<connectllm_core::InputTransformation>,
     emulated_tool_name: Option<String>,
     emulated_tool_block: Option<usize>,
     open_tool_blocks: std::collections::BTreeSet<usize>,
@@ -2585,6 +2722,7 @@ impl BedrockConverseStreamDecoder {
             ),
             usage: Usage::default(),
             finish_reason: None,
+            input_transformations: Vec::new(),
             emulated_tool_name: None,
             emulated_tool_block: None,
             open_tool_blocks: std::collections::BTreeSet::new(),
@@ -2684,6 +2822,9 @@ impl BedrockConverseStreamDecoder {
                             logprob: None,
                         }));
                     }
+                    if let Some(citation) = delta.get("citation") {
+                        out.push(Ok(citation_event(idx, citation)));
+                    }
                     if let Some(rc) = delta.get("reasoningContent") {
                         if let Some(t) = rc.get("text").and_then(Value::as_str) {
                             self.meta.mark_first_token();
@@ -2740,6 +2881,8 @@ impl BedrockConverseStreamDecoder {
                     }
                 }
                 "messageStop" => {
+                    self.input_transformations =
+                        converse_input_transformations(val.get("additionalModelResponseFields"));
                     let sr = val.get("stopReason").and_then(Value::as_str);
                     self.finish_reason = Some(
                         if self.emulated_tool_name.is_some() && sr == Some("tool_use") {
@@ -2820,7 +2963,11 @@ impl BedrockConverseStreamDecoder {
             out.push(Ok(StreamEvent::ToolUseEnd { block_index }));
         }
         let finish_reason = self.finish_reason.unwrap_or(FinishReason::Unknown);
+        let from = out.len();
         self.meta.end(finish_reason, self.usage.clone(), out);
+        if let Some(Ok(StreamEvent::MessageEnd { meta, .. })) = out.get_mut(from) {
+            meta.input_transformations = std::mem::take(&mut self.input_transformations);
+        }
     }
 }
 
