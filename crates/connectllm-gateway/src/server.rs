@@ -2450,8 +2450,17 @@ fn select_passthrough_endpoint<'a>(
     (ep.protocol == target_proto && ep.raw.is_some()).then_some(ep.id.as_str())
 }
 
+/// Betas forwarded on pass-through whatever the allowlist says: they change how the request
+/// is checked or ordered, not what it costs, and the body fields they unlock
+/// (`thinking.block_binding`, a system message's `clear_at`) fail without them.
+const ALWAYS_FORWARDED_BETAS: [&str; 2] = [
+    "thinking-binding-controls-",
+    "mid-conversation-system-clear-at-",
+];
+
 /// Headers forwarded on pass-through. `anthropic-beta` values are filtered through the
-/// configured allowlist, because betas can switch on paid features the cost model doesn't price.
+/// configured allowlist, because betas can switch on paid features the cost model doesn't price;
+/// [`ALWAYS_FORWARDED_BETAS`] pass regardless.
 fn filter_passthrough_headers(
     headers: &HeaderMap,
     beta_allowlist: &[String],
@@ -2466,7 +2475,10 @@ fn filter_passthrough_headers(
                 let allowed: Vec<&str> = val
                     .split(',')
                     .map(str::trim)
-                    .filter(|b| beta_allowlist.iter().any(|a| a == b))
+                    .filter(|b| {
+                        beta_allowlist.iter().any(|a| a == b)
+                            || ALWAYS_FORWARDED_BETAS.iter().any(|p| b.starts_with(p))
+                    })
                     .collect();
                 if !allowed.is_empty() {
                     out.push((name, allowed.join(",")));
@@ -2527,6 +2539,39 @@ mod boundary_tests {
             .unwrap();
             assert_eq!(result.0["data"], json!([{"id":model,"endpoint":id}]));
         }
+    }
+
+    #[test]
+    fn pass_through_always_forwards_the_thinking_and_system_message_betas() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "anthropic-beta",
+            HeaderValue::from_static(
+                "thinking-binding-controls-2026-08-01, mid-conversation-system-clear-at-2026-08-21, \
+                 fast-mode-2026-02-01, allowed-2026-01-01",
+            ),
+        );
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        let beta = |allowlist: &[String]| {
+            filter_passthrough_headers(&headers, allowlist)
+                .into_iter()
+                .find(|(name, _)| name == "anthropic-beta")
+                .map(|(_, value)| value)
+        };
+        // With an empty allowlist only those two get through; the rest of the allowlist's
+        // rules are unchanged.
+        assert_eq!(
+            beta(&[]).as_deref(),
+            Some(
+                "thinking-binding-controls-2026-08-01,mid-conversation-system-clear-at-2026-08-21"
+            )
+        );
+        assert_eq!(
+            beta(&["allowed-2026-01-01".to_string()]).as_deref(),
+            Some(
+                "thinking-binding-controls-2026-08-01,mid-conversation-system-clear-at-2026-08-21,allowed-2026-01-01"
+            )
+        );
     }
 
     #[tokio::test]

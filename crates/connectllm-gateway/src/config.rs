@@ -241,7 +241,8 @@ pub struct GatewayConfig {
     /// call unpriced remote models.
     #[serde(default)]
     pub fallback_pricing: Option<ModelPricing>,
-    /// `anthropic-beta` values forwarded on pass-through. Empty forwards none.
+    /// `anthropic-beta` values forwarded on pass-through. Empty forwards none, except the
+    /// thinking-binding and mid-conversation system message betas, which always pass.
     #[serde(default)]
     pub anthropic_beta_allowlist: Vec<String>,
     /// HTTP(S) proxy for all upstream calls.

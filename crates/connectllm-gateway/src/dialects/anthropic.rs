@@ -8,10 +8,11 @@ use super::{
     str_field,
 };
 use connectllm_core::{
-    BuiltinTool, ChatRequest, ChatResponse, CompactionRequest, ContentBlock, ContextEdit,
-    ContextTrigger, FallbackModel, FinishReason, McpServerConfig, MediaKind, MediaSource, Message,
-    OpaqueToken, ReasoningBlock, ReasoningConfig, ReasoningEffort, RefusalFallbacks, ResponseMeta,
-    Role, StreamEvent, ThinkingKeep, ToolChoice, ToolDefinition, ToolResultContent, Usage,
+    BuiltinTool, ChatRequest, ChatResponse, ClearAt, CompactionRequest, ContentBlock, ContextEdit,
+    ContextTrigger, FallbackModel, FinishReason, InputTransformation, McpServerConfig, MediaKind,
+    MediaSource, Message, OpaqueToken, PrefixMismatchBehavior, ReasoningBlock, ReasoningConfig,
+    ReasoningEffort, RefusalFallbacks, ResponseMeta, Role, StreamEvent, ThinkingKeep, ToolChoice,
+    ToolDefinition, ToolResultContent, Usage,
 };
 use serde_json::{Value, json};
 
@@ -77,7 +78,20 @@ pub(crate) fn anthropic_messages_value(val: &Value) -> Result<ParsedIngressReque
                 ));
             }
         };
-        messages.push(Message::new(role, blocks));
+        let mut message = Message::new(role, blocks);
+        if role == Role::System {
+            // Mid-conversation: it keeps its place when the upstream is Anthropic.
+            message.clear_at = Some(match m.get("clear_at").and_then(Value::as_str) {
+                None | Some("never") => ClearAt::Never,
+                Some("next_user_message") => ClearAt::NextUserMessage,
+                Some(other) => {
+                    return Err(format!(
+                        "messages[{n}]: `clear_at` must be `never` or `next_user_message`, not `{other}`"
+                    ));
+                }
+            });
+        }
+        messages.push(message);
     }
 
     let mut req = ChatRequest::new(model, messages);
@@ -166,33 +180,55 @@ fn reasoning(val: &Value) -> Result<Option<ReasoningConfig>, String> {
         .and_then(|t| t.get("display"))
         .and_then(Value::as_str)
         .map(|d| d != "omitted");
-    Ok(
-        match thinking.and_then(|t| t.get("type")).and_then(Value::as_str) {
-            Some("enabled") => Some({
-                let mut reasoning = ReasoningConfig::default();
-                reasoning.effort = output_effort.or(Some(ReasoningEffort::Medium));
-                reasoning.budget_tokens = thinking
-                    .and_then(|t| t.get("budget_tokens"))
-                    .and_then(Value::as_u64)
-                    .map(u32::try_from)
-                    .transpose()
-                    .map_err(|_| "token limit out of range")?;
-                reasoning.include_thoughts = display.or(Some(true));
-                reasoning
-            }),
-            Some("adaptive") => Some({
-                let mut reasoning = ReasoningConfig::default();
-                reasoning.effort = output_effort;
-                reasoning.include_thoughts = display.or(Some(true));
-                reasoning
-            }),
-            _ => output_effort.map(|eff| {
-                let mut reasoning = ReasoningConfig::default();
-                reasoning.effort = Some(eff);
-                reasoning
-            }),
-        },
-    )
+    let thinking_type = thinking.and_then(|t| t.get("type")).and_then(Value::as_str);
+    let behavior = match thinking
+        .and_then(|t| t.pointer("/block_binding/prefix_mismatch_behavior"))
+        .filter(|b| !b.is_null())
+    {
+        None => None,
+        Some(Value::String(b)) if b == "error" => Some(PrefixMismatchBehavior::Error),
+        Some(Value::String(b)) if b == "drop_block" => Some(PrefixMismatchBehavior::DropBlock),
+        Some(_) => {
+            return Err(
+                "`thinking.block_binding.prefix_mismatch_behavior` must be `error` or `drop_block`"
+                    .into(),
+            );
+        }
+    };
+    if behavior.is_some() && matches!(thinking_type, Some("disabled" | "between_tools")) {
+        return Err("`thinking.block_binding` needs thinking on".into());
+    }
+    let mut config = match thinking_type {
+        Some("enabled") => Some({
+            let mut reasoning = ReasoningConfig::default();
+            reasoning.effort = output_effort.or(Some(ReasoningEffort::Medium));
+            reasoning.budget_tokens = thinking
+                .and_then(|t| t.get("budget_tokens"))
+                .and_then(Value::as_u64)
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| "token limit out of range")?;
+            reasoning.include_thoughts = display.or(Some(true));
+            reasoning
+        }),
+        Some("adaptive") => Some({
+            let mut reasoning = ReasoningConfig::default();
+            reasoning.effort = output_effort;
+            reasoning.include_thoughts = display.or(Some(true));
+            reasoning
+        }),
+        _ => output_effort.map(|eff| {
+            let mut reasoning = ReasoningConfig::default();
+            reasoning.effort = Some(eff);
+            reasoning
+        }),
+    };
+    if let Some(behavior) = behavior {
+        config
+            .get_or_insert_with(ReasoningConfig::default)
+            .prefix_mismatch_behavior = Some(behavior);
+    }
+    Ok(config)
 }
 
 /// A `context_management.edits` entry. Edits in the documented shapes map to their
@@ -646,7 +682,22 @@ pub(super) fn render_anthropic_messages(resp: &ChatResponse) -> Value {
     if let Some(applied) = context_management(&resp.meta) {
         message["context_management"] = applied;
     }
+    if let Some(list) = input_transformations(&resp.meta) {
+        message["input_transformations"] = list;
+    }
     message
+}
+
+/// The `input_transformations` array, when the upstream reported any.
+fn input_transformations(meta: &ResponseMeta) -> Option<Value> {
+    (!meta.input_transformations.is_empty()).then(|| {
+        Value::Array(
+            meta.input_transformations
+                .iter()
+                .map(InputTransformation::to_value)
+                .collect(),
+        )
+    })
 }
 
 /// `context_management.applied_edits`, when context editing cleared anything.
@@ -966,6 +1017,11 @@ impl AnthropicSse {
                 let mut event = json!({"type": "message_delta", "delta": delta, "usage": anthropic_usage(usage)});
                 if let Some(applied) = context_management(meta) {
                     event["context_management"] = applied;
+                }
+                // The array reaches this stream with the last event, not `message_start`, which
+                // was sent before the upstream said anything.
+                if let Some(list) = input_transformations(meta) {
+                    event["input_transformations"] = list;
                 }
                 frames.push(sse_named("message_delta", &event));
                 frames.push(sse_named(

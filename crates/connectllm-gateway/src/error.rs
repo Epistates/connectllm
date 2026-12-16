@@ -236,9 +236,9 @@ fn llm_error_status(err: &LlmError) -> StatusCode {
             StatusCode::TOO_MANY_REQUESTS
         }
         LlmError::ContentFiltered { .. } => StatusCode::FORBIDDEN,
-        LlmError::InvalidRequest { .. } | LlmError::ContextOverflow { .. } => {
-            StatusCode::BAD_REQUEST
-        }
+        LlmError::InvalidRequest { .. }
+        | LlmError::ThinkingBindingMismatch { .. }
+        | LlmError::ContextOverflow { .. } => StatusCode::BAD_REQUEST,
         LlmError::UnsupportedCapability { .. } => StatusCode::NOT_IMPLEMENTED,
         LlmError::LocalResourceExhausted { .. } => StatusCode::SERVICE_UNAVAILABLE,
         LlmError::Transient { .. } => StatusCode::BAD_GATEWAY,
@@ -254,6 +254,7 @@ fn llm_error_code(err: &LlmError) -> &'static str {
         LlmError::QuotaExceeded { .. } => "upstream_quota_exceeded",
         LlmError::ContentFiltered { .. } => "content_filter",
         LlmError::InvalidRequest { .. } => "upstream_invalid_request",
+        LlmError::ThinkingBindingMismatch { .. } => "thinking_bound_to_a_different_conversation",
         LlmError::ContextOverflow { .. } => "context_length_exceeded",
         LlmError::UnsupportedCapability { .. } => "unsupported_capability",
         LlmError::LocalResourceExhausted { .. } => "local_resource_exhausted",
@@ -423,6 +424,29 @@ mod tests {
         assert!(shape.message.contains("gateway key was accepted"));
         let resp = err.into_dialect_response(ErrorDialect::OpenAi);
         assert_eq!(resp.headers()["x-should-retry"], "false");
+    }
+
+    #[test]
+    fn a_failed_prefix_check_is_a_400_that_keeps_the_providers_sentence() {
+        let err = GatewayError::Upstream(LlmError::ThinkingBindingMismatch {
+            message: "messages.1.content.0: Invalid `signature` in `thinking` block. \
+                      The block is bound to a different conversation."
+                .into(),
+            path: Some("messages.1.content.0".into()),
+            provenance: Default::default(),
+        });
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        let shape = err.shape();
+        assert_eq!(shape.code, "thinking_bound_to_a_different_conversation");
+        assert!(
+            shape
+                .message
+                .contains("The block is bound to a different conversation")
+        );
+        assert_eq!(
+            shape.body(ErrorDialect::Anthropic)["error"]["type"],
+            "invalid_request_error"
+        );
     }
 
     #[test]

@@ -838,3 +838,202 @@ fn anthropic_renders_compaction_fallbacks_iterations_and_applied_edits() {
     assert_eq!(delta["context_management"], applied);
     assert_eq!(delta["usage"]["iterations"][1]["model"], "claude-opus-4-8");
 }
+
+#[test]
+fn anthropic_block_binding_and_mid_conversation_system_messages_map_into_the_ir() {
+    use connectllm_core::{ClearAt, PrefixMismatchBehavior};
+    let v = json!({"model":"claude-opus-5-5","max_tokens":5,
+        "thinking":{"type":"adaptive","block_binding":{"prefix_mismatch_behavior":"drop_block"}},
+        "system":"base",
+        "messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":[
+                {"type":"thinking","thinking":"","signature":"sig"},
+                {"type":"text","text":"a"}]},
+            {"role":"user","content":"again"},
+            {"role":"system","content":"Plan mode is off."},
+            {"role":"system","clear_at":"next_user_message","content":"Short."}]});
+    let req = anthropic_messages_value(&v).unwrap().request;
+    let reasoning = req.reasoning.as_ref().unwrap();
+    assert_eq!(
+        reasoning.prefix_mismatch_behavior,
+        Some(PrefixMismatchBehavior::DropBlock)
+    );
+    // The system prompt is an ordinary system message; the others keep their scope.
+    let scopes: Vec<_> = req.messages.iter().map(|m| (m.role, m.clear_at)).collect();
+    assert_eq!(
+        scopes,
+        vec![
+            (Role::System, None),
+            (Role::User, None),
+            (Role::Assistant, None),
+            (Role::User, None),
+            (Role::System, Some(ClearAt::Never)),
+            (Role::System, Some(ClearAt::NextUserMessage)),
+        ]
+    );
+    // Thinking with no text and a signature stays a signed block.
+    let ContentBlock::Reasoning(block) = &req.messages[2].content[0] else {
+        panic!("{:?}", req.messages[2]);
+    };
+    assert_eq!(block.signature.as_ref().unwrap().value, "sig");
+
+    // The setting alone asks for thinking; with thinking off, or a value the API doesn't
+    // know, the request is refused here.
+    let alone = json!({"model":"m","max_tokens":5,"messages":[{"role":"user","content":"hi"}],
+        "thinking":{"block_binding":{"prefix_mismatch_behavior":"error"}}});
+    let req = anthropic_messages_value(&alone).unwrap().request;
+    assert_eq!(
+        req.reasoning.unwrap().prefix_mismatch_behavior,
+        Some(PrefixMismatchBehavior::Error)
+    );
+    for bad in [
+        json!({"thinking":{"type":"disabled",
+            "block_binding":{"prefix_mismatch_behavior":"error"}}}),
+        json!({"thinking":{"type":"adaptive",
+            "block_binding":{"prefix_mismatch_behavior":"ignore"}}}),
+    ] {
+        let mut v = json!({"model":"m","max_tokens":5,"messages":[{"role":"user","content":"hi"}]});
+        v.as_object_mut()
+            .unwrap()
+            .extend(bad.as_object().unwrap().clone());
+        assert!(anthropic_messages_value(&v).is_err(), "{bad}");
+    }
+    let bad_scope = json!({"model":"m","max_tokens":5,
+        "messages":[{"role":"user","content":"hi"},
+                    {"role":"system","clear_at":"later","content":"x"}]});
+    assert!(anthropic_messages_value(&bad_scope).is_err());
+}
+
+#[test]
+fn anthropic_renders_input_transformations_on_the_message_and_the_stream_end() {
+    use connectllm_core::InputTransformation;
+    let entries = json!([
+        {"type":"thinking_dropped","path":"messages.1.content.0","reason":"prefix_binding_mismatch"},
+        {"type":"something_new","path":"messages.2"}
+    ]);
+    let mut meta = ResponseMeta::default();
+    meta.input_transformations = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .map(InputTransformation::from_value)
+        .collect();
+    let mut response = ChatResponse::new(Message::assistant("Hi!"), FinishReason::Stop);
+    response.meta = meta.clone();
+    let rendered = render_response(IngressDialect::AnthropicMessages, &response);
+    assert_eq!(rendered["input_transformations"], entries);
+    // Nothing reported, nothing rendered.
+    let plain = ChatResponse::new(Message::assistant("Hi!"), FinishReason::Stop);
+    assert!(
+        render_response(IngressDialect::AnthropicMessages, &plain)
+            .get("input_transformations")
+            .is_none()
+    );
+
+    let events = vec![
+        StreamEvent::MessageStart {
+            endpoint: "e".into(),
+            model: "m".into(),
+            provider_request_id: None,
+        },
+        StreamEvent::TextDelta {
+            block_index: 0,
+            text: "Hi!".into(),
+            logprob: None,
+        },
+        StreamEvent::MessageEnd {
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+            meta,
+        },
+    ];
+    let frames = frames(IngressDialect::AnthropicMessages, &events);
+    let (_, delta) = frames
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some("message_delta"))
+        .unwrap();
+    assert_eq!(delta["input_transformations"], entries);
+}
+
+#[test]
+fn anthropic_thinking_blocks_with_empty_text_render_with_their_signature_in_order() {
+    let mut empty = ReasoningBlock::default();
+    empty.signature = Some(OpaqueToken::new("anthropic", "sig-empty"));
+    let mut redacted = ReasoningBlock::default();
+    redacted.signature = Some(OpaqueToken::new("anthropic", "red"));
+    redacted.redacted = true;
+    let response = ChatResponse::new(
+        Message::new(
+            Role::Assistant,
+            vec![
+                ContentBlock::Reasoning(empty.clone()),
+                ContentBlock::Reasoning(redacted.clone()),
+                ContentBlock::text("a"),
+                ContentBlock::Reasoning(empty.clone()),
+            ],
+        ),
+        FinishReason::Stop,
+    );
+    let expected = json!([
+        {"type":"thinking","thinking":"","signature":"sig-empty"},
+        {"type":"redacted_thinking","data":"red"},
+        {"type":"text","text":"a"},
+        {"type":"thinking","thinking":"","signature":"sig-empty"}
+    ]);
+    assert_eq!(
+        render_response(IngressDialect::AnthropicMessages, &response)["content"],
+        expected
+    );
+    // The same turn streamed.
+    let events = vec![
+        StreamEvent::MessageStart {
+            endpoint: "e".into(),
+            model: "m".into(),
+            provider_request_id: None,
+        },
+        StreamEvent::ReasoningSignature {
+            block_index: 0,
+            signature: empty.signature.clone().unwrap(),
+            redacted: false,
+        },
+        StreamEvent::ReasoningSignature {
+            block_index: 1,
+            signature: redacted.signature.clone().unwrap(),
+            redacted: true,
+        },
+        StreamEvent::TextDelta {
+            block_index: 2,
+            text: "a".into(),
+            logprob: None,
+        },
+        StreamEvent::ReasoningSignature {
+            block_index: 3,
+            signature: empty.signature.clone().unwrap(),
+            redacted: false,
+        },
+        StreamEvent::MessageEnd {
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+            meta: ResponseMeta::default(),
+        },
+    ];
+    let frames = frames(IngressDialect::AnthropicMessages, &events);
+    let starts: Vec<&Value> = frames
+        .iter()
+        .filter(|(name, _)| name.as_deref() == Some("content_block_start"))
+        .map(|(_, v)| &v["content_block"])
+        .collect();
+    assert_eq!(starts.len(), 4);
+    assert_eq!(starts[0]["type"], "thinking");
+    assert_eq!(starts[1], &json!({"type":"redacted_thinking","data":"red"}));
+    assert_eq!(starts[2]["type"], "text");
+    assert_eq!(starts[3]["type"], "thinking");
+    let signatures: Vec<&str> = frames
+        .iter()
+        .filter(|(_, v)| v["delta"]["type"] == "signature_delta")
+        .map(|(_, v)| v["delta"]["signature"].as_str().unwrap())
+        .collect();
+    assert_eq!(signatures, ["sig-empty", "sig-empty"]);
+}
