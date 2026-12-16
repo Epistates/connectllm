@@ -96,6 +96,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   suppresses the older), Bedrock InvokeModel to the body's `anthropic_beta`, and Bedrock
   Converse to `additionalModelRequestFields.anthropic_beta` for Claude models. Every other
   protocol leaves them out with a warning, or fails under `Strict`.
+- Gateway: a translated (non-pass-through) request now carries the client's `anthropic-beta`
+  flags in `ChatRequest::provider_betas` when it goes to an Anthropic Messages, Bedrock
+  InvokeModel or Bedrock Converse endpoint, so fields such as `context_management` keep the beta
+  that enables them. The pass-through rule applies: an unpriced beta (`code-execution-`,
+  `skills-`) that `anthropic_beta_allowlist` does not list is refused with a 400 naming it.
+  Routes that choose the endpoint by smart routing (no pinned or default endpoint) do not get
+  them, because the endpoint is not known yet; other upstreams never receive them.
 - The gateway's Anthropic dialect maps `thinking.block_binding` and a system message's
   `clear_at` into the request, and returns `input_transformations` on the message and on the
   final `message_delta` of a stream.

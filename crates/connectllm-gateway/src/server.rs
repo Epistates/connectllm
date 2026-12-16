@@ -26,6 +26,7 @@ use bytes::Bytes;
 use connectllm_core::{
     CallContext, CancellationToken, ChatRequest, EmbeddingRequest, ModelPricing, RawHttpRequest,
     RerankRequest, SmartStrategy, StreamEvent, TokenCountRequest, TokenCountResponse, Usage,
+    WireProtocol,
 };
 use connectllm_engine::ewma::parse_virtual_route;
 use connectllm_engine::pii::{PiiKind, PiiPolicy, PiiScanner};
@@ -1820,6 +1821,26 @@ async fn dispatch_chat(
     } else {
         None
     };
+    if passthrough_ep.is_none() {
+        // A translated request carries the client's betas to an upstream that has them, so
+        // fields such as `context_management` keep the beta that enables them.
+        let betas = client_betas(&headers, &state.anthropic_beta_allowlist)?;
+        let takes_betas = state
+            .client
+            .endpoints()
+            .get(&route.endpoint_hint)
+            .is_some_and(|ep| {
+                matches!(
+                    ep.protocol,
+                    WireProtocol::AnthropicMessages
+                        | WireProtocol::BedrockInvoke
+                        | WireProtocol::BedrockConverse
+                )
+            });
+        if takes_betas {
+            req.provider_betas = betas;
+        }
+    }
     if state.require_native_chat && passthrough_ep.is_none() {
         return Err(GatewayError::BadRequest(
             "native chat required, no matching pass-through target".into(),
@@ -2529,6 +2550,40 @@ fn select_passthrough_endpoint<'a>(
 /// are priced from the request's `speed` and the response's usage.
 const UNPRICED_BETAS: [&str; 2] = ["code-execution-", "skills-"];
 
+/// Refuses an `anthropic-beta` value that names an [`UNPRICED_BETAS`] entry `beta_allowlist`
+/// does not list, with a 400 that names it.
+fn check_unpriced_betas(value: &str, beta_allowlist: &[String]) -> Result<(), GatewayError> {
+    if let Some(refused) = value.split(',').map(str::trim).find(|b| {
+        UNPRICED_BETAS.iter().any(|p| b.starts_with(p)) && !beta_allowlist.iter().any(|a| a == b)
+    }) {
+        return Err(GatewayError::BadRequest(format!(
+            "the `anthropic-beta` value `{refused}` adds a cost this gateway's ledger cannot price (container time); remove it from the request, or ask the operator to list it in `anthropic_beta_allowlist`"
+        )));
+    }
+    Ok(())
+}
+
+/// The betas of the request's `anthropic-beta` headers, after the same refusal rule as
+/// pass-through. They become [`ChatRequest::provider_betas`] on a translated request.
+fn client_betas(
+    headers: &HeaderMap,
+    beta_allowlist: &[String],
+) -> Result<Vec<String>, GatewayError> {
+    let mut out = Vec::new();
+    for value in headers.get_all("anthropic-beta") {
+        let Ok(value) = value.to_str() else { continue };
+        check_unpriced_betas(value, beta_allowlist)?;
+        out.extend(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(str::to_string),
+        );
+    }
+    Ok(out)
+}
+
 /// Headers forwarded on pass-through.
 ///
 /// `anthropic-beta` goes to the upstream exactly as the client sent it, because a beta that is
@@ -2547,14 +2602,7 @@ fn filter_passthrough_headers(
         match name.as_str() {
             "anthropic-version" | "content-type" => out.push((name, val.to_string())),
             "anthropic-beta" => {
-                if let Some(refused) = val.split(',').map(str::trim).find(|b| {
-                    UNPRICED_BETAS.iter().any(|p| b.starts_with(p))
-                        && !beta_allowlist.iter().any(|a| a == b)
-                }) {
-                    return Err(GatewayError::BadRequest(format!(
-                        "the `anthropic-beta` value `{refused}` adds a cost this gateway's ledger cannot price (container time); remove it from the request, or ask the operator to list it in `anthropic_beta_allowlist`"
-                    )));
-                }
+                check_unpriced_betas(val, beta_allowlist)?;
                 out.push((name, val.to_string()));
             }
             _ => {}

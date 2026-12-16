@@ -2747,6 +2747,59 @@ async fn anthropic_fallbacks_reach_the_upstream_and_bill_each_attempt_at_its_mod
     assert_eq!(charged, billed * 4);
 }
 
+/// A translated request (no pass-through) carries the client's `anthropic-beta` flags to an
+/// Anthropic upstream, and the beta the ledger cannot price is refused unless listed.
+#[tokio::test]
+async fn translated_requests_forward_client_betas_and_refuse_unpriced_ones() {
+    use connectllm_engine::auth::NoAuthSigner;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let addr = common::spawn_upstream(fallback_upstream(seen.clone())).await;
+    let client = Client::builder()
+        .with_anthropic(
+            "ant",
+            format!("http://{addr}"),
+            Arc::new(NoAuthSigner::localhost()),
+        )
+        .unwrap()
+        .build();
+    let mut state = keyed_state(client, vec![]);
+    state.enable_passthrough = false;
+    state.anthropic_beta_allowlist = vec!["code-execution-2025-08-25".into()];
+    let app = build_router(Arc::new(state));
+    let send = |beta: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(post_with(
+                "/v1/messages",
+                &[("x-connectllm-endpoint", "ant"), ("anthropic-beta", beta)],
+                r#"{"model":"claude-opus-4-8","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .await
+            .unwrap()
+        }
+    };
+    // Forwarded, with the one the gateway would add itself sent once.
+    let res = send("files-api-2025-04-14, code-execution-2025-08-25").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let (beta, _) = seen.lock().unwrap()[0].clone();
+    assert_eq!(
+        beta.as_deref(),
+        Some("files-api-2025-04-14,code-execution-2025-08-25")
+    );
+    // Refused and named, and nothing is sent.
+    let res = send("files-api-2025-04-14, skills-2025-10-02").await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let error = read_body_json(res).await;
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("skills-2025-10-02"),
+        "{error}"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn anthropic_context_management_for_another_api_is_refused_in_the_anthropic_shape() {
     use connectllm_engine::auth::NoAuthSigner;
