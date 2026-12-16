@@ -330,6 +330,32 @@ pub(crate) fn drop_context_management(
     Ok(())
 }
 
+/// Leaves out [`ChatRequest::provider_betas`](connectllm_core::ChatRequest::provider_betas) on
+/// a protocol with no beta flags: a warning, or an error under `Strict`.
+pub(crate) fn drop_provider_betas(
+    ctx: &CallContext,
+    req: &connectllm_core::ChatRequest,
+    endpoint: &str,
+    protocol: &str,
+    warnings: &mut Vec<String>,
+) -> Result<(), LlmError> {
+    if req.provider_betas.is_empty() {
+        return Ok(());
+    }
+    if matches!(ctx.degradation, connectllm_core::DegradationPolicy::Strict) {
+        return Err(LlmError::unsupported(
+            "per-request provider betas",
+            endpoint,
+            req.model.clone(),
+        ));
+    }
+    warnings.push(format!(
+        "{protocol} has no beta flags; left out provider_betas ({})",
+        req.provider_betas.join(", ")
+    ));
+    Ok(())
+}
+
 /// The item of a [`ContentBlock::Opaque`](connectllm_core::ContentBlock::Opaque) to replay
 /// verbatim when it came from `protocol`, else `None` after a warning that it was dropped.
 #[cfg(any(

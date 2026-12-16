@@ -132,27 +132,30 @@ impl AnthropicAdapter {
                 out.push(trimmed.to_string());
             }
         };
-        // A configured value may itself be a comma-separated list.
-        for beta in self.beta_headers.iter().flat_map(|b| b.split(',')) {
+        // A configured value may itself be a comma-separated list. The request's own flags
+        // follow the adapter's.
+        let configured: Vec<&str> = self
+            .beta_headers
+            .iter()
+            .chain(&req.provider_betas)
+            .flat_map(|b| b.split(','))
+            .map(str::trim)
+            .collect();
+        for beta in &configured {
             push_unique(beta);
         }
         // A configured fallback beta (`server-side-fallback-2026-06-01`) is the caller's
         // choice; the API rejects any other.
-        let has_fallback_beta = self
-            .beta_headers
+        let has_fallback_beta = configured
             .iter()
-            .flat_map(|b| b.split(','))
-            .any(|b| b.trim().starts_with("server-side-fallback-"));
+            .any(|b| b.starts_with("server-side-fallback-"));
         for beta in anthropic_context::context_betas(req) {
             if !(has_fallback_beta && beta == anthropic_context::REFUSAL_FALLBACK_BETA) {
                 push_unique(beta);
             }
         }
         // A newer MCP connector beta (`mcp-client-2026-09-15`) includes the one added here.
-        let has_mcp_beta = self
-            .beta_headers
-            .iter()
-            .any(|b| b.trim().starts_with("mcp-client-"));
+        let has_mcp_beta = configured.iter().any(|b| b.starts_with("mcp-client-"));
         if !has_mcp_beta
             && (!req.mcp_servers.is_empty() || req.extra_params.contains_key("mcp_servers"))
         {
@@ -203,12 +206,7 @@ impl AnthropicAdapter {
                     _ => {}
                 }
             }
-            let has = |prefix: &str| {
-                self.beta_headers
-                    .iter()
-                    .flat_map(|b| b.split(','))
-                    .any(|b| b.trim().starts_with(prefix))
-            };
+            let has = |prefix: &str| configured.iter().any(|b| b.starts_with(prefix));
             if defines && !has("inline-tools-") {
                 push_unique(INLINE_TOOLS_BETA);
             } else if names

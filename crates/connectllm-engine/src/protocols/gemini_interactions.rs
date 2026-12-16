@@ -217,6 +217,13 @@ impl GeminiInteractionsAdapter {
             "Gemini Interactions",
             &mut warnings,
         )?;
+        crate::protocols::drop_provider_betas(
+            ctx,
+            req,
+            &self.endpoint_id,
+            "Gemini Interactions",
+            &mut warnings,
+        )?;
 
         let mut system: Vec<String> = Vec::new();
         let mut steps: Vec<Value> = Vec::new();

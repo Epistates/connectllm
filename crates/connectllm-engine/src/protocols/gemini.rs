@@ -519,6 +519,13 @@ impl GeminiAdapter {
             "Gemini GenerateContent",
             &mut warnings,
         )?;
+        crate::protocols::drop_provider_betas(
+            ctx,
+            req,
+            &self.endpoint_id,
+            "Gemini GenerateContent",
+            &mut warnings,
+        )?;
 
         // Filled while walking the history, so a tool result resolves to the nearest earlier
         // call with its id even when ids repeat across turns.

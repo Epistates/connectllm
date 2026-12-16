@@ -286,6 +286,13 @@ impl OpenAiChatAdapter {
             "OpenAI Chat Completions",
             &mut warnings,
         )?;
+        crate::protocols::drop_provider_betas(
+            ctx,
+            req,
+            &self.endpoint_id,
+            "OpenAI Chat Completions",
+            &mut warnings,
+        )?;
 
         let breakpoints = self.cache_breakpoints && !predates_prompt_cache_options(&req.model);
         let breakpoint_of = |cache_control: &Option<connectllm_core::CacheControl>| {

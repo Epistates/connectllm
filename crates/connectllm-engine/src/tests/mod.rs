@@ -109,4 +109,6 @@ mod preserved_thinking;
     feature = "vertex"
 ))]
 mod protocol_regressions;
+#[cfg(all(feature = "openai", feature = "bedrock", feature = "gemini"))]
+mod provider_betas;
 mod tool_changes;

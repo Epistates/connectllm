@@ -864,6 +864,16 @@ pub struct ChatRequest {
     /// can supply options the IR does not model. Routing and accounting fields are reserved.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_params: BTreeMap<String, Value>,
+    /// Beta flags to send for this request only, such as `"files-api-2025-04-14"`: the
+    /// `anthropic-beta` flags of the Anthropic Messages API. The adapter adds them to the ones
+    /// it derives from the request and to any configured on it (each sent once, in order), so a
+    /// proxy can forward a client's flags and one conversation can turn a beta on. Anthropic
+    /// Messages sends them in the `anthropic-beta` header, Bedrock InvokeModel in the body's
+    /// `anthropic_beta` and Bedrock Converse in `additionalModelRequestFields`. Other protocols
+    /// leave them out with a warning, or fail the request under `Strict`. An entry may be a
+    /// comma-separated list. Omitted from JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_betas: Vec<String>,
     /// Run the request as a background response (OpenAI Responses `background: true`), with
     /// these options. Only `Client::submit_background` and `submit_background_stream` send
     /// such a request; `chat` and `chat_stream` refuse it, since they wait for the answer.
@@ -1049,6 +1059,7 @@ impl ChatRequest {
             builtin_tools: Vec::new(),
             mcp_servers: Vec::new(),
             extra_params: BTreeMap::new(),
+            provider_betas: Vec::new(),
             background: None,
         }
     }
@@ -1208,6 +1219,18 @@ impl ChatRequest {
     /// Sets [`speed`](Self::speed).
     pub fn with_speed(mut self, speed: impl Into<String>) -> Self {
         self.speed = Some(speed.into());
+        self
+    }
+
+    /// Adds `betas` to [`provider_betas`](Self::provider_betas).
+    #[must_use]
+    pub fn with_provider_betas<I, S>(mut self, betas: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.provider_betas
+            .extend(betas.into_iter().map(Into::into));
         self
     }
 

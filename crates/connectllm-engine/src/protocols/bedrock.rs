@@ -882,6 +882,38 @@ impl BedrockConverseAdapter {
             body.insert(k.clone(), v.clone());
         }
 
+        if !req.provider_betas.is_empty() {
+            if claude_rules.is_some() {
+                let fields = body
+                    .entry("additionalModelRequestFields")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                let mut betas: Vec<String> = fields
+                    .get("anthropic_beta")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|b| b.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for beta in req.provider_betas.iter().flat_map(|b| b.split(',')) {
+                    let beta = beta.trim();
+                    if !beta.is_empty() && !betas.iter().any(|b| b == beta) {
+                        betas.push(beta.to_string());
+                    }
+                }
+                fields["anthropic_beta"] = json!(betas);
+            } else {
+                crate::protocols::drop_provider_betas(
+                    ctx,
+                    req,
+                    &self.endpoint_id,
+                    "AWS Bedrock Converse on a model that is not Claude",
+                    &mut warnings,
+                )?;
+            }
+        }
+
         if claude_rules.is_some() {
             cap_converse_cache_points(
                 ctx,

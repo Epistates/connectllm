@@ -427,6 +427,13 @@ impl LmStudioLifecycle {
             "LM Studio native /api/v1/chat",
             &mut warnings,
         )?;
+        crate::protocols::drop_provider_betas(
+            ctx,
+            req,
+            &self.endpoint_id,
+            "LM Studio native /api/v1/chat",
+            &mut warnings,
+        )?;
         for msg in &req.messages {
             for block in &msg.content {
                 if let ContentBlock::Opaque { provider, item } = block {
