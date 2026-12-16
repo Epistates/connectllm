@@ -644,9 +644,16 @@ impl GeminiInteractionsAdapter {
             match c {
                 ToolResultContent::Text { text } => texts.push(text),
                 ToolResultContent::Json { value } => structured = Some(value),
-                ToolResultContent::Media { kind, source } => {
+                ToolResultContent::Media {
+                    extra: _,
+                    kind,
+                    source,
+                } => {
                     media.push(self.media_content(req, *kind, source, None, warnings)?);
                 }
+                ToolResultContent::Opaque { provider, .. } => warnings.push(format!(
+                    "dropped a `{provider}` opaque tool result part that gemini_interactions cannot replay"
+                )),
                 _ => {
                     return Err(unknown_input(
                         "tool result content",

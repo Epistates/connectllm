@@ -1379,6 +1379,7 @@ fn gemini_streamed_grounding_becomes_citations_and_search_counts() {
 
 fn media_block(source: MediaSource, detail: Option<&str>) -> ContentBlock {
     ContentBlock::Media {
+        extra: Default::default(),
         kind: MediaKind::Image,
         source,
         detail: detail.map(str::to_string),
@@ -1466,9 +1467,11 @@ fn gemini_media_parts_use_file_data_and_per_part_resolution() {
             Message::new(
                 Role::Tool,
                 vec![ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: "c1".into(),
                     is_error: false,
                     content: vec![ToolResultContent::Media {
+                        extra: Default::default(),
                         kind: MediaKind::Image,
                         source: url("https://example.com/s.jpg", None),
                     }],

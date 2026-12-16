@@ -252,6 +252,22 @@ pub enum ToolResultContent {
         kind: MediaKind,
         /// Where it comes from.
         source: MediaSource,
+        /// Fields of the provider's block that the IR does not model, unchanged (Anthropic
+        /// `title`, `context` and `citations` on a document). The shape is the issuing
+        /// protocol's; only the Anthropic adapters set and read it.
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        extra: Map<String, Value>,
+    },
+    /// A provider-native part the IR does not model, kept verbatim: Anthropic's
+    /// `search_result` and `tool_reference` blocks inside a tool result, for one.
+    ///
+    /// Adapters replay it unchanged to the same protocol and drop it with a warning for any
+    /// other.
+    Opaque {
+        /// The wire protocol that produced the part, named as in [`OpaqueToken::protocol`].
+        provider: String,
+        /// The provider's part exactly as received.
+        item: Value,
     },
 }
 
@@ -422,6 +438,11 @@ pub enum ContentBlock {
         /// Cache breakpoint after this block, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
+        /// Fields of the provider's `tool_result` block that the IR does not model, unchanged,
+        /// so a field a provider adds later survives a round trip. The shape is the issuing
+        /// protocol's; only the Anthropic adapters set and read it.
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        extra: Map<String, Value>,
     },
     /// An image, audio clip, video or document.
     Media {
@@ -437,6 +458,13 @@ pub enum ContentBlock {
         /// Cache breakpoint after this block, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
+        /// Fields of the provider's `image` or `document` block that the IR does not model,
+        /// unchanged: Anthropic's `title`, `context` and `citations` (`{"enabled": true}`) on a
+        /// document, and anything it adds later. The shape is the issuing protocol's; only
+        /// the Anthropic adapters set and read it (Bedrock Converse also reads `citations` and
+        /// `context` from it).
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        extra: Map<String, Value>,
     },
     /// Opaque server-side context compaction item for lossless multi-turn replay.
     Compaction {
@@ -620,6 +648,7 @@ impl Message {
                 is_error: false,
                 content: vec![ToolResultContent::Text { text: text.into() }],
                 cache_control: None,
+                extra: Map::new(),
             }],
         )
     }

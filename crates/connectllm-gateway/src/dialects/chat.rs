@@ -51,6 +51,7 @@ pub(crate) fn openai_chat_value(val: &Value) -> Result<ParsedIngressRequest, Str
             messages.push(Message::new(
                 Role::Tool,
                 vec![ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: call_id.to_string(),
                     is_error: false,
                     content,

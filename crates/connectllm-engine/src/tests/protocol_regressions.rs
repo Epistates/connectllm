@@ -104,6 +104,7 @@ fn reasoning(effort: ReasoningEffort) -> ReasoningConfig {
 
 fn media(kind: MediaKind, mime: &str) -> ContentBlock {
     ContentBlock::Media {
+        extra: Default::default(),
         kind,
         source: MediaSource::Bytes {
             mime_type: mime.into(),
@@ -879,6 +880,7 @@ fn chat_tool_results_precede_the_turns_own_text() {
             Role::User,
             vec![
                 ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: "call_1".into(),
                     is_error: false,
                     content: vec![ToolResultContent::Text { text: "42".into() }],
@@ -937,6 +939,7 @@ fn chat_and_responses_replay_unparseable_tool_arguments_verbatim() {
 #[test]
 fn chat_encodes_pdf_audio_and_image_detail() {
     let image = ContentBlock::Media {
+        extra: Default::default(),
         kind: MediaKind::Image,
         source: MediaSource::Url {
             url: "https://example.com/a.png".into(),
@@ -996,9 +999,11 @@ fn chat_rejects_video_and_tool_result_media_when_strict() {
         vec![Message::new(
             Role::User,
             vec![ContentBlock::ToolResult {
+                extra: Default::default(),
                 tool_use_id: "call_1".into(),
                 is_error: false,
                 content: vec![ToolResultContent::Media {
+                    extra: Default::default(),
                     kind: MediaKind::Image,
                     source: MediaSource::Bytes {
                         mime_type: "image/png".into(),
@@ -1077,6 +1082,7 @@ fn responses_tool_result_media_uses_a_content_array() {
         vec![Message::new(
             Role::User,
             vec![ContentBlock::ToolResult {
+                extra: Default::default(),
                 tool_use_id: "call_1".into(),
                 is_error: false,
                 content: vec![
@@ -1084,6 +1090,7 @@ fn responses_tool_result_media_uses_a_content_array() {
                         text: "see image".into(),
                     },
                     ToolResultContent::Media {
+                        extra: Default::default(),
                         kind: MediaKind::Image,
                         source: MediaSource::Bytes {
                             mime_type: "image/png".into(),
@@ -1292,6 +1299,7 @@ fn anthropic_sends_file_id_images_and_rejects_audio() {
         vec![Message::new(
             Role::User,
             vec![ContentBlock::Media {
+                extra: Default::default(),
                 kind: MediaKind::Image,
                 source: MediaSource::ProviderFileRef {
                     provider: "anthropic".into(),

@@ -117,7 +117,7 @@ fn responses_function_call_output_keeps_text_images_and_files() {
         }
     );
     assert!(
-        matches!(&content[1], ToolResultContent::Media { kind: MediaKind::Image, source: MediaSource::Url { url, .. } } if url == "https://example.com/a.png")
+        matches!(&content[1], ToolResultContent::Media { extra: _, kind: MediaKind::Image, source: MediaSource::Url { url, .. } } if url == "https://example.com/a.png")
     );
     assert!(matches!(
         &content[2],
@@ -140,7 +140,7 @@ fn anthropic_tool_result_keeps_images_and_documents() {
     let (_, content) = tool_result(&p.request.messages[1]);
     assert_eq!(content.len(), 3);
     assert!(
-        matches!(&content[1], ToolResultContent::Media { kind: MediaKind::Image, source: MediaSource::Bytes { mime_type, data } } if mime_type == "image/png" && data.starts_with(b"\x89PNG"))
+        matches!(&content[1], ToolResultContent::Media { extra: _, kind: MediaKind::Image, source: MediaSource::Bytes { mime_type, data } } if mime_type == "image/png" && data.starts_with(b"\x89PNG"))
     );
     assert!(matches!(
         &content[2],
@@ -1144,4 +1144,47 @@ fn anthropic_stream_egress_sends_citations_and_block_fields() {
         .map(|(_, v)| &v["delta"]["citation"])
         .collect();
     assert_eq!(cited, [&citation]);
+}
+
+#[test]
+fn anthropic_ingress_keeps_the_fields_of_documents_images_and_tool_results() {
+    let search_result = json!({"type": "search_result", "source": "s", "title": "t",
+        "content": [{"type": "text", "text": "x"}], "citations": {"enabled": true}});
+    let parsed = anthropic_messages_value(&json!({
+        "model": "m", "max_tokens": 10,
+        "messages": [{"role": "user", "content": [
+            {"type": "document", "title": "Spec", "context": "ch 1", "citations": {"enabled": true},
+             "source": {"type": "url", "url": "https://example.com/a.pdf"}},
+            {"type": "document", "title": "Custom",
+             "source": {"type": "content", "content": [{"type": "text", "text": "hi"}]}},
+            {"type": "tool_result", "tool_use_id": "t1", "future_field": 7,
+             "content": [
+                {"type": "document", "title": "Inner",
+                 "source": {"type": "url", "url": "https://example.com/b.pdf"}},
+                search_result,
+                {"type": "tool_reference", "tool_name": "get_weather"}]}
+        ]}]
+    }))
+    .unwrap();
+    let blocks = &parsed.request.messages[0].content;
+    let ContentBlock::Media { extra, .. } = &blocks[0] else {
+        panic!("{:?}", blocks[0]);
+    };
+    assert_eq!(
+        Value::Object(extra.clone()),
+        json!({"title": "Spec", "context": "ch 1", "citations": {"enabled": true}})
+    );
+    // A source the IR cannot model keeps the whole block.
+    assert!(matches!(&blocks[1], ContentBlock::Opaque { provider, item }
+        if provider == "anthropic" && item["source"]["type"] == "content"));
+    let ContentBlock::ToolResult { extra, content, .. } = &blocks[2] else {
+        panic!("{:?}", blocks[2]);
+    };
+    assert_eq!(Value::Object(extra.clone()), json!({"future_field": 7}));
+    assert!(matches!(&content[0], ToolResultContent::Media { extra, .. }
+        if extra["title"] == "Inner"));
+    assert!(matches!(&content[1], ToolResultContent::Opaque { item, .. }
+        if item["type"] == "search_result"));
+    assert!(matches!(&content[2], ToolResultContent::Opaque { item, .. }
+        if item["tool_name"] == "get_weather"));
 }

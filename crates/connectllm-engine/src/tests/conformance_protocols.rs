@@ -409,6 +409,7 @@ fn gemini_normalizes_schema_roundtrips_thought_signature_and_embeds() {
                 vec![
                     ContentBlock::text("Analyze"),
                     ContentBlock::Media {
+                        extra: Default::default(),
                         kind: MediaKind::Document,
                         source: MediaSource::ProviderFileRef {
                             provider: "gemini".into(),
@@ -740,6 +741,7 @@ fn anthropic_total_input_effort_streaming_emulated_schema_and_prompt_hint() {
             vec![
                 ContentBlock::text("read pdf"),
                 ContentBlock::Media {
+                    extra: Default::default(),
                     kind: MediaKind::Document,
                     source: MediaSource::Bytes {
                         mime_type: "application/pdf".into(),
@@ -834,6 +836,7 @@ fn open_responses_document_and_audio_media_and_prompt_hint() {
             Role::User,
             vec![
                 ContentBlock::Media {
+                    extra: Default::default(),
                     kind: MediaKind::Document,
                     source: MediaSource::Url {
                         url: "https://example.com/spec.pdf".into(),
@@ -843,6 +846,7 @@ fn open_responses_document_and_audio_media_and_prompt_hint() {
                     cache_control: None,
                 },
                 ContentBlock::Media {
+                    extra: Default::default(),
                     kind: MediaKind::Audio,
                     source: MediaSource::Bytes {
                         mime_type: "audio/wav".into(),
@@ -923,6 +927,7 @@ fn gemini_coalescing_tool_ids_stream_signatures_models_prefix_and_thoughts_cost(
             Message::new(
                 Role::Tool,
                 vec![ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: "tc_2".into(),
                     is_error: true,
                     content: vec![connectllm_core::ToolResultContent::Text {
@@ -1070,9 +1075,11 @@ fn cross_provider_edge_cases_anthropic_bedrock_openai_and_open_responses() {
             Message::new(
                 Role::User,
                 vec![ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: "tu_1".into(),
                     is_error: false,
                     content: vec![ToolResultContent::Media {
+                        extra: Default::default(),
                         kind: MediaKind::Image,
                         source: MediaSource::Bytes {
                             mime_type: "image/png".into(),
@@ -1127,9 +1134,11 @@ fn cross_provider_edge_cases_anthropic_bedrock_openai_and_open_responses() {
             Message::new(
                 Role::Tool,
                 vec![ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: "t1".into(),
                     is_error: false,
                     content: vec![ToolResultContent::Media {
+                        extra: Default::default(),
                         kind: MediaKind::Document,
                         source: MediaSource::Bytes {
                             mime_type: "application/pdf".into(),
@@ -1161,6 +1170,7 @@ fn cross_provider_edge_cases_anthropic_bedrock_openai_and_open_responses() {
             Role::User,
             vec![
                 ContentBlock::Media {
+                    extra: Default::default(),
                     kind: MediaKind::Audio,
                     source: MediaSource::Bytes {
                         mime_type: "audio/mp3".into(),
@@ -1170,6 +1180,7 @@ fn cross_provider_edge_cases_anthropic_bedrock_openai_and_open_responses() {
                     cache_control: None,
                 },
                 ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: "call_1".into(),
                     is_error: false,
                     content: vec![ToolResultContent::Text { text: "42".into() }],
@@ -1263,6 +1274,7 @@ fn anthropic_spec_conformance_headers_cache_thinking_and_stream_errors() {
                     extra: Default::default(),
                 },
                 ContentBlock::Media {
+                    extra: Default::default(),
                     kind: MediaKind::Document,
                     source: MediaSource::ProviderFileRef {
                         provider: "anthropic".into(),
@@ -1471,8 +1483,10 @@ fn open_responses_and_gemini_spec_conformance_additions() {
             Message::new(
                 Role::Tool,
                 vec![ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: "call_img".into(),
                     content: vec![ToolResultContent::Media {
+                        extra: Default::default(),
                         kind: MediaKind::Image,
                         source: MediaSource::Bytes {
                             mime_type: "image/png".into(),

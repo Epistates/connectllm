@@ -73,6 +73,7 @@ fn interactions_request_encodes_history_as_steps() {
                 vec![
                     ContentBlock::text("What is in this picture?"),
                     ContentBlock::Media {
+                        extra: Default::default(),
                         kind: MediaKind::Image,
                         source: MediaSource::Url {
                             url: "https://example.com/cat.png".into(),

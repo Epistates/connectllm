@@ -783,6 +783,7 @@ async fn bedrock_embeddings_token_count_rerank_media_s3_gcs_and_catalog() {
             Role::User,
             vec![
                 ContentBlock::Media {
+                    extra: Default::default(),
                     kind: MediaKind::Video,
                     source: MediaSource::Url {
                         url: "s3://my-bucket/clip.mp4".into(),
@@ -792,6 +793,7 @@ async fn bedrock_embeddings_token_count_rerank_media_s3_gcs_and_catalog() {
                     cache_control: None,
                 },
                 ContentBlock::Media {
+                    extra: Default::default(),
                     kind: MediaKind::Image,
                     source: MediaSource::Url {
                         url: "https://example.com/non-s3.png".into(),

@@ -105,6 +105,7 @@ fn media_part(p: &Value) -> Result<Option<ContentBlock>, String> {
         return Ok(None);
     };
     Ok(Some(ContentBlock::Media {
+        extra: Default::default(),
         kind: media_kind(mime),
         source,
         detail: None,
@@ -209,7 +210,11 @@ pub(crate) fn gemini_generate_value(
                 {
                     match media_part(part)? {
                         Some(ContentBlock::Media { kind, source, .. }) => {
-                            content.push(ToolResultContent::Media { kind, source });
+                            content.push(ToolResultContent::Media {
+                                extra: Default::default(),
+                                kind,
+                                source,
+                            });
                         }
                         _ => {
                             return Err(
@@ -219,6 +224,7 @@ pub(crate) fn gemini_generate_value(
                     }
                 }
                 results.push(ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: id,
                     is_error: false,
                     content,

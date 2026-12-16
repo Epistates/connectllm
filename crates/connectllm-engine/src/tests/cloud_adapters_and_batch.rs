@@ -302,6 +302,7 @@ fn bedrock_binary_eventstream_crc32_decode_reasoning_tools_usage_and_merging() {
             Message::new(
                 Role::User,
                 vec![ContentBlock::Media {
+                    extra: Default::default(),
                     kind: MediaKind::Document,
                     source: MediaSource::Bytes {
                         mime_type: "application/pdf".into(),

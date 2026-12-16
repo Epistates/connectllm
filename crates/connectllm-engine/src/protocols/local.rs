@@ -698,6 +698,7 @@ impl LmStudioLifecycle {
                                 }],
                             };
                             blocks.push(ContentBlock::ToolResult {
+                                extra: Default::default(),
                                 tool_use_id: id,
                                 content,
                                 is_error: false,
@@ -712,6 +713,7 @@ impl LmStudioLifecycle {
                             .map(str::to_string)
                             .unwrap_or_else(|| item.to_string());
                         blocks.push(ContentBlock::ToolResult {
+                            extra: Default::default(),
                             tool_use_id: format!("mcp_invalid_{idx}"),
                             content: vec![ToolResultContent::Text { text: err_text }],
                             is_error: true,
@@ -1650,7 +1652,7 @@ fn render_tool_result_content(content: &[ToolResultContent]) -> String {
         .filter_map(|c| match c {
             ToolResultContent::Text { text } => Some(text.clone()),
             ToolResultContent::Json { value } => serde_json::to_string(value).ok(),
-            ToolResultContent::Media { .. } => None,
+            ToolResultContent::Media { .. } | ToolResultContent::Opaque { .. } => None,
             // A newer kind is rendered as its JSON form.
             other => serde_json::to_string(other).ok(),
         })

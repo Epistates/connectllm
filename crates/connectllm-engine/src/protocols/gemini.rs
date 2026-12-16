@@ -621,6 +621,12 @@ impl GeminiAdapter {
                                                 },
                                             )?);
                                         }
+                                        connectllm_core::ToolResultContent::Opaque {
+                                            provider,
+                                            ..
+                                        } => warnings.push(format!(
+                                            "dropped a `{provider}` opaque tool result part that gemini cannot replay"
+                                        )),
                                         _ => {
                                             return Err(unknown_input(
                                                 "tool result content",

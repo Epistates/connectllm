@@ -272,6 +272,7 @@ fn cache_breakpoints_map_to_prompt_cache_breakpoint_on_current_openai_models() {
             Message::new(
                 Role::Tool,
                 vec![ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: "call_1".into(),
                     is_error: false,
                     content: vec![ToolResultContent::Text {
@@ -355,6 +356,7 @@ fn cache_breakpoints_map_to_prompt_cache_breakpoint_on_current_openai_models() {
 #[test]
 fn responses_media_parts_use_the_responses_shapes() {
     let media = |kind, source| ContentBlock::Media {
+        extra: Default::default(),
         kind,
         source,
         detail: None,
@@ -846,6 +848,7 @@ fn deepseek_history(with_tools: bool) -> ChatRequest {
             Message::new(
                 Role::Tool,
                 vec![ContentBlock::ToolResult {
+                    extra: Default::default(),
                     tool_use_id: "call_1".into(),
                     is_error: false,
                     content: vec![ToolResultContent::Text {

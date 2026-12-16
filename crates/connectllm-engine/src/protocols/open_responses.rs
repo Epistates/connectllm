@@ -215,6 +215,7 @@ impl OpenResponsesAdapter {
                                 breakpoint_of(cache_control),
                                 &self.endpoint_id,
                                 &req.model,
+                                &mut warnings,
                             )?);
                         }
                     }
@@ -246,6 +247,7 @@ impl OpenResponsesAdapter {
                         }
                     }
                     ContentBlock::Media {
+                        extra: _,
                         kind,
                         source,
                         detail,
@@ -307,6 +309,7 @@ impl OpenResponsesAdapter {
                             breakpoint_of(cache_control),
                             &self.endpoint_id,
                             &req.model,
+                            &mut warnings,
                         )?);
                     }
                     ContentBlock::Compaction { token } => {
@@ -1025,7 +1028,21 @@ fn tool_result_item(
     breakpoint: Option<Value>,
     endpoint: &str,
     model: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<Value, LlmError> {
+    // Another protocol's opaque parts have no OpenResponses form.
+    let content: Vec<&ToolResultContent> = content
+        .iter()
+        .filter(|c| match c {
+            ToolResultContent::Opaque { provider, .. } => {
+                warnings.push(format!(
+                    "dropped a `{provider}` opaque tool result part that open_responses cannot replay"
+                ));
+                false
+            }
+            _ => true,
+        })
+        .collect();
     let text_of = |c: &ToolResultContent| match c {
         ToolResultContent::Text { text } => Ok(Some(text.clone())),
         ToolResultContent::Json { value } => {
@@ -1040,8 +1057,12 @@ fn tool_result_item(
     let output = if has_media {
         let mut parts = content
             .iter()
-            .map(|c| match c {
-                ToolResultContent::Media { kind, source } => {
+            .map(|c| match *c {
+                ToolResultContent::Media {
+                    extra: _,
+                    kind,
+                    source,
+                } => {
                     let is_image = *kind == MediaKind::Image;
                     Ok(match (source, is_image) {
                         (MediaSource::Bytes { mime_type, data }, true) => json!({
@@ -1080,7 +1101,7 @@ fn tool_result_item(
         Value::Array(parts)
     } else {
         let mut texts = Vec::with_capacity(content.len());
-        for c in content {
+        for c in &content {
             texts.extend(text_of(c)?);
         }
         let text = texts.join("\n");

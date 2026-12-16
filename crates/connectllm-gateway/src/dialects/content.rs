@@ -105,6 +105,7 @@ pub(super) fn string_list(val: Option<&Value>, what: &str) -> Result<Vec<String>
 
 fn media(kind: MediaKind, source: MediaSource, detail: Option<&Value>) -> ContentBlock {
     ContentBlock::Media {
+        extra: Default::default(),
         kind,
         source,
         detail: detail.and_then(Value::as_str).map(str::to_string),
@@ -227,7 +228,11 @@ pub(super) fn openai_content(val: Option<&Value>) -> Result<Vec<ContentBlock>, S
 pub(super) fn tool_result_content(block: ContentBlock) -> Result<ToolResultContent, String> {
     match block {
         ContentBlock::Text { text, .. } => Ok(ToolResultContent::Text { text }),
-        ContentBlock::Media { kind, source, .. } => Ok(ToolResultContent::Media { kind, source }),
+        ContentBlock::Media { kind, source, .. } => Ok(ToolResultContent::Media {
+            extra: Default::default(),
+            kind,
+            source,
+        }),
         _ => Err("tool output can hold only text and media parts".into()),
     }
 }

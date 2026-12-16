@@ -409,6 +409,7 @@ impl BedrockConverseAdapter {
                                 }));
                             }
                             ContentBlock::ToolResult {
+                                extra: _,
                                 tool_use_id,
                                 is_error,
                                 content,
@@ -424,6 +425,7 @@ impl BedrockConverseAdapter {
                                             parts.push(json!({ "json": value }));
                                         }
                                         connectllm_core::ToolResultContent::Media {
+                                            extra: _,
                                             kind,
                                             source,
                                         } => {
@@ -431,6 +433,19 @@ impl BedrockConverseAdapter {
                                                 media.encode(*kind, source, &mut warnings)?
                                             {
                                                 parts.push(v);
+                                            }
+                                        }
+                                        connectllm_core::ToolResultContent::Opaque {
+                                            provider,
+                                            item,
+                                        } => {
+                                            if let Some(item) = crate::protocols::replay_opaque(
+                                                "bedrock",
+                                                provider,
+                                                item,
+                                                &mut warnings,
+                                            ) {
+                                                parts.push(item.clone());
                                             }
                                         }
                                         _ => {

@@ -429,6 +429,7 @@ impl AnthropicAdapter {
                                 content_arr.push(Value::Object(obj));
                             }
                             ContentBlock::ToolResult {
+                                extra,
                                 tool_use_id,
                                 is_error,
                                 content,
@@ -444,15 +445,30 @@ impl AnthropicAdapter {
                                             "type": "text",
                                             "text": serde_json::to_string(value).unwrap_or_default()
                                         })),
-                                        ToolResultContent::Media { kind, source } => {
+                                        ToolResultContent::Media {
+                                            extra,
+                                            kind,
+                                            source,
+                                        } => {
                                             if let Some(part) = self.encode_media_block(
                                                 ctx,
                                                 req,
                                                 *kind,
                                                 source,
+                                                extra,
                                                 &mut warnings,
                                             )? {
                                                 parts.push(part);
+                                            }
+                                        }
+                                        ToolResultContent::Opaque { provider, item } => {
+                                            if let Some(item) = crate::protocols::replay_opaque(
+                                                "anthropic",
+                                                provider,
+                                                item,
+                                                &mut warnings,
+                                            ) {
+                                                parts.push(item.clone());
                                             }
                                         }
                                         _ => {
@@ -464,12 +480,14 @@ impl AnthropicAdapter {
                                         }
                                     }
                                 }
-                                let mut obj = json!({
-                                    "type": "tool_result",
-                                    "tool_use_id": tool_use_id,
-                                    "is_error": is_error,
-                                    "content": parts,
-                                });
+                                // Fields the API or the client put beside the result go back
+                                // with it.
+                                let mut obj = extra.clone();
+                                obj.insert("type".into(), json!("tool_result"));
+                                obj.insert("tool_use_id".into(), json!(tool_use_id));
+                                obj.insert("is_error".into(), json!(is_error));
+                                obj.insert("content".into(), Value::Array(parts));
+                                let mut obj = Value::Object(obj);
                                 if let Some(cc) = cache_control {
                                     obj["cache_control"] = encode_cache_control(cc);
                                 }
@@ -479,11 +497,17 @@ impl AnthropicAdapter {
                                 kind,
                                 source,
                                 cache_control,
+                                extra,
                                 ..
                             } => {
-                                if let Some(mut obj) =
-                                    self.encode_media_block(ctx, req, *kind, source, &mut warnings)?
-                                {
+                                if let Some(mut obj) = self.encode_media_block(
+                                    ctx,
+                                    req,
+                                    *kind,
+                                    source,
+                                    extra,
+                                    &mut warnings,
+                                )? {
                                     if let Some(cc) = cache_control {
                                         obj["cache_control"] = encode_cache_control(cc);
                                     }
@@ -1259,6 +1283,7 @@ impl AnthropicAdapter {
         req: &ChatRequest,
         kind: MediaKind,
         source: &MediaSource,
+        extra: &Map<String, Value>,
         warnings: &mut Vec<String>,
     ) -> Result<Option<Value>, LlmError> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -1286,6 +1311,18 @@ impl AnthropicAdapter {
             _ => return Err(unknown_input("media kind", &self.endpoint_id, &req.model)),
         };
         let source = match source {
+            // A text document goes as text, which is how a client sent it.
+            MediaSource::Bytes { mime_type, data }
+                if kind == MediaKind::Document
+                    && mime_type == "text/plain"
+                    && std::str::from_utf8(data).is_ok() =>
+            {
+                json!({
+                    "type": "text",
+                    "media_type": mime_type,
+                    "data": String::from_utf8_lossy(data),
+                })
+            }
             MediaSource::Bytes { mime_type, data } => json!({
                 "type": "base64",
                 "media_type": mime_type,
@@ -1297,7 +1334,11 @@ impl AnthropicAdapter {
             }
             _ => return Err(unknown_input("media source", &self.endpoint_id, &req.model)),
         };
-        Ok(Some(json!({ "type": block_type, "source": source })))
+        // Fields the block came with (`title`, `context`, `citations`) go back with it.
+        let mut obj = extra.clone();
+        obj.insert("type".into(), json!(block_type));
+        obj.insert("source".into(), source);
+        Ok(Some(Value::Object(obj)))
     }
 }
 

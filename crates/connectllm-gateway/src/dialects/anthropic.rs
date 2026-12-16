@@ -467,23 +467,39 @@ fn content_block(item: &Value) -> Result<ContentBlock, String> {
                     .unwrap_or(false),
                 content,
                 cache_control: parse_cache_control(item.get("cache_control")),
+                // Whatever else the client sent beside the result goes back with it.
+                extra: ContentBlock::extra_from_wire(
+                    item,
+                    &[
+                        "type",
+                        "tool_use_id",
+                        "is_error",
+                        "content",
+                        "cache_control",
+                    ],
+                ),
             }
         }
-        "image" | "document" => {
-            let (kind, source) = media(item, ty)?;
-            ContentBlock::Media {
+        "image" | "document" => match media(item, ty)? {
+            Some((kind, source)) => ContentBlock::Media {
                 kind,
                 source,
                 detail: None,
                 cache_control: parse_cache_control(item.get("cache_control")),
-            }
-        }
+                // `title`, `context`, `citations` and the like.
+                extra: ContentBlock::extra_from_wire(item, &["type", "source", "cache_control"]),
+            },
+            // A source the IR has no form for (`content`, a custom-content document) stays
+            // as it came, for an Anthropic upstream.
+            None => ContentBlock::opaque(PROTOCOL, item.clone()),
+        },
         _ => ContentBlock::opaque(PROTOCOL, item.clone()),
     })
 }
 
-/// An `image` or `document` block's kind and source.
-fn media(item: &Value, ty: &str) -> Result<(MediaKind, MediaSource), String> {
+/// An `image` or `document` block's kind and source, or `None` for a source type the IR does
+/// not model.
+fn media(item: &Value, ty: &str) -> Result<Option<(MediaKind, MediaSource)>, String> {
     let default_kind = if ty == "document" {
         MediaKind::Document
     } else {
@@ -518,30 +534,38 @@ fn media(item: &Value, ty: &str) -> Result<(MediaKind, MediaSource), String> {
             file_id: required_str(src, "file_id", &what)?.to_string(),
             mime_type: None,
         },
-        other => {
-            return Err(format!(
-                "{what}: unsupported source type {}",
-                other.unwrap_or("(missing)")
-            ));
-        }
+        Some(_) => return Ok(None),
+        None => return Err(format!("{what}: source is missing its `type`")),
     };
     let kind = match &source {
         MediaSource::Bytes { mime_type, .. } if ty == "image" => media_kind(mime_type),
         _ => default_kind,
     };
-    Ok((kind, source))
+    Ok(Some((kind, source)))
 }
 
-/// One block of a `tool_result`'s content: text, image or document.
+/// One block of a `tool_result`'s content.
 fn tool_result_part(part: &Value) -> Result<ToolResultContent, String> {
     match part.get("type").and_then(Value::as_str) {
         Some("text") => Ok(ToolResultContent::Text {
             text: required_str(part, "text", "text block")?.to_string(),
         }),
-        Some(ty @ ("image" | "document")) => {
-            let (kind, source) = media(part, ty)?;
-            Ok(ToolResultContent::Media { kind, source })
-        }
+        Some(ty @ ("image" | "document")) => Ok(match media(part, ty)? {
+            Some((kind, source)) => ToolResultContent::Media {
+                kind,
+                source,
+                extra: ContentBlock::extra_from_wire(part, &["type", "source"]),
+            },
+            None => ToolResultContent::Opaque {
+                provider: PROTOCOL.into(),
+                item: part.clone(),
+            },
+        }),
+        // Parts the IR does not model stay as they came, for an Anthropic upstream.
+        Some("search_result" | "tool_reference") => Ok(ToolResultContent::Opaque {
+            provider: PROTOCOL.into(),
+            item: part.clone(),
+        }),
         Some(other) => Err(format!("unsupported tool_result block type `{other}`")),
         None => Err("tool_result block is missing its `type`".into()),
     }

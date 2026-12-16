@@ -319,6 +319,7 @@ impl OpenAiChatAdapter {
                         parts.push(part);
                     }
                     ContentBlock::Media {
+                        extra: _,
                         kind,
                         source,
                         detail,
@@ -926,6 +927,9 @@ impl OpenAiChatAdapter {
                     ),
                     warnings,
                 )?,
+                ToolResultContent::Opaque { provider, .. } => warnings.push(format!(
+                    "dropped a `{provider}` opaque tool result part that openai_chat cannot replay"
+                )),
                 _ => {
                     return Err(unknown_input(
                         "tool result content",

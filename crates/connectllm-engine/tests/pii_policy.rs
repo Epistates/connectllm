@@ -140,6 +140,7 @@ async fn pii_outside_text_blocks_is_caught() {
     let document = Message::new(
         Role::User,
         vec![ContentBlock::Media {
+            extra: Default::default(),
             kind: connectllm_core::MediaKind::Document,
             source: connectllm_core::MediaSource::Bytes {
                 mime_type: "text/plain".into(),
@@ -179,6 +180,7 @@ fn binary_media_is_not_scanned() {
     let image = Message::new(
         Role::User,
         vec![ContentBlock::Media {
+            extra: Default::default(),
             kind: connectllm_core::MediaKind::Image,
             source: connectllm_core::MediaSource::Bytes {
                 mime_type: "image/png".into(),
