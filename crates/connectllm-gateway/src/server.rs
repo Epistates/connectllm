@@ -2045,7 +2045,6 @@ async fn passthrough_unary(
                 id,
                 &pt_ep,
                 &route.effective_model,
-                meter.input_estimate(),
                 stopped,
             ))
         }),
@@ -2225,7 +2224,6 @@ async fn passthrough_stream(
         () = shutdown.cancelled() => None,
         chunk = upstream.next() => Some(chunk),
     };
-    let billed_input = meter.input_estimate();
     let background = route
         .background
         .clone()
@@ -2301,10 +2299,13 @@ async fn passthrough_stream(
                     }
                     if let (Some((submit, model)), Some(id)) = (&background, &stream_meter.response_id) {
                         // Remembered before the client sees the id, so it can follow up at once.
-                        let record = background::record(submit, id, &stream_meter.endpoint, model, billed_input, false);
+                        let record = background::record(submit, id, &stream_meter.endpoint, model, false);
                         if let Err(err) = state.ledger.remember_background(record).await {
                             tracing::error!(error = %err, "failed remembering a background response");
                         }
+                        // From here the stream's event, even if the client leaves, bills only
+                        // what a follow-up has not billed already.
+                        stream_meter.background = Some(BackgroundWrite::Stream { id: id.clone(), r#final: false });
                         remembered = Some(id.clone());
                         background = None;
                     }
@@ -2340,8 +2341,8 @@ async fn passthrough_stream(
             && complete
             && stream_meter.usage_final
         {
-            // The stream's own event billed the final usage; mark it in the same transaction.
-            stream_meter.background = Some(BackgroundWrite::MarkSettled(id));
+            // The stream's own event carries the final usage, which settles the response.
+            stream_meter.background = Some(BackgroundWrite::Stream { id, r#final: true });
         }
         stream_meter.finish(complete).await;
     };

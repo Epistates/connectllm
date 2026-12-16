@@ -113,8 +113,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the endpoint that holds the response. Only the key that submitted a response can reach it,
   and only while the ledger keeps its record (the newest 10,000, none older than 30 days; the
   records survive a restart, see Fixed). The submission is billed
-  at the input estimate; the first fetch that shows the response stopped is billed once for the
-  provider's usage less that estimate. A zero-retention route or endpoint refuses `background`
+  at the input estimate (a streamed one at what the stream showed); the first fetch that shows
+  the response stopped bills the rest of the provider's usage. Each record keeps what has been
+  billed for its response, and every event bills only what is left, so the usage is billed once
+  whichever connection reports it first. A zero-retention route or endpoint refuses `background`
   with a 403, and any route that cannot pass it through still answers 400 and names it.
 - Gateway: `gemini_stream_resume` and `gemini_max_continuations` on `gemini_generate` and
   `vertex_generate` endpoints turn on stream resume from a checkpoint and set the continuation
@@ -282,13 +284,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `additionalModelResponseFieldPaths: ["/stop_sequence"]`). OpenAI and Gemini do not report
   it. The gateway's Anthropic API renders it: such a turn now ends with
   `stop_reason: "stop_sequence"` and the sequence, where it used to say `end_turn` and null.
-- Gateway: background response records (owner key, endpoint, model, input billed, settled)
+- Gateway: background response records (owner key, endpoint, model, what was billed, settled)
   were kept only in memory, so after a restart `GET /v1/responses/{id}` and `/cancel` were 404s
   and the final usage was never billed. They are now kept in the ledger database, in a new
   `background_responses` table (ledger schema v5; v2 to v4 ledgers upgrade on a read-write open,
-  and `LEDGER_SCHEMA_VERSION` is now 5). The final usage is billed in the same transaction that
-  marks the record settled, and a unary submission is recorded in the transaction that bills
-  it, so a crash cannot bill a response twice or lose its settlement. Each row has its own MAC.
+  and `LEDGER_SCHEMA_VERSION` is now 5). Background usage could also be billed twice: a
+  submitting stream that ended after a retrieval had settled the response billed the full usage
+  again, and a stream the client left billed its output estimate, which the retrieval billed
+  again. Each record now keeps the tokens and microdollars billed for its response so far, and
+  every event for it bills only what is left, in the same transaction that updates the record,
+  so the order of the connections, a restart or a crash cannot bill the same usage twice. A
+  unary submission is recorded in the transaction that bills it. Each row has its own MAC.
   The ledger keeps the newest 10,000 records, none older than 30 days. A gateway on an
   in-memory ledger keeps them only while it runs, as before.
 - OpenAI Responses reasoning items with several summary parts were joined into one string and

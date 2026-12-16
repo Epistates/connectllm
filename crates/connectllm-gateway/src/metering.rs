@@ -15,7 +15,7 @@
 use crate::auth::{RateTicket, VirtualKeyConfig};
 use crate::dialects::IngressDialect;
 use crate::error::GatewayError;
-use crate::ledger::AuditEntry;
+use crate::ledger::{AuditEntry, BackgroundWrite};
 use crate::otel::{GenAiSpan, TraceContext, emit_genai_telemetry, genai_provider_name};
 use crate::server::GatewayState;
 use connectllm_core::{BillingMode, ChatRequest, ModelPricing, Usage};
@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::oneshot;
 
 /// Output tokens assumed when the request sets no limit and the catalog knows none.
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8_192;
@@ -371,16 +372,9 @@ impl Meter {
 
     /// Settles the call, waits for the ledger write and fails if it does not succeed. Returns
     /// false when the outcome's [`BackgroundWrite::Settle`](crate::ledger::BackgroundWrite)
-    /// found the response already settled, so nothing was recorded.
-    pub(crate) async fn settle(mut self, mut outcome: Outcome) -> Result<bool, GatewayError> {
-        self.done = true;
-        let background = outcome.background.take();
-        let entry = self.finish(&outcome);
-        let reply = self
-            .settlement
-            .take()
-            .expect("dispatch reserved ledger capacity")
-            .settle(entry, background);
+    /// wrote no event (the response was settled already, or nothing was left to bill).
+    pub(crate) async fn settle(mut self, outcome: Outcome) -> Result<bool, GatewayError> {
+        let reply = self.send(outcome);
         let written = reply
             .await
             .map_err(|_| crate::ledger::LedgerError::WriterGone)??;
@@ -388,20 +382,38 @@ impl Meter {
     }
 
     /// Settles without waiting for the ledger write (for `Drop`).
-    fn settle_detached(&mut self, mut outcome: Outcome) {
-        self.done = true;
-        let background = outcome.background.take();
-        let entry = self.finish(&outcome);
-        drop(
-            self.settlement
-                .take()
-                .expect("dispatch reserved ledger capacity")
-                .settle(entry, background),
-        );
+    fn settle_detached(&mut self, outcome: Outcome) {
+        drop(self.send(outcome));
     }
 
-    /// Commits budget and rate usage, emits metrics and telemetry, and builds the audit entry.
-    fn finish(&mut self, outcome: &Outcome) -> AuditEntry {
+    /// Builds the audit entry and queues it. A background response's event bills only what
+    /// the ledger has not billed for it yet, so the budget, metrics and telemetry follow the
+    /// event as the ledger writes it; the others are published before the write.
+    fn send(
+        &mut self,
+        mut outcome: Outcome,
+    ) -> oneshot::Receiver<Result<Option<String>, crate::ledger::LedgerError>> {
+        self.done = true;
+        let background = outcome.background.take();
+        let (entry, publish) = self.finish(&outcome);
+        let slot = self
+            .settlement
+            .take()
+            .expect("dispatch reserved ledger capacity");
+        match background {
+            Some(write @ (BackgroundWrite::Stream { .. } | BackgroundWrite::Settle(_))) => {
+                slot.settle_then(entry, write, move |written| publish.apply(written))
+            }
+            other => {
+                publish.apply(Some(&entry));
+                slot.settle(entry, other)
+            }
+        }
+    }
+
+    /// Settles rate usage and builds the audit entry, with what publishes it: the budget
+    /// commit, metrics and telemetry.
+    fn finish(&mut self, outcome: &Outcome) -> (AuditEntry, Publish) {
         let state = &self.state;
         let endpoint = state.client.endpoints().get(&outcome.endpoint);
         let is_local = endpoint.is_some_and(|e| !e.billable());
@@ -425,16 +437,18 @@ impl Meter {
                     .unwrap_or(0)
             })
         };
-        if let Some(key) = &self.key {
-            if key.max_budget_microdollars.is_some() {
-                state.budgets.commit(&key.id, self.reserved, cost);
-            }
-            if let Some(ticket) = self.rate_ticket {
-                state
-                    .keys
-                    .settle_tokens(&key.id, ticket, outcome.usage.billed_tokens());
-            }
+        if let Some(key) = &self.key
+            && let Some(ticket) = self.rate_ticket
+        {
+            state
+                .keys
+                .settle_tokens(&key.id, ticket, outcome.usage.billed_tokens());
         }
+        let budget = self
+            .key
+            .as_ref()
+            .filter(|k| k.max_budget_microdollars.is_some())
+            .map(|k| (k.id.clone(), std::mem::take(&mut self.reserved)));
         self.reserved = 0;
 
         let entry = AuditEntry {
@@ -499,19 +513,52 @@ impl Meter {
             cache_write_input_tokens: outcome.usage.cache_write_tokens.unwrap_or(0),
             trace: self.trace.clone(),
         };
-        emit_genai_telemetry(&entry, &span);
-        let label = metric_model_label(state, self.key.as_ref(), &entry.model);
-        if endpoint.is_some() {
-            state.metrics.record(&entry, &label);
+        let publish = Publish {
+            state: state.clone(),
+            budget,
+            label: metric_model_label(state, self.key.as_ref(), &entry.model),
+            known_endpoint: endpoint.is_some(),
+            span,
+        };
+        (entry, publish)
+    }
+}
+
+/// What a settled call publishes once its audit entry is final: the budget commit, metrics
+/// and telemetry.
+struct Publish {
+    state: Arc<GatewayState>,
+    /// The key with a budget and the amount the call reserved on it.
+    budget: Option<(String, u64)>,
+    label: String,
+    known_endpoint: bool,
+    span: GenAiSpan,
+}
+
+impl Publish {
+    /// Publishes `entry`. With `None`, no event was written: the reservation is released and
+    /// nothing is recorded.
+    fn apply(self, entry: Option<&AuditEntry>) {
+        let state = &self.state;
+        if let Some((key, reserved)) = &self.budget {
+            state
+                .budgets
+                .commit(key, *reserved, entry.map_or(0, |e| e.cost_microdollars));
+        }
+        let Some(entry) = entry else {
+            return;
+        };
+        emit_genai_telemetry(entry, &self.span);
+        if self.known_endpoint {
+            state.metrics.record(entry, &self.label);
         } else {
             let mut bounded = entry.clone();
             bounded.endpoint = "unknown".into();
-            state.metrics.record(&bounded, &label);
+            state.metrics.record(&bounded, &self.label);
         }
         if let Some(otlp) = &state.otlp {
-            otlp.try_emit(&entry, &span);
+            otlp.try_emit(entry, &self.span);
         }
-        entry
     }
 }
 
@@ -1094,6 +1141,91 @@ mod tests {
         }
     }
 
+    /// A key's budget counts what the ledger billed for a background response, not what each
+    /// connection reported: a retrieval and the submitting stream that both saw the final
+    /// usage add it once, and the stream's reservation is still released.
+    #[tokio::test]
+    async fn budgets_count_background_usage_once() {
+        let mut key = VirtualKeyConfig::from_plaintext("tenant", "fixture");
+        key.max_budget_microdollars = Some(1_000_000);
+        let state = priced_state(&key);
+        let trace = || TraceContext::from_headers(&http::HeaderMap::new());
+        state
+            .ledger
+            .remember_background(crate::ledger::BackgroundRecord {
+                id: "resp_b".into(),
+                owner: Some("tenant".into()),
+                endpoint: "test".into(),
+                model: "unlisted-model".into(),
+                billed: Default::default(),
+                settled: false,
+                created_ms: now_ms(),
+            })
+            .await
+            .unwrap();
+        let mut usage = Usage::default();
+        usage.input_tokens = 1_000;
+        usage.output_tokens = 500;
+        let book = || {
+            let keys = state.budgets.lock();
+            let book = &keys["tenant"];
+            (book.spent, book.reserved)
+        };
+
+        let mut stream = Meter::begin(
+            &state,
+            Some(key.clone()),
+            "stream".into(),
+            trace(),
+            plan(RequestedMode::default()),
+        )
+        .await
+        .unwrap();
+        stream.dispatched().await.unwrap();
+        assert_eq!(book(), (0, 2_000));
+
+        for id in ["get-1", "get-2"] {
+            let mut plan = plan(RequestedMode::default());
+            plan.input_estimate = 0;
+            plan.max_output_tokens = 0;
+            let mut follow_up =
+                Meter::begin_completion(&state, Some(key.clone()), id.into(), trace(), plan)
+                    .await
+                    .unwrap();
+            follow_up.dispatched().await.unwrap();
+            follow_up
+                .settle(Outcome {
+                    endpoint: "test".into(),
+                    usage: usage.clone(),
+                    status: 200,
+                    background: Some(BackgroundWrite::Settle("resp_b".into())),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        // 1,500 tokens at $1 per million, once.
+        assert_eq!(book(), (1_500, 2_000));
+
+        assert!(
+            stream
+                .settle(Outcome {
+                    endpoint: "test".into(),
+                    usage,
+                    status: 200,
+                    background: Some(BackgroundWrite::Stream {
+                        id: "resp_b".into(),
+                        r#final: true,
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(book(), (1_500, 0));
+        assert_eq!(state.ledger.event_count().await.unwrap(), 2);
+    }
+
     #[tokio::test]
     async fn holds_price_the_requested_mode_and_settlement_the_reported_one() {
         let mut key = VirtualKeyConfig::from_plaintext("tenant", "fixture");
@@ -1136,7 +1268,10 @@ mod tests {
             status: 200,
             ..Default::default()
         };
-        assert_eq!(fast.finish(&served(&usage)).cost_microdollars, 1_500);
+        // Budgets follow the entry once it is published.
+        let (entry, publish) = fast.finish(&served(&usage));
+        publish.apply(Some(&entry));
+        assert_eq!(entry.cost_microdollars, 1_500);
         fast.done = true;
 
         let mut fast_again = Meter::begin(
@@ -1149,7 +1284,9 @@ mod tests {
         .await
         .unwrap();
         usage.speed = Some("fast".into());
-        assert_eq!(fast_again.finish(&served(&usage)).cost_microdollars, 9_000);
+        let (entry, publish) = fast_again.finish(&served(&usage));
+        publish.apply(Some(&entry));
+        assert_eq!(entry.cost_microdollars, 9_000);
         fast_again.done = true;
         assert_eq!(state.budgets.lock()[&key.id].reserved, 0);
         assert_eq!(state.budgets.lock()[&key.id].spent, 10_500);

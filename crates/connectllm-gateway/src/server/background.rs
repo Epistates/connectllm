@@ -7,14 +7,21 @@
 //! endpoint. A key can only reach its own responses.
 //!
 //! The queued reply carries no usage, so the submission is billed at the input estimate. The
-//! first retrieval, cancellation or stream that shows the response stopped with usage is billed
-//! once more, for the usage the provider reports less the input already billed.
+//! first retrieval, cancellation or stream that shows the response stopped with usage bills
+//! the rest of it.
 //!
-//! The records live in the ledger database, so they survive a restart. A unary submission is
+//! The records live in the ledger database, so they survive a restart. Each keeps what has
+//! been billed for its response so far, in tokens and microdollars. A unary submission is
 //! remembered in the transaction that bills it; a streamed one as soon as the stream shows its
-//! id, before the client sees it. The final usage is billed in the transaction that marks the
-//! record settled, so a crash can neither bill it twice nor lose the mark after billing. The
-//! ledger keeps the newest [`BACKGROUND_MAX_RECORDS`] records, none older than
+//! id, before the client sees it, with nothing billed yet. Every later event for the response
+//! (the submitting stream's own, when it ends or the client leaves, and each follow-up that
+//! sees the final usage) carries the whole usage it knows of. The ledger bills only what the
+//! record does not hold yet and updates the record in the same transaction, so the order in
+//! which connections report, a restart or a crash cannot bill the same usage twice. Once the
+//! final usage is billed nothing more is: the submitting stream then writes a zero event,
+//! which still settles its reservation, and a follow-up writes nothing. An estimate billed for
+//! a stream the client left is topped up to the final usage, never lowered; where it was
+//! higher, the estimate stands. The ledger keeps the newest [`BACKGROUND_MAX_RECORDS`] records, none older than
 //! [`BACKGROUND_MAX_AGE_MS`]. A gateway on an in-memory ledger forgets them when it stops.
 
 use super::{
@@ -26,7 +33,7 @@ use crate::dialects::IngressDialect;
 use crate::error::GatewayError;
 #[cfg(doc)]
 use crate::ledger::{BACKGROUND_MAX_AGE_MS, BACKGROUND_MAX_RECORDS};
-use crate::ledger::{BackgroundRecord, BackgroundWrite};
+use crate::ledger::{BackgroundRecord, BackgroundWrite, Billed};
 use crate::metering::{Meter, MeterPlan, Outcome, RequestedMode, now_ms, response_model_of};
 use crate::otel::TraceContext;
 use axum::body::Body;
@@ -70,14 +77,13 @@ impl BackgroundRegistry {
     }
 }
 
-/// The record of a response the gateway just submitted. `settled` is true when the submission
-/// reply already carried the final usage.
+/// The record of a response the gateway just submitted, with nothing billed yet. `settled` is
+/// true when the submission reply already carried the final usage.
 pub(crate) fn record(
     submit: &BackgroundSubmit,
     id: &str,
     endpoint: &str,
     model: &str,
-    billed_input: u64,
     settled: bool,
 ) -> BackgroundRecord {
     BackgroundRecord {
@@ -85,7 +91,7 @@ pub(crate) fn record(
         owner: submit.owner.clone(),
         endpoint: endpoint.to_string(),
         model: model.to_string(),
-        billed_input,
+        billed: Billed::default(),
         settled,
         created_ms: now_ms(),
     }
@@ -213,9 +219,9 @@ async fn follow_up(
     })
 }
 
-/// Bills the final usage of a stopped response once, as the usage the provider reports less the
-/// input billed at submission. Does nothing for a response that has not stopped, reports no
-/// usage or was already billed.
+/// Bills the final usage of a stopped response once: the ledger bills what it has not billed
+/// for the response yet. Does nothing for a response that has not stopped, reports no usage or
+/// was already settled.
 async fn settle_completion(state: &Arc<GatewayState>, call: &FollowUp, response: &Value) {
     let stopped = response
         .get("status")
@@ -224,8 +230,7 @@ async fn settle_completion(state: &Arc<GatewayState>, call: &FollowUp, response:
     if !stopped || !response.get("usage").is_some_and(Value::is_object) {
         return;
     }
-    let Some(mut usage) = parse_usage(IngressDialect::OpenResponses.wire_protocol(), response)
-    else {
+    let Some(usage) = parse_usage(IngressDialect::OpenResponses.wire_protocol(), response) else {
         return;
     };
     if call.entry.settled || !state.background.claim(&call.id) {
@@ -244,10 +249,6 @@ async fn settle_completion(state: &Arc<GatewayState>, call: &FollowUp, response:
             return;
         }
     };
-    usage.input_tokens = usage.input_tokens.saturating_sub(entry.billed_input);
-    if let Some(cached) = usage.cached_input_tokens.as_mut() {
-        *cached = (*cached).min(usage.input_tokens);
-    }
     let plan = MeterPlan {
         operation: "chat",
         dialect_label: IngressDialect::OpenResponses.as_str(),
@@ -285,7 +286,7 @@ async fn settle_completion(state: &Arc<GatewayState>, call: &FollowUp, response:
                     .and_then(Value::as_str)
                     .map(|s| vec![s.to_string()])
                     .unwrap_or_default(),
-                // Billed only if the ledger has not settled it yet, in the same transaction.
+                // The ledger bills only what it has not billed yet, in the same transaction.
                 background: Some(BackgroundWrite::Settle(call.id.clone())),
                 ..Default::default()
             })
@@ -296,7 +297,7 @@ async fn settle_completion(state: &Arc<GatewayState>, call: &FollowUp, response:
     match result {
         Ok(true) => {}
         Ok(false) => {
-            tracing::warn!(request_id = %req_id, "background response was already settled")
+            tracing::info!(request_id = %req_id, "background response had nothing left to bill")
         }
         Err(err) => {
             tracing::error!(request_id = %req_id, error = %err, "failed settling a background response")

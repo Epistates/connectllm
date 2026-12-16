@@ -221,14 +221,23 @@ the shared format cannot carry is a 400 (`invalid_request_error`), never silentl
   newest 10,000 records and none older than 30 days (OpenAI's default for a stored response);
   the oldest are dropped as new ones are added. A gateway on an in-memory ledger (an embedder's
   `AuditLedger::open_in_memory`) keeps them only while it runs. Other query parameters are 400s.
-  Billing: the queued reply has no usage, so the submission is billed at the input estimate;
-  the first retrieve, cancel or resumed stream that shows the response stopped is billed once
-  more for the provider's usage less that estimate, with a second ledger entry. That entry and
-  the record's "settled" mark are written in one transaction, so a crash can neither bill the
-  usage twice nor lose the mark, before or after a restart. A unary submission's record is
+  Billing: each record keeps what the ledger has billed for its response so far (input,
+  output, cached and reasoning tokens, and microdollars). The queued reply has no usage, so a
+  unary submission is billed at the input estimate. A streamed submission is billed when the
+  stream ends: the final usage if the stream showed it, otherwise (the stream closed early or
+  the client left) an estimate from the input and the output seen. The first retrieve, cancel
+  or resumed stream that shows the response stopped carries the provider's final usage. Every
+  one of these events bills only what the record does not hold yet, per amount and never below
+  zero, and updates the record (and marks it settled, for the final usage) in the same
+  transaction. So the usage is billed once whichever connection reports it first, two
+  follow-ups at once bill it once, and a restart or crash between any two of them changes
+  nothing. Once a response is settled nothing more is billed: a follow-up writes no event, and
+  the submitting stream, if it ends later, writes a zero event (which still releases its
+  budget hold). An estimate is topped up to the final usage but never lowered, so where it was
+  higher it stands. Budgets count what the ledger billed. A unary submission's record is
   written in the transaction that bills the submission; a streamed one's as soon as the stream
   shows the response id, before the client sees it. A response never fetched again is billed
-  only at the estimate. Completion windows (`background_options`) pass through, but the provider's
+  only at what its submission billed. Completion windows (`background_options`) pass through, but the provider's
   discount for `2h` and `8h` is not applied to the gateway's price. Retrievals count against
   the concurrency limits, not a key's request or token rates.
 - Mapped request fields include `store`, `service_tier`, `parallel_tool_calls`,
@@ -369,7 +378,7 @@ deleting, re-ordering or truncating events is detected by anyone who holds the l
 
 The same database keeps the background response records (`background_responses`, see
 [Dialect Translation](#dialect-translation) above). They are not events: a record is updated
-when its final usage is billed and deleted when it ages out. Each row has its own MAC, so an edited record (another
+when an event bills its response and deleted when it ages out. Each row has its own MAC, so an edited record (another
 owner, say) is detected and treated as tampering; deleting a record only ends access to that
 response.
 

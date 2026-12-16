@@ -3066,9 +3066,23 @@ async fn background_responses_are_refused_where_they_cannot_pass_through() {
     }
 }
 
+/// How a streamed background submission goes after `response.created`.
+enum Submission {
+    /// `response.in_progress`, then the stream closes before the response stops.
+    Running,
+    /// `response.completed` with the final usage.
+    Completes,
+    /// `response.completed` with the final usage once the sender fires.
+    CompletesAfter(tokio::sync::oneshot::Receiver<()>),
+    /// 400 characters of output text, then nothing more.
+    WritesThenHangs,
+}
+
 /// A native OpenAI Responses upstream that keeps one background response.
 struct BackgroundUpstream {
     calls: Mutex<Vec<(String, String)>>,
+    /// The next streamed submission; `Running` when unset.
+    submission: Mutex<Option<Submission>>,
 }
 
 impl BackgroundUpstream {
@@ -3077,7 +3091,20 @@ impl BackgroundUpstream {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
+            submission: Mutex::new(None),
         })
+    }
+
+    fn next_submission(&self, plan: Submission) {
+        *self.submission.lock().unwrap() = Some(plan);
+    }
+
+    fn event(kind: &str, seq: u64, extra: Value) -> Bytes {
+        let mut data = json!({"type": kind, "sequence_number": seq});
+        data.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        Bytes::from(format!("event: {kind}\ndata: {data}\n\n"))
     }
 
     fn calls(&self) -> Vec<(String, String)> {
@@ -3133,34 +3160,71 @@ impl RawTransport for BackgroundUpstream {
         req: RawHttpRequest,
     ) -> BoxFuture<'a, Result<RawHttpStreamResponse, LlmError>> {
         let (status, body) = self.answer(&req);
-        let frames: Vec<Bytes> = if status != 200 {
-            vec![Bytes::from(serde_json::to_vec(&body).unwrap())]
+        let completed = || {
+            Self::event(
+                "response.completed",
+                7,
+                json!({"response": Self::response("completed", true)}),
+            )
+        };
+        let stream: BoxStream<'static, Result<Bytes, LlmError>> = if status != 200 {
+            Box::pin(futures_util::stream::iter([Ok(Bytes::from(
+                serde_json::to_vec(&body).unwrap(),
+            ))]))
         } else if req.relative_path.contains("starting_after") {
-            vec![Bytes::from(format!(
-                "event: response.completed\ndata: {}\n\n",
-                json!({"type": "response.completed", "sequence_number": 7,
-                       "response": Self::response("completed", true)})
-            ))]
+            Box::pin(futures_util::stream::iter([Ok(completed())]))
         } else {
-            // A submission with `stream: true`: created, then still running.
-            vec![
-                Bytes::from(format!(
-                    "event: response.created\ndata: {}\n\n",
-                    json!({"type": "response.created", "sequence_number": 0,
-                           "response": Self::response("queued", false)})
-                )),
-                Bytes::from(format!(
-                    "event: response.in_progress\ndata: {}\n\n",
-                    json!({"type": "response.in_progress", "sequence_number": 1,
-                           "response": Self::response("in_progress", false)})
-                )),
-            ]
+            // A submission with `stream: true`.
+            let created = Self::event(
+                "response.created",
+                0,
+                json!({"response": Self::response("queued", false)}),
+            );
+            let plan = self
+                .submission
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Submission::Running);
+            match plan {
+                Submission::Running => Box::pin(futures_util::stream::iter([
+                    Ok(created),
+                    Ok(Self::event(
+                        "response.in_progress",
+                        1,
+                        json!({"response": Self::response("in_progress", false)}),
+                    )),
+                ])),
+                Submission::Completes => {
+                    Box::pin(futures_util::stream::iter([Ok(created), Ok(completed())]))
+                }
+                Submission::CompletesAfter(go) => {
+                    Box::pin(futures_util::stream::iter([Ok(created)]).chain(
+                        futures_util::stream::once(async move {
+                            let _ = go.await;
+                            Ok(completed())
+                        }),
+                    ))
+                }
+                Submission::WritesThenHangs => Box::pin(
+                    futures_util::stream::iter([
+                        Ok(created),
+                        Ok(Self::event(
+                            "response.output_text.delta",
+                            1,
+                            json!({"item_id": "msg_1", "output_index": 0, "content_index": 0,
+                                   "delta": "x".repeat(400)}),
+                        )),
+                    ])
+                    .chain(futures_util::stream::pending()),
+                ),
+            }
         };
         Box::pin(async move {
             Ok(RawHttpStreamResponse {
                 status,
                 headers: vec![],
-                stream: Box::pin(futures_util::stream::iter(frames.into_iter().map(Ok))),
+                stream,
             })
         })
     }
@@ -3539,6 +3603,137 @@ async fn streamed_background_responses_resume_after_a_gateway_restart() {
         .unwrap();
     assert!(read_body_text(res).await.contains("response.completed"));
     assert_eq!(alice_spent(&state).await, total);
+    stop(state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Reads a streamed response until `marker` shows, leaving the rest unread.
+async fn read_until(
+    body: &mut (impl futures_util::Stream<Item = Result<Bytes, axum::Error>> + Unpin),
+    marker: &str,
+) {
+    let mut seen = String::new();
+    while !seen.contains(marker) {
+        let chunk = body.next().await.unwrap().unwrap();
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+}
+
+/// The final usage of a background response is billed once, whichever connection reports it
+/// first: the submitting stream, or a follow-up while that stream is still open. 1000 input at
+/// $0.75/M plus 500 output at $4.50/M is 3000.
+#[tokio::test]
+async fn background_usage_is_billed_once_whichever_connection_reports_it_first() {
+    let get = |key: &str| authed(Method::GET, "/v1/responses/resp_bg1", key, "");
+    let submit = r#"{"model":"gpt-5.4-mini","input":"hi","background":true,"stream":true}"#;
+
+    // The stream shows the final usage, then the owner retrieves the response.
+    let upstream = BackgroundUpstream::new();
+    upstream.next_submission(Submission::Completes);
+    let state = background_state(upstream.clone(), false);
+    let app = build_router(state.clone());
+    let res = app
+        .clone()
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    assert!(read_body_text(res).await.contains("response.completed"));
+    wait_for_events(&state.ledger, 1).await;
+    let res = app.clone().oneshot(get("vk_alice")).await.unwrap();
+    assert_eq!(read_body_json(res).await["status"], "completed");
+    state.ledger.flush().await.unwrap();
+    let total = alice_spent(&state).await;
+    assert!((2990..=3005).contains(&total), "{total}");
+    assert_eq!(state.ledger.event_count().await.unwrap(), 1);
+
+    // A retrieval settles it while the submitting stream is still open; the stream's own
+    // event then bills nothing more.
+    let upstream = BackgroundUpstream::new();
+    let (go, wait) = tokio::sync::oneshot::channel();
+    upstream.next_submission(Submission::CompletesAfter(wait));
+    let state = background_state(upstream.clone(), false);
+    let app = build_router(state.clone());
+    let res = app
+        .clone()
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    let mut body = res.into_body().into_data_stream();
+    read_until(&mut body, "response.created").await;
+    let res = app.clone().oneshot(get("vk_alice")).await.unwrap();
+    assert_eq!(read_body_json(res).await["status"], "completed");
+    let settled = alice_spent(&state).await;
+    assert!((2990..=3005).contains(&settled), "{settled}");
+    go.send(()).unwrap();
+    read_until(&mut body, "response.completed").await;
+    while body.next().await.is_some() {}
+    wait_for_events(&state.ledger, 2).await;
+    state.ledger.flush().await.unwrap();
+    assert_eq!(alice_spent(&state).await, settled);
+
+    // Two retrievals at once bill it once.
+    let upstream = BackgroundUpstream::new();
+    let state = background_state(upstream.clone(), false);
+    let app = build_router(state.clone());
+    let res = app
+        .clone()
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    assert!(read_body_text(res).await.contains("response.created"));
+    let (a, b) = tokio::join!(
+        app.clone().oneshot(get("vk_alice")),
+        app.clone().oneshot(get("vk_alice"))
+    );
+    assert_eq!(a.unwrap().status(), StatusCode::OK);
+    assert_eq!(b.unwrap().status(), StatusCode::OK);
+    state.ledger.flush().await.unwrap();
+    let total = alice_spent(&state).await;
+    assert!((2990..=3005).contains(&total), "{total}");
+}
+
+/// A client that leaves the submitting stream is billed an estimate of what it saw (the input
+/// estimate and 400 characters, about 100 output tokens); after a restart, the retrieval bills
+/// only the rest of the final usage, not the estimated output again.
+#[tokio::test]
+async fn a_background_stream_the_client_left_is_topped_up_to_the_final_usage() {
+    let dir = temp_dir("background_left");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.db");
+    let key = LedgerKey::generate().unwrap();
+    let upstream = BackgroundUpstream::new();
+    upstream.next_submission(Submission::WritesThenHangs);
+
+    let state = background_state_on(upstream.clone(), false, &path, &key);
+    let submit = r#"{"model":"gpt-5.4-mini","input":"hi","background":true,"stream":true}"#;
+    let res = build_router(state.clone())
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    let mut body = res.into_body().into_data_stream();
+    read_until(&mut body, "xxxx").await;
+    drop(body);
+    wait_for_events(&state.ledger, 1).await;
+    let estimate = alice_spent(&state).await;
+    // About 100 output tokens at $4.50/M, and the input estimate.
+    assert!((450..500).contains(&estimate), "{estimate}");
+    stop(state).await;
+
+    let state = background_state_on(upstream.clone(), false, &path, &key);
+    let res = build_router(state.clone())
+        .oneshot(authed(
+            Method::GET,
+            "/v1/responses/resp_bg1",
+            "vk_alice",
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(read_body_json(res).await["status"], "completed");
+    let total = alice_spent(&state).await;
+    assert!((2990..=3005).contains(&total), "{total}");
+    assert_eq!(state.ledger.event_count().await.unwrap(), 2);
     stop(state).await;
     let _ = std::fs::remove_dir_all(&dir);
 }

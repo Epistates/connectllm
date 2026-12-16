@@ -27,10 +27,11 @@
 //! cannot be removed, added or edited without the head failing to verify.
 //!
 //! The same database keeps the gateway's OpenAI background responses (`background_responses`):
-//! who submitted each one, where it runs, the input already billed and whether its final usage
-//! was billed. Each row carries its own MAC. Marking a response settled happens in the same
-//! transaction as the event that bills its final usage, so a crash leaves both or neither. The
-//! table keeps at most [`BACKGROUND_MAX_RECORDS`] rows, none older than
+//! who submitted each one, where it runs, what has been billed for it so far (tokens and
+//! microdollars) and whether its final usage was billed. Each row carries its own MAC. Every
+//! event that bills a background response bills only what the record does not already hold,
+//! and updates the record in the same transaction, so a crash leaves both or neither and no
+//! usage is billed twice, whichever connection reports it first. The table keeps at most [`BACKGROUND_MAX_RECORDS`] rows, none older than
 //! [`BACKGROUND_MAX_AGE_MS`]; the oldest are dropped when a new one is added.
 
 use aws_lc_rs::hmac;
@@ -62,6 +63,10 @@ const BACKGROUND_TABLE: &str = "CREATE TABLE IF NOT EXISTS background_responses(
     endpoint TEXT NOT NULL,
     model TEXT NOT NULL,
     billed_input INTEGER NOT NULL,
+    billed_output INTEGER NOT NULL,
+    billed_cached INTEGER NOT NULL,
+    billed_reasoning INTEGER NOT NULL,
+    billed_cost INTEGER NOT NULL,
     settled INTEGER NOT NULL,
     created_ms INTEGER NOT NULL,
     mac TEXT NOT NULL);
@@ -361,24 +366,100 @@ pub(crate) struct BackgroundRecord {
     pub owner: Option<String>,
     pub endpoint: String,
     pub model: String,
-    /// Input tokens already billed at submission, from the estimate.
-    pub billed_input: u64,
-    /// True once the provider's final usage was billed.
+    /// What the ledger has billed for this response so far, over all its events.
+    pub billed: Billed,
+    /// True once the provider's final usage was billed. Nothing more is billed after that.
     pub settled: bool,
     /// When the gateway submitted it, in milliseconds since the Unix epoch.
     pub created_ms: u64,
 }
 
+/// Tokens and microdollars billed for one background response so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Billed {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cost_microdollars: u64,
+}
+
+impl Billed {
+    fn of(entry: &AuditEntry) -> Self {
+        Self {
+            input_tokens: entry.input_tokens,
+            output_tokens: entry.output_tokens,
+            cached_input_tokens: entry.cached_input_tokens,
+            reasoning_tokens: entry.reasoning_tokens,
+            cost_microdollars: entry.cost_microdollars,
+        }
+    }
+
+    /// The larger of each amount.
+    fn max(self, other: Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.max(other.input_tokens),
+            output_tokens: self.output_tokens.max(other.output_tokens),
+            cached_input_tokens: self.cached_input_tokens.max(other.cached_input_tokens),
+            reasoning_tokens: self.reasoning_tokens.max(other.reasoning_tokens),
+            cost_microdollars: self.cost_microdollars.max(other.cost_microdollars),
+        }
+    }
+
+    /// What `total` adds to these amounts, never below zero. Cached input stays within the
+    /// input and reasoning within the output.
+    fn left_of(self, total: Self) -> Self {
+        let input_tokens = total.input_tokens.saturating_sub(self.input_tokens);
+        let output_tokens = total.output_tokens.saturating_sub(self.output_tokens);
+        Self {
+            input_tokens,
+            output_tokens,
+            cached_input_tokens: total
+                .cached_input_tokens
+                .saturating_sub(self.cached_input_tokens)
+                .min(input_tokens),
+            reasoning_tokens: total
+                .reasoning_tokens
+                .saturating_sub(self.reasoning_tokens)
+                .min(output_tokens),
+            cost_microdollars: total
+                .cost_microdollars
+                .saturating_sub(self.cost_microdollars),
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        self == Self::default()
+    }
+
+    fn apply_to(self, entry: &mut AuditEntry) {
+        entry.input_tokens = self.input_tokens;
+        entry.output_tokens = self.output_tokens;
+        entry.cached_input_tokens = self.cached_input_tokens;
+        entry.reasoning_tokens = self.reasoning_tokens;
+        entry.cost_microdollars = self.cost_microdollars;
+    }
+}
+
 /// A change to a background response written in the same transaction as an audit event.
+///
+/// For [`Stream`](Self::Stream) and [`Settle`](Self::Settle) the event carries everything the
+/// caller knows the response has cost in all. The ledger bills only the part of it that the
+/// record does not already hold, and adds that to the record: so a usage reported on two
+/// connections, or an estimate followed by the final usage, is billed once.
 #[derive(Debug, Clone)]
 pub(crate) enum BackgroundWrite {
-    /// The event bills the submission: remember the response.
+    /// The event bills a unary submission: remember the response, with the event as what was
+    /// billed.
     Remember(BackgroundRecord),
-    /// The event bills the submission and the stream showed the final usage: mark the response
-    /// (remembered earlier) settled.
-    MarkSettled(String),
-    /// The event bills the final usage: append it only if the response is remembered and not
-    /// settled yet, and mark it settled.
+    /// The event is the submitting stream's own (it retires the stream's reservation, so it is
+    /// always written). `final` is true when the stream showed the final usage, which settles
+    /// the response. A response settled already gets a zero event. An unknown one (its record
+    /// could not be written) is billed in full.
+    Stream { id: String, r#final: bool },
+    /// The event bills the final usage a follow-up saw. Nothing is written when the response is
+    /// unknown or settled; when nothing is left to bill, the response is marked settled without
+    /// an event.
     Settle(String),
 }
 
@@ -411,14 +492,33 @@ impl WriteSlot {
     }
 
     /// Appends `entry`, with `background` in the same transaction. The reply is `None` when a
-    /// [`BackgroundWrite::Settle`] found the response already settled or unknown, and nothing
-    /// was written.
+    /// [`BackgroundWrite::Settle`] wrote no event.
     pub(crate) fn settle(
         self,
         entry: AuditEntry,
         background: Option<BackgroundWrite>,
     ) -> oneshot::Receiver<Result<Option<String>, LedgerError>> {
         self.enqueue(move |db| db.append_with(&entry, false, background.as_ref()))
+    }
+
+    /// Like [`settle`](Self::settle), then calls `after` on the writer with the event as
+    /// written (the part of a background response's usage left to bill), or `None` when no
+    /// event was written. When the write fails, `after` gets `entry` as it was given.
+    pub(crate) fn settle_then(
+        self,
+        entry: AuditEntry,
+        background: BackgroundWrite,
+        after: impl FnOnce(Option<&AuditEntry>) + Send + 'static,
+    ) -> oneshot::Receiver<Result<Option<String>, LedgerError>> {
+        self.enqueue(move |db| {
+            let result = db.append_billed(&entry, false, Some(&background));
+            match &result {
+                Ok(Some((_, written))) => after(Some(written)),
+                Ok(None) => after(None),
+                Err(_) => after(Some(&entry)),
+            }
+            result.map(|written| written.map(|(hash, _)| hash))
+        })
     }
 
     pub(crate) fn hold(
@@ -1039,14 +1139,27 @@ impl LedgerDb {
             .expect("an event without a background write is always appended"))
     }
 
-    /// Appends `entry` and applies `background` in one transaction. Returns `None`, writing
-    /// nothing, when a [`BackgroundWrite::Settle`] finds the response settled or unknown.
+    /// Appends `entry` and applies `background` in one transaction. Returns `None` when a
+    /// [`BackgroundWrite::Settle`] wrote no event.
     fn append_with(
         &mut self,
         entry: &AuditEntry,
         require_hold: bool,
         background: Option<&BackgroundWrite>,
     ) -> Result<Option<String>, LedgerError> {
+        Ok(self
+            .append_billed(entry, require_hold, background)?
+            .map(|(hash, _)| hash))
+    }
+
+    /// [`append_with`](Self::append_with), also returning the event as written: for a
+    /// background response, only the usage and cost its record did not hold yet.
+    fn append_billed(
+        &mut self,
+        entry: &AuditEntry,
+        require_hold: bool,
+        background: Option<&BackgroundWrite>,
+    ) -> Result<Option<(String, AuditEntry)>, LedgerError> {
         let Self {
             conn,
             key: mac_key,
@@ -1054,21 +1167,32 @@ impl LedgerDb {
             ..
         } = self;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let skip = match background {
+        let mut entry = entry.clone();
+        match background {
             Some(BackgroundWrite::Remember(record)) => {
-                insert_background(&tx, mac_key, record, BACKGROUND_MAX_RECORDS)?;
-                false
+                let mut record = record.clone();
+                record.billed = Billed::of(&entry);
+                insert_background(&tx, mac_key, &record, BACKGROUND_MAX_RECORDS)?;
             }
-            Some(BackgroundWrite::MarkSettled(id)) => {
-                mark_background_settled(&tx, mac_key, id)?;
-                false
+            Some(BackgroundWrite::Stream { id, r#final }) => {
+                if let Some(left) = bill_background(&tx, mac_key, id, &entry, *r#final)? {
+                    left.apply_to(&mut entry);
+                }
             }
-            Some(BackgroundWrite::Settle(id)) => !mark_background_settled(&tx, mac_key, id)?,
-            None => false,
-        };
-        if skip {
-            return Ok(None);
+            Some(BackgroundWrite::Settle(id)) => {
+                match bill_background(&tx, mac_key, id, &entry, true)? {
+                    Some(left) if !left.is_zero() => left.apply_to(&mut entry),
+                    Some(_) => {
+                        // Settled with nothing left to bill: keep the mark, write no event.
+                        tx.commit()?;
+                        return Ok(None);
+                    }
+                    None => return Ok(None),
+                }
+            }
+            None => {}
         }
+        let entry = &entry;
         let mut next = current_state(&tx, mac_key, state)?;
         let seq = next.seq + 1;
         let entry_hash = entry_mac(mac_key, seq, &next.hash, entry);
@@ -1116,7 +1240,7 @@ impl LedgerDb {
         )?;
         tx.commit()?;
         *state = Some(next);
-        Ok(Some(entry_hash))
+        Ok(Some((entry_hash, entry.clone())))
     }
 
     fn verify(&mut self, mode: VerifyMode) -> Result<ChainStatus, LedgerError> {
@@ -1344,14 +1468,19 @@ fn insert_background(
 ) -> Result<(), LedgerError> {
     conn.execute(
         "INSERT OR REPLACE INTO background_responses
-            (id, owner, endpoint, model, billed_input, settled, created_ms, mac)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (id, owner, endpoint, model, billed_input, billed_output, billed_cached,
+             billed_reasoning, billed_cost, settled, created_ms, mac)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             record.id,
             record.owner,
             record.endpoint,
             record.model,
-            signed(record.billed_input)?,
+            signed(record.billed.input_tokens)?,
+            signed(record.billed.output_tokens)?,
+            signed(record.billed.cached_input_tokens)?,
+            signed(record.billed.reasoning_tokens)?,
+            signed(record.billed.cost_microdollars)?,
             i64::from(record.settled),
             signed(record.created_ms)?,
             background_mac(key, record),
@@ -1379,7 +1508,8 @@ fn read_background(
 ) -> Result<Option<BackgroundRecord>, LedgerError> {
     let Some((record, mac)) = conn
         .query_row(
-            "SELECT owner, endpoint, model, billed_input, settled, created_ms, mac
+            "SELECT owner, endpoint, model, billed_input, billed_output, billed_cached,
+                    billed_reasoning, billed_cost, settled, created_ms, mac
              FROM background_responses WHERE id = ?1",
             [id],
             |row| {
@@ -1389,11 +1519,17 @@ fn read_background(
                         owner: row.get(0)?,
                         endpoint: row.get(1)?,
                         model: row.get(2)?,
-                        billed_input: unsigned(row.get(3)?)?,
-                        settled: row.get::<_, i64>(4)? != 0,
-                        created_ms: unsigned(row.get(5)?)?,
+                        billed: Billed {
+                            input_tokens: unsigned(row.get(3)?)?,
+                            output_tokens: unsigned(row.get(4)?)?,
+                            cached_input_tokens: unsigned(row.get(5)?)?,
+                            reasoning_tokens: unsigned(row.get(6)?)?,
+                            cost_microdollars: unsigned(row.get(7)?)?,
+                        },
+                        settled: row.get::<_, i64>(8)? != 0,
+                        created_ms: unsigned(row.get(9)?)?,
                     },
-                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(10)?,
                 ))
             },
         )
@@ -1409,25 +1545,43 @@ fn read_background(
     Ok(Some(record))
 }
 
-/// Marks the background record `id` settled. Returns false, changing nothing, when it is
-/// already settled or unknown.
-fn mark_background_settled(
+/// Bills `entry`, everything known to have been spent on the background response `id`,
+/// against its record. Returns what is left to bill and adds it to the record, marking the
+/// record settled when `settle` is true. A settled record has nothing left. Returns `None`,
+/// changing nothing, when the record is unknown.
+fn bill_background(
     conn: &Connection,
     key: &hmac::Key,
     id: &str,
-) -> Result<bool, LedgerError> {
+    entry: &AuditEntry,
+    settle: bool,
+) -> Result<Option<Billed>, LedgerError> {
     let Some(mut record) = read_background(conn, key, id)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if record.settled {
-        return Ok(false);
+        return Ok(Some(Billed::default()));
     }
-    record.settled = true;
+    let total = Billed::of(entry);
+    let left = record.billed.left_of(total);
+    record.billed = record.billed.max(total);
+    record.settled = settle;
     conn.execute(
-        "UPDATE background_responses SET settled = 1, mac = ?2 WHERE id = ?1",
-        params![id, background_mac(key, &record)],
+        "UPDATE background_responses SET billed_input = ?2, billed_output = ?3,
+            billed_cached = ?4, billed_reasoning = ?5, billed_cost = ?6, settled = ?7, mac = ?8
+         WHERE id = ?1",
+        params![
+            id,
+            signed(record.billed.input_tokens)?,
+            signed(record.billed.output_tokens)?,
+            signed(record.billed.cached_input_tokens)?,
+            signed(record.billed.reasoning_tokens)?,
+            signed(record.billed.cost_microdollars)?,
+            i64::from(record.settled),
+            background_mac(key, &record),
+        ],
     )?;
-    Ok(true)
+    Ok(Some(left))
 }
 
 fn background_mac(key: &hmac::Key, record: &BackgroundRecord) -> String {
@@ -1439,7 +1593,11 @@ fn background_mac(key: &hmac::Key, record: &BackgroundRecord) -> String {
             record.owner,
             record.endpoint,
             record.model,
-            record.billed_input,
+            record.billed.input_tokens,
+            record.billed.output_tokens,
+            record.billed.cached_input_tokens,
+            record.billed.reasoning_tokens,
+            record.billed.cost_microdollars,
             record.settled,
             record.created_ms
         ])
@@ -1552,10 +1710,190 @@ mod recovery_tests {
             owner: Some("alice".into()),
             endpoint: "oai".into(),
             model: "gpt".into(),
-            billed_input: 10,
+            billed: Billed::default(),
             settled: false,
             created_ms,
         }
+    }
+
+    /// An event for `alice` with these token counts and cost.
+    fn usage(request_id: &str, input: u64, output: u64, cost: u64) -> AuditEntry {
+        AuditEntry {
+            request_id: request_id.into(),
+            key_id: "alice".into(),
+            input_tokens: input,
+            output_tokens: output,
+            cost_microdollars: cost,
+            ..Default::default()
+        }
+    }
+
+    /// The events of the ledger as (request id, input, output, cost).
+    fn events(db: &LedgerDb) -> Vec<(String, u64, u64, u64)> {
+        db.conn
+            .prepare(
+                "SELECT request_id, input_tokens, output_tokens, cost_microdollars
+                 FROM audit_events ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    unsigned(row.get(1)?)?,
+                    unsigned(row.get(2)?)?,
+                    unsigned(row.get(3)?)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn stream(id: &str, r#final: bool) -> BackgroundWrite {
+        BackgroundWrite::Stream {
+            id: id.into(),
+            r#final,
+        }
+    }
+
+    /// Whatever order the submitting stream and the follow-ups report a background response
+    /// in, its usage is billed once; a restart between any two of them changes nothing.
+    #[test]
+    fn background_usage_is_billed_once_in_any_order() {
+        let dir = std::env::temp_dir().join(format!("cllm_bg_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("l.db");
+        let open = || LedgerDb::init(Connection::open(&path).unwrap(), key()).unwrap();
+        let settle = |id: &str| BackgroundWrite::Settle(id.into());
+        let mut db = open();
+        for id in ["s1", "s2", "s3", "s4"] {
+            insert_background(&db.conn, &db.key, &background(id, now()), 100).unwrap();
+        }
+
+        // The stream shows the final usage, then a follow-up sees it too.
+        db.append_with(
+            &usage("s1-stream", 1000, 500, 3000),
+            false,
+            Some(&stream("s1", true)),
+        )
+        .unwrap()
+        .unwrap();
+        drop(db);
+        let mut db = open();
+        assert!(
+            db.append_with(
+                &usage("s1-get", 1000, 500, 3000),
+                false,
+                Some(&settle("s1"))
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // A follow-up settles first; the stream's own event then bills nothing, but is written.
+        db.append_with(
+            &usage("s2-get", 1000, 500, 3000),
+            false,
+            Some(&settle("s2")),
+        )
+        .unwrap()
+        .unwrap();
+        drop(db);
+        let mut db = open();
+        db.append_with(
+            &usage("s2-stream", 1000, 500, 3000),
+            false,
+            Some(&stream("s2", true)),
+        )
+        .unwrap()
+        .unwrap();
+
+        // The client left the stream, which billed an estimate; the follow-up bills the rest.
+        db.append_with(
+            &usage("s3-left", 10, 100, 450),
+            false,
+            Some(&stream("s3", false)),
+        )
+        .unwrap()
+        .unwrap();
+        drop(db);
+        let mut db = open();
+        db.append_with(
+            &usage("s3-get", 1000, 500, 3000),
+            false,
+            Some(&settle("s3")),
+        )
+        .unwrap()
+        .unwrap();
+
+        // Two follow-ups: only the first bills.
+        db.append_with(&usage("s4-a", 1000, 500, 3000), false, Some(&settle("s4")))
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.append_with(&usage("s4-b", 1000, 500, 3000), false, Some(&settle("s4")))
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(
+            events(&db),
+            [
+                ("s1-stream".to_string(), 1000, 500, 3000),
+                ("s2-get".into(), 1000, 500, 3000),
+                ("s2-stream".into(), 0, 0, 0),
+                ("s3-left".into(), 10, 100, 450),
+                ("s3-get".into(), 990, 400, 2550),
+                ("s4-a".into(), 1000, 500, 3000),
+            ]
+        );
+        assert_eq!(db.verify(VerifyMode::Full).unwrap().event_count, 6);
+        assert_eq!(db.balances.get("alice"), Some(&12_000));
+        for id in ["s1", "s2", "s3", "s4"] {
+            let record = read_background(&db.conn, &db.key, id).unwrap().unwrap();
+            assert!(record.settled, "{id}");
+            assert_eq!(record.billed.cost_microdollars, 3000, "{id}");
+            assert_eq!(record.billed.output_tokens, 500, "{id}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An estimate above the final usage stands; a follow-up then bills only what the estimate
+    /// did not cover. A stream whose record is unknown is billed in full.
+    #[test]
+    fn background_estimates_are_topped_up_never_lowered() {
+        let mut db = LedgerDb::init(Connection::open_in_memory().unwrap(), key()).unwrap();
+        insert_background(&db.conn, &db.key, &background("e", now()), 100).unwrap();
+        db.append_with(
+            &usage("left", 2000, 10, 1545),
+            false,
+            Some(&stream("e", false)),
+        )
+        .unwrap()
+        .unwrap();
+        db.append_with(
+            &usage("get", 1000, 500, 3000),
+            false,
+            Some(&BackgroundWrite::Settle("e".into())),
+        )
+        .unwrap()
+        .unwrap();
+        db.append_with(
+            &usage("lost", 5, 6, 7),
+            false,
+            Some(&stream("unknown", true)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            events(&db),
+            [
+                ("left".to_string(), 2000, 10, 1545),
+                ("get".into(), 0, 490, 1455),
+                ("lost".into(), 5, 6, 7),
+            ]
+        );
     }
 
     fn billing(request_id: &str) -> AuditEntry {
@@ -1585,13 +1923,16 @@ mod recovery_tests {
         drop(db);
 
         let mut db = open();
+        let mut submitted = record;
+        submitted.billed.cost_microdollars = 7;
         assert_eq!(
             read_background(&db.conn, &db.key, "resp_1").unwrap(),
-            Some(record)
+            Some(submitted)
         );
         let settle = BackgroundWrite::Settle("resp_1".into());
+        // The final usage costs 20; the 7 billed at submission is not billed again.
         assert!(
-            db.append_with(&billing("final"), false, Some(&settle))
+            db.append_with(&usage("final", 0, 0, 20), false, Some(&settle))
                 .unwrap()
                 .is_some()
         );
@@ -1623,7 +1964,7 @@ mod recovery_tests {
                 .is_none()
         );
         assert_eq!(db.verify(VerifyMode::Full).unwrap().event_count, 2);
-        assert_eq!(db.balances.get("alice"), Some(&14));
+        assert_eq!(db.balances.get("alice"), Some(&20));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
