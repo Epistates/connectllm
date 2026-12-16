@@ -285,6 +285,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   response does the same). Before, the Responses dialect joined them with a newline and the
   streamed text glued them together. Empty reasoning deltas no longer produce an empty
   `reasoning_content` chunk on the Chat Completions dialect.
+- OpenAI annotations were dropped on decode, and so on replay: Responses `output_text`
+  annotations were kept only in `raw` (unary) or as `StreamEvent::Citation` events without the
+  annotation (streamed, and only `url_citation` and file citations), and Chat Completions
+  `message.annotations` and `delta.annotations` were ignored. They now become the text block's
+  `citations`, with the wire object kept as it came (`Citation::protocol` `open_responses` or
+  `openai_chat`), unary and streamed, for every annotation type. The Responses encoder sends
+  `open_responses` citations back as the `output_text` part's `annotations`; Chat takes no
+  annotations on input, so Chat citations are not sent back. A streamed response's
+  annotations no longer go to `raw.stream_events`. The gateway's Responses dialect renders
+  them (unary, and as `response.output_text.annotation.added`) and reads them back from a
+  client's `output_text` parts.
 - Gateway: an Anthropic or Gemini client served by an OpenAI Responses upstream sent the
   reasoning back with an empty summary, since its API holds only the joined text, so the
   upstream got a different reasoning item than it issued. The reasoning envelope now also
@@ -303,8 +314,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the whole citation and `StreamEvent::BlockExtra` the other fields of a streamed block, and
   `StreamAccumulator` folds both into the response, so a streamed Anthropic response no longer
   parks its citations in `raw.stream_events`. Only the protocol that issued a citation replays
-  it. A `citations` that is `null` or empty is kept as it came. OpenAI annotations and Gemini
-  grounding are still `StreamEvent::Citation` events only.
+  it. A `citations` that is `null` or empty is kept as it came. Gemini grounding is still
+  `StreamEvent::Citation` events only.
 - Gemini streams that send a thought signature on a later part with empty text, after text that
   already carries a signature or after a tool call, no longer move the signature to the part
   after it on replay. The part is kept as its own part, so the signature stays where Gemini put

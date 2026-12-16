@@ -1260,6 +1260,140 @@ fn stream_names_a_reasoning_item_before_its_summary() {
     );
 }
 
+fn text_citations(resp: &ChatResponse) -> Vec<connectllm_core::Citation> {
+    resp.message
+        .content
+        .iter()
+        .flat_map(|b| match b {
+            ContentBlock::Text { citations, .. } => citations.clone(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// Responses `output_text` annotations become the text block's citations, unary and
+/// streamed, whatever their type, and go back exactly as received. Other protocols' citations
+/// are not sent.
+#[test]
+fn responses_annotations_are_kept_and_replayed() {
+    let url = json!({"type": "url_citation", "start_index": 0, "end_index": 4,
+                     "url": "https://docs.rs", "title": "Docs"});
+    let file = json!({"type": "file_path", "file_id": "file_1", "index": 2});
+    let body = json!({"id": "resp_c", "model": "gpt-6.2-sol", "status": "completed",
+        "output": [{"type": "message", "id": "msg_c", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Rust docs.",
+                                 "annotations": [url, file]}]}],
+        "usage": {"input_tokens": 3, "output_tokens": 2}});
+    let unary = responses()
+        .parse_response(body.to_string().as_bytes(), None, 1, Vec::new())
+        .unwrap();
+
+    let delta = |d: &str| {
+        json!({"type": "response.output_text.delta", "output_index": 0,
+                                 "item_id": "msg_c", "content_index": 0, "delta": d})
+    };
+    let added = |i: u64, a: &Value| {
+        json!({"type": "response.output_text.annotation.added",
+        "output_index": 0, "item_id": "msg_c", "content_index": 0, "annotation_index": i,
+        "annotation": a})
+    };
+    let frames = [
+        json!({"type": "response.created", "response": {"id": "resp_c", "model": "gpt-6.2-sol"}}),
+        delta("Rust "),
+        delta("docs."),
+        added(0, &url),
+        added(1, &file),
+        json!({"type": "response.completed", "response": {"id": "resp_c", "status": "completed",
+               "usage": {"input_tokens": 3, "output_tokens": 2}}}),
+    ];
+    let mut dec =
+        OpenResponsesStreamDecoder::new("openai".into(), "gpt-6.2-sol".into(), None, Vec::new());
+    let mut events = dec.push_bytes(sse(&frames).as_bytes());
+    events.extend(dec.finish());
+    let (streamed, _) = accumulate(events);
+
+    for resp in [&unary, &streamed] {
+        let cited = text_citations(resp);
+        assert!(cited.iter().all(|c| c.protocol == "open_responses"));
+        let wire: Vec<Value> = cited
+            .iter()
+            .map(connectllm_core::Citation::to_wire)
+            .collect();
+        assert_eq!(wire, [url.clone(), file.clone()]);
+
+        let mut turn = resp.message.clone();
+        if let ContentBlock::Text { citations, .. } = &mut turn.content[0] {
+            citations.push(connectllm_core::Citation::new("anthropic", "char_location"));
+        }
+        let req = ChatRequest::new(
+            "gpt-6.2-sol",
+            vec![Message::user("Q"), turn, Message::user("Thanks")],
+        );
+        let (body, _) = responses()
+            .build_request_body(&strict("gpt-6.2-sol"), &req, false)
+            .unwrap();
+        let message = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["role"] == "assistant")
+            .unwrap()
+            .clone();
+        assert_eq!(message["content"][0]["annotations"], json!([url, file]));
+    }
+}
+
+/// Chat Completions `message.annotations` and streamed `delta.annotations` become the text
+/// block's citations. Chat takes no annotations on input, so none are sent back.
+#[test]
+fn chat_annotations_are_kept_but_not_sent_back() {
+    let annotation = json!({"type": "url_citation", "url_citation": {
+        "start_index": 0, "end_index": 4, "url": "https://docs.rs", "title": "Docs"}});
+    let body = json!({"id": "c", "model": "gpt-6.2-sol", "choices": [{"index": 0,
+        "finish_reason": "stop", "message": {"role": "assistant", "content": "Rust docs.",
+        "annotations": [annotation]}}], "usage": {"prompt_tokens": 3, "completion_tokens": 2}});
+    let unary = chat()
+        .parse_response(body.to_string().as_bytes(), None, 1, Vec::new())
+        .unwrap();
+
+    let frames = [
+        json!({"id": "c", "choices": [{"index": 0, "delta": {"content": "Rust docs."}}]}),
+        json!({"id": "c", "choices": [{"index": 0, "delta": {"annotations": [annotation]}}]}),
+        json!({"id": "c", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+    ];
+    let mut dec =
+        OpenAiChatStreamDecoder::new("openai".into(), "gpt-6.2-sol".into(), None, Vec::new());
+    let mut events = dec.push_bytes(format!("{}data: [DONE]\n\n", sse(&frames)).as_bytes());
+    events.extend(dec.finish());
+    let (streamed, seen) = accumulate(events);
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, StreamEvent::Citation { url: Some(u), .. }
+        if u == "https://docs.rs"))
+    );
+
+    for resp in [&unary, &streamed] {
+        let cited = text_citations(resp);
+        assert_eq!(cited.len(), 1);
+        assert_eq!(cited[0].protocol, "openai_chat");
+        assert_eq!(cited[0].to_wire(), annotation);
+        let req = ChatRequest::new(
+            "gpt-6.2-sol",
+            vec![
+                Message::user("Q"),
+                resp.message.clone(),
+                Message::user("Thanks"),
+            ],
+        );
+        let (body, _) = chat()
+            .build_request_body(&strict("gpt-6.2-sol"), &req, false)
+            .unwrap();
+        let assistant = &body["messages"][1];
+        assert_eq!(assistant["role"], "assistant");
+        assert!(assistant.get("annotations").is_none(), "{assistant}");
+    }
+}
+
 /// The `reasoning` input item the adapter replays for `resp`'s reasoning block.
 fn replayed_reasoning_item(resp: &ChatResponse) -> Value {
     let req = ChatRequest::new(

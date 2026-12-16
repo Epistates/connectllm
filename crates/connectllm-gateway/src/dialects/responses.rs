@@ -13,9 +13,9 @@ use super::{
 };
 use crate::error::GatewayError;
 use connectllm_core::{
-    BuiltinTool, ChatRequest, ChatResponse, ContentBlock, FinishReason, McpServerConfig, Message,
-    OpaqueToken, ReasoningBlock, ReasoningConfig, Role, StreamEvent, TokenLogProb, ToolChoice,
-    ToolDefinition, Usage, Verbosity,
+    BuiltinTool, ChatRequest, ChatResponse, Citation, ContentBlock, FinishReason, McpServerConfig,
+    Message, OpaqueToken, ReasoningBlock, ReasoningConfig, Role, StreamEvent, TokenLogProb,
+    ToolChoice, ToolDefinition, Usage, Verbosity,
 };
 use serde_json::{Value, json};
 
@@ -470,8 +470,8 @@ fn item_id(prefix: &str, response_id: &str, index: usize) -> String {
     format!("{prefix}_{base}_{index}")
 }
 
-fn text_part(text: &str, logprobs: &[Value]) -> Value {
-    json!({"type": "output_text", "text": text, "annotations": [], "logprobs": logprobs})
+fn text_part(text: &str, logprobs: &[Value], annotations: &[Value]) -> Value {
+    json!({"type": "output_text", "text": text, "annotations": annotations, "logprobs": logprobs})
 }
 
 fn message_item(id: &str, status: &str, parts: Vec<Value>) -> Value {
@@ -610,12 +610,21 @@ pub(super) fn render_open_responses(resp: &ChatResponse) -> Value {
     let logprobs: Vec<Value> = resp.logprobs.iter().map(logprob_json).collect();
     let mut logprobs = Some(logprobs);
     for block in &resp.message.content {
-        if let ContentBlock::Text { text, .. } = block {
+        if let ContentBlock::Text {
+            text, citations, ..
+        } = block
+        {
             let (_, parts) = message.get_or_insert_with(|| {
                 output.push(Value::Null);
                 (output.len() - 1, Vec::new())
             });
-            parts.push(text_part(text, &logprobs.take().unwrap_or_default()));
+            // A Responses upstream's annotations, as it sent them; other citations are dropped.
+            let annotations = Citation::list_to_wire(PROTOCOL, citations);
+            parts.push(text_part(
+                text,
+                &logprobs.take().unwrap_or_default(),
+                &annotations,
+            ));
             continue;
         }
         flush(&mut output, &mut message);
@@ -677,8 +686,22 @@ struct OpenMessage {
     index: usize,
     id: String,
     block: usize,
-    /// Text and logprobs of each part; the last part is the one receiving deltas.
-    parts: Vec<(String, Vec<Value>)>,
+    /// The content parts; the last part is the one receiving deltas.
+    parts: Vec<OpenPart>,
+}
+
+/// One `output_text` part as it streams.
+#[derive(Default)]
+struct OpenPart {
+    text: String,
+    logprobs: Vec<Value>,
+    annotations: Vec<Value>,
+}
+
+impl OpenPart {
+    fn json(&self) -> Value {
+        text_part(&self.text, &self.logprobs, &self.annotations)
+    }
 }
 
 struct OpenReasoning {
@@ -913,6 +936,11 @@ impl ResponsesSse {
                 self.events
                     .push(&mut out, json!({"type": event, "response": response}));
             }
+            StreamEvent::Citation {
+                block_index,
+                citation: Some(citation),
+                ..
+            } => self.annotation(*block_index, citation, &mut out),
             _ => {}
         }
         Some(out)
@@ -1030,13 +1058,13 @@ impl ResponsesSse {
                 // A new text block continues the message as its next content part.
                 Self::finish_part(&mut self.events, m, out);
                 m.block = block;
-                m.parts.push((String::new(), Vec::new()));
+                m.parts.push(OpenPart::default());
                 let event = json!({
                     "type": "response.content_part.added",
                     "item_id": m.id,
                     "output_index": m.index,
                     "content_index": m.parts.len() - 1,
-                    "part": text_part("", &[]),
+                    "part": text_part("", &[], &[]),
                 });
                 self.events.push(out, event);
             }
@@ -1056,14 +1084,14 @@ impl ResponsesSse {
                         "item_id": id,
                         "output_index": index,
                         "content_index": 0,
-                        "part": text_part("", &[]),
+                        "part": text_part("", &[], &[]),
                     }),
                 );
                 self.message = Some(OpenMessage {
                     index,
                     id,
                     block,
-                    parts: vec![(String::new(), Vec::new())],
+                    parts: vec![OpenPart::default()],
                 });
             }
         }
@@ -1071,10 +1099,10 @@ impl ResponsesSse {
             return;
         };
         let content_index = m.parts.len() - 1;
-        let (buf, logprobs) = &mut m.parts[content_index];
-        buf.push_str(text);
+        let part = &mut m.parts[content_index];
+        part.text.push_str(text);
         let delta_logprobs: Vec<Value> = logprob.map(logprob_json).into_iter().collect();
-        logprobs.extend(delta_logprobs.iter().cloned());
+        part.logprobs.extend(delta_logprobs.iter().cloned());
         let event = json!({
             "type": "response.output_text.delta",
             "item_id": m.id,
@@ -1086,10 +1114,34 @@ impl ResponsesSse {
         self.events.push(out, event);
     }
 
+    /// Adds a Responses upstream's annotation to the text part streaming engine block `block`.
+    /// Other protocols' citations, and one for a block that is not streaming, are dropped.
+    fn annotation(&mut self, block: usize, citation: &Citation, out: &mut Vec<String>) {
+        if citation.protocol != PROTOCOL {
+            return;
+        }
+        let Some(m) = self.message.as_mut().filter(|m| m.block == block) else {
+            return;
+        };
+        let content_index = m.parts.len() - 1;
+        let part = &mut m.parts[content_index];
+        let annotation = citation.to_wire();
+        part.annotations.push(annotation.clone());
+        let event = json!({
+            "type": "response.output_text.annotation.added",
+            "item_id": m.id,
+            "output_index": m.index,
+            "content_index": content_index,
+            "annotation_index": part.annotations.len() - 1,
+            "annotation": annotation,
+        });
+        self.events.push(out, event);
+    }
+
     /// `output_text.done` and `content_part.done` for the message's last part.
     fn finish_part(events: &mut Events, m: &OpenMessage, out: &mut Vec<String>) {
         let content_index = m.parts.len() - 1;
-        let (text, logprobs) = &m.parts[content_index];
+        let part = &m.parts[content_index];
         events.push(
             out,
             json!({
@@ -1097,8 +1149,8 @@ impl ResponsesSse {
                 "item_id": m.id,
                 "output_index": m.index,
                 "content_index": content_index,
-                "text": text,
-                "logprobs": logprobs,
+                "text": part.text,
+                "logprobs": part.logprobs,
             }),
         );
         events.push(
@@ -1108,7 +1160,7 @@ impl ResponsesSse {
                 "item_id": m.id,
                 "output_index": m.index,
                 "content_index": content_index,
-                "part": text_part(text, logprobs),
+                "part": part.json(),
             }),
         );
     }
@@ -1118,11 +1170,7 @@ impl ResponsesSse {
             return;
         };
         Self::finish_part(&mut self.events, &m, out);
-        let parts = m
-            .parts
-            .iter()
-            .map(|(text, logprobs)| text_part(text, logprobs))
-            .collect();
+        let parts = m.parts.iter().map(OpenPart::json).collect();
         let item = message_item(&m.id, status, parts);
         self.output[m.index] = item.clone();
         self.events.push(

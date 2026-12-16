@@ -8,7 +8,9 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use connectllm_core::{CacheControl, ContentBlock, MediaKind, MediaSource, ToolResultContent};
+use connectllm_core::{
+    CacheControl, Citation, ContentBlock, MediaKind, MediaSource, ToolResultContent,
+};
 use serde_json::Value;
 
 /// Standard base64, rejecting anything else (including embedded whitespace) instead of
@@ -152,8 +154,16 @@ fn file_part(file: &Value, what: &str) -> Result<ContentBlock, String> {
 pub(super) fn openai_part(part: &Value) -> Result<ContentBlock, String> {
     let ty = part.get("type").and_then(Value::as_str).unwrap_or_default();
     let mut block = match ty {
-        "text" | "input_text" | "output_text" => {
-            ContentBlock::text(required_str(part, "text", ty)?)
+        "text" | "input_text" => ContentBlock::text(required_str(part, "text", ty)?),
+        "output_text" => {
+            // The annotations a Responses upstream returned go back to it as they were.
+            let mut block = ContentBlock::text(required_str(part, "text", ty)?);
+            if let (ContentBlock::Text { citations, .. }, Some(annotations)) =
+                (&mut block, part.get("annotations"))
+            {
+                *citations = Citation::list_from_wire("open_responses", annotations);
+            }
+            block
         }
         "refusal" => ContentBlock::text(required_str(part, "refusal", ty)?),
         "image_url" => {

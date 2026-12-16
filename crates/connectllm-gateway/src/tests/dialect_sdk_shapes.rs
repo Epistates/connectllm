@@ -245,6 +245,14 @@ fn accumulate_responses(frames: &[String]) -> Value {
                 );
                 part["text"] = json!(text);
             }
+            "response.output_text.annotation.added" => {
+                let item = &mut snapshot["output"][oi];
+                assert_eq!(ev["item_id"], item["id"]);
+                let part = &mut item["content"][ev["content_index"].as_u64().unwrap() as usize];
+                let annotations = part["annotations"].as_array_mut().unwrap();
+                assert_eq!(ev["annotation_index"], annotations.len());
+                annotations.push(ev["annotation"].clone());
+            }
             "response.output_text.done" => {
                 let part = &snapshot["output"][oi]["content"]
                     [ev["content_index"].as_u64().unwrap() as usize];
@@ -921,6 +929,69 @@ fn reasoning_summary_parts_stay_separate() {
             }
         }
     }
+}
+
+/// A Responses upstream's annotations reach a Responses client in the unary response and as
+/// `annotation.added` events, and come back as the same citations when the client replays the
+/// message. Another protocol's citations are not rendered.
+#[test]
+fn responses_annotations_render_and_come_back() {
+    let url = json!({"type": "url_citation", "start_index": 0, "end_index": 4,
+                     "url": "https://docs.rs", "title": "Docs"});
+    let file = json!({"type": "file_path", "file_id": "file_1", "index": 2});
+    let cite = |wire: &Value, protocol: &str| StreamEvent::Citation {
+        block_index: 0,
+        title: None,
+        url: None,
+        span: None,
+        citation: connectllm_core::Citation::from_wire(protocol, wire),
+    };
+    let mut meta = ResponseMeta::default();
+    meta.resolved_model = MODEL.into();
+    meta.provider_response_id = Some(response_id(IngressDialect::OpenResponses).into());
+    let events = vec![
+        StreamEvent::MessageStart {
+            endpoint: "upstream".into(),
+            model: MODEL.into(),
+            provider_request_id: None,
+        },
+        text(0, "Rust docs."),
+        cite(&url, "open_responses"),
+        cite(&file, "open_responses"),
+        cite(
+            &json!({"type": "char_location", "cited_text": "x"}),
+            "anthropic",
+        ),
+        StreamEvent::MessageEnd {
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+            meta,
+        },
+    ];
+    let (mut unary, frames) = render_both(IngressDialect::OpenResponses, &events);
+    let mut streamed = accumulate_responses(&frames);
+    unary["created_at"] = json!(0);
+    streamed["created_at"] = json!(0);
+    assert_eq!(
+        unary["output"][0]["content"][0]["annotations"],
+        json!([url, file])
+    );
+    assert_eq!(streamed, unary);
+
+    let back = crate::dialects::open_responses_value(&json!({"model": MODEL, "input": [
+        {"role": "user", "content": "docs?"},
+        unary["output"][0].clone(),
+        {"role": "user", "content": "thanks"},
+    ]}))
+    .unwrap();
+    let connectllm_core::ContentBlock::Text { citations, .. } =
+        &back.request.messages[1].content[0]
+    else {
+        panic!("text");
+    };
+    let wire: Vec<Value> = citations.iter().map(|c| c.to_wire()).collect();
+    assert_eq!(wire, [url, file]);
+    assert!(citations.iter().all(|c| c.protocol == "open_responses"));
 }
 
 /// The reasoning a provider's adapter streams, as `(label, events)`: each upstream that issues

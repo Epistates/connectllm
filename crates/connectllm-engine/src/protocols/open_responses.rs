@@ -10,12 +10,12 @@ use crate::transport::{HttpTransport, RawHttpEndpoint, extract_request_id, forwa
 use connectllm_core::{
     AuthSigner, BackgroundEvent, BackgroundModel, BackgroundResponse, BackgroundState,
     BackgroundStream, BoxFuture, BoxStream, BuiltinTool, CacheControl, CallContext,
-    CapabilityLevel, ChatModel, ChatRequest, ChatResponse, CompletionWindow, ContentBlock,
-    DiscoveredModel, ErrorProvenance, FinishReason, LlmError, McpServerConfig, MediaKind,
-    MediaSource, Message, ModelCapabilities, ModelDiscovery, OpaqueToken, ReasoningBlock,
-    ReasoningEffort, ResponseMeta, Role, StreamEvent, TokenCountInput, TokenCountModel,
-    TokenCountRequest, TokenCountResponse, TokenLogProb, ToolChoice, ToolResultContent, Usage,
-    WireProtocol,
+    CapabilityLevel, ChatModel, ChatRequest, ChatResponse, Citation, CompletionWindow,
+    ContentBlock, DiscoveredModel, ErrorProvenance, FinishReason, LlmError, McpServerConfig,
+    MediaKind, MediaSource, Message, ModelCapabilities, ModelDiscovery, OpaqueToken,
+    ReasoningBlock, ReasoningEffort, ResponseMeta, Role, StreamEvent, TokenCountInput,
+    TokenCountModel, TokenCountRequest, TokenCountResponse, TokenLogProb, ToolChoice,
+    ToolResultContent, Usage, WireProtocol,
 };
 use futures_util::StreamExt;
 use http::Method;
@@ -23,6 +23,9 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// The protocol name of this API's reasoning tokens and citations.
+const PROTOCOL: &str = "open_responses";
 
 /// Adapter for the OpenAI Responses API (`POST /responses`).
 ///
@@ -254,12 +257,20 @@ impl OpenResponsesAdapter {
                     ContentBlock::Text {
                         text,
                         cache_control,
+                        citations,
                         ..
                     } => {
                         // Assistant `output_text` parts take no breakpoint; the implicit one
                         // still caches the prefix.
                         if msg.role == Role::Assistant {
-                            msg_parts.push(json!({ "type": "output_text", "text": text }));
+                            let mut part = json!({ "type": "output_text", "text": text });
+                            // The annotations go back as OpenAI returned them; other
+                            // protocols' citations are dropped.
+                            let cited = Citation::list_to_wire(PROTOCOL, citations);
+                            if !cited.is_empty() {
+                                part["annotations"] = Value::Array(cited);
+                            }
+                            msg_parts.push(part);
                         } else {
                             let mut part = json!({ "type": "input_text", "text": text });
                             if let Some(bp) = breakpoint_of(cache_control) {
@@ -827,7 +838,13 @@ impl OpenResponsesAdapter {
                                 continue;
                             }
                             if let Some(text) = part.get("text").and_then(Value::as_str) {
-                                blocks.push(ContentBlock::text(text));
+                                let mut block = ContentBlock::text(text);
+                                if let (ContentBlock::Text { citations, .. }, Some(annotations)) =
+                                    (&mut block, part.get("annotations"))
+                                {
+                                    *citations = Citation::list_from_wire(PROTOCOL, annotations);
+                                }
+                                blocks.push(block);
                             }
                             if let Some(lps) = part.get("logprobs").and_then(Value::as_array) {
                                 logprobs.extend(lps.iter().filter_map(parse_logprob_entry));
@@ -1410,10 +1427,11 @@ fn output_index_key(val: &Value) -> Option<String> {
         .map(|oi| format!("idx:{oi}"))
 }
 
-/// The [`StreamEvent::Citation`] for an `output_text` annotation: a `url_citation` with its
-/// URL, title and character span, or a file citation titled with its filename. Other kinds
-/// stay only in the raw stream.
+/// The [`StreamEvent::Citation`] for an `output_text` annotation, carrying the whole
+/// annotation for the text block's citations. A `url_citation` also names its URL, title and
+/// character span, and a file citation is titled with its filename.
 fn citation_event(block_index: usize, annotation: &Value) -> Option<StreamEvent> {
+    let citation = Citation::from_wire(PROTOCOL, annotation)?;
     let str_field = |key: &str| {
         annotation
             .get(key)
@@ -1426,7 +1444,11 @@ fn citation_event(block_index: usize, annotation: &Value) -> Option<StreamEvent>
             .and_then(Value::as_u64)
             .and_then(|i| usize::try_from(i).ok())
     };
-    let (title, url, span) = match annotation.get("type").and_then(Value::as_str)? {
+    let (title, url, span) = match annotation
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+    {
         "url_citation" => (
             str_field("title"),
             str_field("url"),
@@ -1437,14 +1459,14 @@ fn citation_event(block_index: usize, annotation: &Value) -> Option<StreamEvent>
             None,
             index("start_index").zip(index("end_index")),
         ),
-        _ => return None,
+        _ => (None, None, None),
     };
     Some(StreamEvent::Citation {
         block_index,
         title,
         url,
         span,
-        citation: None,
+        citation: Some(citation),
     })
 }
 

@@ -7,7 +7,7 @@ use crate::schema::{SchemaPlan, preflight_response_format};
 use crate::transport::{HttpTransport, RawHttpEndpoint, extract_request_id, forward_raw_transport};
 use connectllm_core::{
     AuthSigner, BoxFuture, BoxStream, CallContext, CapabilityLevel, ChatModel, ChatRequest,
-    ChatResponse, ContentBlock, DiscoveredModel, EmbeddingModel, EmbeddingRequest,
+    ChatResponse, Citation, ContentBlock, DiscoveredModel, EmbeddingModel, EmbeddingRequest,
     EmbeddingResponse, ErrorProvenance, FinishReason, LlmError, MediaKind, MediaSource, Message,
     ModelCapabilities, ModelDiscovery, RawHttpRequest, ReasoningBlock, ResponseMeta, Role,
     StreamEvent, ToolChoice, ToolResultContent, Usage, WireProtocol,
@@ -18,6 +18,35 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// The protocol name of Chat Completions citations (`message.annotations`).
+const CITATION_PROTOCOL: &str = "openai_chat";
+
+/// The [`StreamEvent::Citation`] for a streamed `delta.annotations` entry, with the URL and
+/// title of a `url_citation` and the whole annotation for the text block's citations.
+fn citation_event(block_index: usize, annotation: &Value) -> Option<StreamEvent> {
+    let citation = Citation::from_wire(CITATION_PROTOCOL, annotation)?;
+    let detail = annotation.get("url_citation");
+    let field = |key: &str| {
+        detail
+            .and_then(|d| d.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let index = |key: &str| {
+        detail
+            .and_then(|d| d.get(key))
+            .and_then(Value::as_u64)
+            .and_then(|i| usize::try_from(i).ok())
+    };
+    Some(StreamEvent::Citation {
+        block_index,
+        title: field("title"),
+        url: field("url"),
+        span: index("start_index").zip(index("end_index")),
+        citation: Some(citation),
+    })
+}
 
 /// Adapter for the OpenAI Chat Completions API (`POST /chat/completions`) and the many servers
 /// that speak it.
@@ -670,7 +699,14 @@ impl OpenAiChatAdapter {
         if let Some(text) = msg.get("content").and_then(Value::as_str)
             && !text.is_empty()
         {
-            blocks.push(ContentBlock::text(text));
+            let mut block = ContentBlock::text(text);
+            // Web search annotations, as the API sent them. Chat takes none back on input.
+            if let (ContentBlock::Text { citations, .. }, Some(annotations)) =
+                (&mut block, msg.get("annotations"))
+            {
+                *citations = Citation::list_from_wire(CITATION_PROTOCOL, annotations);
+            }
+            blocks.push(block);
         }
         let refusal = msg
             .get("refusal")
@@ -1512,6 +1548,15 @@ impl OpenAiChatStreamDecoder {
                         text: String::new(),
                         logprob: Some(lp),
                     }));
+                }
+            }
+
+            if let Some(annotations) = delta.get("annotations").and_then(Value::as_array) {
+                let idx = self.text_block_index();
+                for annotation in annotations {
+                    if let Some(event) = citation_event(idx, annotation) {
+                        out.push(Ok(event));
+                    }
                 }
             }
 
