@@ -100,6 +100,13 @@ pub struct ModelCapabilities {
     /// Whether the model runs on a local runtime (Ollama, LM Studio, llama.cpp, vLLM) rather
     /// than a cloud API.
     pub local: bool,
+    /// Whether the model signs each thinking block with a fingerprint of what came before it
+    /// (Anthropic preserved thinking). A block fails the prefix check if the system prompt,
+    /// the tools or an earlier message changed after the model produced it, which can fail the
+    /// request; keep the conversation append-only and see
+    /// [`PrefixMismatchBehavior`](crate::PrefixMismatchBehavior).
+    #[serde(default)]
+    pub preserved_thinking: bool,
 }
 
 impl ModelCapabilities {
@@ -205,6 +212,13 @@ impl ModelCapabilities {
     #[must_use]
     pub fn with_local(mut self, local: bool) -> Self {
         self.local = local;
+        self
+    }
+
+    /// Sets [`preserved_thinking`](Self::preserved_thinking).
+    #[must_use]
+    pub fn with_preserved_thinking(mut self, preserved_thinking: bool) -> Self {
+        self.preserved_thinking = preserved_thinking;
         self
     }
 }

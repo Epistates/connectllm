@@ -240,6 +240,27 @@ pub enum LlmError {
         /// Where the error came from.
         provenance: Box<ErrorProvenance>,
     },
+    /// A thinking block in the request failed Anthropic's prefix check: something before it
+    /// (the system prompt, the tools or an earlier message) changed after the model produced
+    /// it, so the block is "bound to a different conversation". A 400 from the provider.
+    ///
+    /// Retrying the same request fails again. The conversation can carry on by sending the
+    /// request with [`PrefixMismatchBehavior::DropBlock`](crate::PrefixMismatchBehavior), at
+    /// the cost of the dropped reasoning; ConnectLLM does not do that by itself. The durable
+    /// fix is a conversation that only grows. Halts the pipeline, like
+    /// [`InvalidRequest`](Self::InvalidRequest).
+    #[error("thinking block bound to a different conversation: {message}")]
+    ThinkingBindingMismatch {
+        /// What the provider said.
+        message: String,
+        /// Where the first invalid block is, as the provider counted it (for example
+        /// `messages.1.content.0`), when its message names one. Its numbering can be lower than
+        /// your array's when the history holds system messages or consecutive turns of one
+        /// role.
+        path: Option<String>,
+        /// Where the error came from.
+        provenance: Box<ErrorProvenance>,
+    },
     /// The call's [`CancellationToken`](crate::CancellationToken) fired.
     #[error("request cancelled")]
     Cancelled,
@@ -319,6 +340,7 @@ impl LlmError {
             }
             Self::QuotaExceeded { .. }
             | Self::InvalidRequest { .. }
+            | Self::ThinkingBindingMismatch { .. }
             | Self::UnsupportedCapability { .. } => ErrorDisposition::HaltPipeline,
             Self::Cancelled => ErrorDisposition::Cancelled,
         }
@@ -334,6 +356,7 @@ impl LlmError {
             | Self::AuthExpired { provenance, .. }
             | Self::Transient { provenance, .. }
             | Self::InvalidRequest { provenance, .. }
+            | Self::ThinkingBindingMismatch { provenance, .. }
             | Self::LocalResourceExhausted { provenance, .. } => Some(provenance),
             Self::Cancelled | Self::UnsupportedCapability { .. } => None,
         }
@@ -349,6 +372,7 @@ impl LlmError {
             | Self::AuthExpired { provenance, .. }
             | Self::Transient { provenance, .. }
             | Self::InvalidRequest { provenance, .. }
+            | Self::ThinkingBindingMismatch { provenance, .. }
             | Self::LocalResourceExhausted { provenance, .. } => Some(provenance),
             Self::Cancelled | Self::UnsupportedCapability { .. } => None,
         }

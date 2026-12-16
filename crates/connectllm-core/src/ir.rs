@@ -363,6 +363,29 @@ impl ContentBlock {
     }
 }
 
+/// How long an in-place system message (see [`Message::clear_at`]) stays in the prompt.
+/// Serialized in snake_case.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ClearAt {
+    /// For the rest of the conversation.
+    #[default]
+    Never,
+    /// Until the next user message, which clears it: a reminder for one turn. Text only.
+    NextUserMessage,
+}
+
+impl ClearAt {
+    /// The wire name: `never` or `next_user_message`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::NextUserMessage => "next_user_message",
+        }
+    }
+}
+
 /// One turn of a conversation: a role and its ordered content blocks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -379,6 +402,19 @@ pub struct Message {
     /// engine's PII policy scans it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, Value>,
+    /// Marks a [`Role::System`] message as a mid-conversation system message: operator
+    /// instructions sent where they are in the conversation, instead of with the rest of the
+    /// system prompt. `None` is an ordinary system message.
+    ///
+    /// Anthropic Messages sends it as a `role: "system"` entry in `messages`, so a change of
+    /// instructions only adds to the conversation and the thinking already in it stays valid
+    /// (see [`ModelCapabilities::preserved_thinking`](crate::ModelCapabilities::preserved_thinking)).
+    /// [`ClearAt::NextUserMessage`] needs a beta, which the adapter adds. Place it right after a
+    /// user turn; the provider rejects other positions. Models that don't accept it (see
+    /// [`DegradationPolicy`](crate::DegradationPolicy)), Bedrock Converse and every other
+    /// protocol treat it as an ordinary system message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_at: Option<ClearAt>,
 }
 
 impl Message {
@@ -389,12 +425,25 @@ impl Message {
             content,
             name: None,
             metadata: BTreeMap::new(),
+            clear_at: None,
         }
     }
 
     /// A [`Role::System`] message holding `text`.
     pub fn system(text: impl Into<String>) -> Self {
         Self::new(Role::System, vec![ContentBlock::text(text)])
+    }
+
+    /// A mid-conversation [`Role::System`] message holding `text`, which stays for the rest of
+    /// the conversation. See [`clear_at`](Self::clear_at).
+    pub fn system_in_place(text: impl Into<String>) -> Self {
+        Self::system(text).with_clear_at(ClearAt::Never)
+    }
+
+    /// A mid-conversation [`Role::System`] message holding `text` that the next user message
+    /// clears: a reminder for one turn. See [`clear_at`](Self::clear_at).
+    pub fn system_reminder(text: impl Into<String>) -> Self {
+        Self::system(text).with_clear_at(ClearAt::NextUserMessage)
     }
 
     /// A [`Role::Developer`] message holding `text`.
@@ -449,6 +498,13 @@ impl Message {
                 | ContentBlock::Opaque { .. } => {}
             }
         }
+        self
+    }
+
+    /// Sets [`clear_at`](Self::clear_at).
+    #[must_use]
+    pub fn with_clear_at(mut self, clear_at: ClearAt) -> Self {
+        self.clear_at = Some(clear_at);
         self
     }
 

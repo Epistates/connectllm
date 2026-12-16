@@ -978,6 +978,120 @@ pub struct ResponseMeta {
     /// `context_management.applied_edits`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied_context_edits: Vec<AppliedContextEdit>,
+    /// The thinking blocks of the request that the provider dropped, or let through although
+    /// they failed the prefix check (Anthropic `input_transformations`). Log them to find what
+    /// your code changed; see [`PrefixMismatchBehavior`](crate::PrefixMismatchBehavior). On a
+    /// stream it is set on the final [`StreamEvent::MessageEnd`](crate::StreamEvent::MessageEnd).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_transformations: Vec<InputTransformation>,
+}
+
+/// One change the provider made to the input of a request, or an input it let through
+/// although it should not have worked. See [`ResponseMeta::input_transformations`].
+///
+/// Serialized as the provider's own JSON object, with a `type` and, for the entries below, a
+/// `path` and a `reason`. An entry of a type this version does not know is kept as it came, in
+/// [`Other`](Self::Other); ignore one you don't recognize.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InputTransformation {
+    /// A thinking block was dropped before the model read it (`thinking_dropped`).
+    ThinkingDropped {
+        /// Where the block was in the request you sent, such as `messages.1.content.0`.
+        path: String,
+        /// Why: `prefix_binding_mismatch` (something before it changed; yours to fix),
+        /// `model_binding_mismatch` (this model can't read the model's block that made it) or
+        /// `organization_binding_mismatch` (another account made it). The last two are not
+        /// yours to fix.
+        reason: String,
+    },
+    /// A thinking block failed the prefix check but the model read it unchanged, and it is
+    /// billed (`thinking_mismatch_allowed`). Only where
+    /// [`ReasoningConfig::prefix_mismatch_behavior`](crate::ReasoningConfig::prefix_mismatch_behavior)
+    /// is unset, on some models. Yours to fix.
+    ThinkingMismatchAllowed {
+        /// Where the block was in the request you sent.
+        path: String,
+        /// Why, as in [`ThinkingDropped`](Self::ThinkingDropped).
+        reason: String,
+    },
+    /// An entry of another type, verbatim.
+    Other(Value),
+}
+
+impl InputTransformation {
+    /// The entry for a provider JSON object.
+    pub fn from_value(value: Value) -> Self {
+        let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+        match (value.get("type").and_then(Value::as_str), text("path")) {
+            (Some("thinking_dropped"), Some(path)) => Self::ThinkingDropped {
+                path,
+                reason: text("reason").unwrap_or_default(),
+            },
+            (Some("thinking_mismatch_allowed"), Some(path)) => Self::ThinkingMismatchAllowed {
+                path,
+                reason: text("reason").unwrap_or_default(),
+            },
+            _ => Self::Other(value),
+        }
+    }
+
+    /// The provider's JSON object for the entry.
+    pub fn to_value(&self) -> Value {
+        match self {
+            Self::ThinkingDropped { path, reason } => {
+                serde_json::json!({"type": "thinking_dropped", "path": path, "reason": reason})
+            }
+            Self::ThinkingMismatchAllowed { path, reason } => serde_json::json!({
+                "type": "thinking_mismatch_allowed", "path": path, "reason": reason
+            }),
+            Self::Other(value) => value.clone(),
+        }
+    }
+
+    /// Whether the entry says the prefix check failed (`prefix_binding_mismatch`), which is
+    /// the case your code can fix by keeping the conversation append-only.
+    pub fn is_prefix_mismatch(&self) -> bool {
+        matches!(
+            self,
+            Self::ThinkingDropped { reason, .. } | Self::ThinkingMismatchAllowed { reason, .. }
+                if reason == "prefix_binding_mismatch"
+        )
+    }
+
+    /// The path of the block, when the entry has one.
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::ThinkingDropped { path, .. } | Self::ThinkingMismatchAllowed { path, .. } => {
+                Some(path)
+            }
+            Self::Other(value) => value.get("path").and_then(Value::as_str),
+        }
+    }
+
+    /// The entries of a provider `input_transformations` array, in order; empty for anything
+    /// that is not an array.
+    pub fn list_from_value(value: Option<&Value>) -> Vec<Self> {
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .map(Self::from_value)
+            .collect()
+    }
+}
+
+impl Serialize for InputTransformation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_value().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InputTransformation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Value::deserialize(deserializer).map(Self::from_value)
+    }
 }
 
 /// One context edit a provider applied to a request. See

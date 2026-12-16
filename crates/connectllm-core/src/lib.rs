@@ -106,6 +106,72 @@ mod tests {
     }
 
     #[test]
+    fn preserved_thinking_types_round_trip_through_json() {
+        let config = ReasoningConfig::default()
+            .with_prefix_mismatch_behavior(PrefixMismatchBehavior::DropBlock);
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"prefix_mismatch_behavior": "drop_block"})
+        );
+        assert_eq!(
+            serde_json::from_value::<ReasoningConfig>(json).unwrap(),
+            config
+        );
+        // Configs saved before the setting existed still parse.
+        let old = serde_json::from_value::<ReasoningConfig>(serde_json::json!({"effort": "low"}));
+        assert_eq!(old.unwrap().prefix_mismatch_behavior, None);
+
+        let msg = Message::system_reminder("short");
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["clear_at"], "next_user_message");
+        assert_eq!(serde_json::from_value::<Message>(json).unwrap(), msg);
+        assert!(
+            serde_json::to_value(Message::system("x"))
+                .unwrap()
+                .get("clear_at")
+                .is_none()
+        );
+        assert_eq!(Message::system_in_place("x").clear_at, Some(ClearAt::Never));
+
+        let entries = serde_json::json!([
+            {"type": "thinking_dropped", "path": "messages.1.content.0",
+             "reason": "prefix_binding_mismatch"},
+            {"type": "thinking_mismatch_allowed", "path": "messages.3.content.0",
+             "reason": "prefix_binding_mismatch"},
+            {"type": "a_newer_type", "path": "messages.5", "extra": [1]},
+            {"type": "thinking_dropped"}
+        ]);
+        let parsed: Vec<InputTransformation> = serde_json::from_value(entries.clone()).unwrap();
+        assert!(matches!(
+            parsed[0],
+            InputTransformation::ThinkingDropped { .. }
+        ));
+        assert!(matches!(
+            parsed[1],
+            InputTransformation::ThinkingMismatchAllowed { .. }
+        ));
+        // A type this version doesn't know, or an entry with no path, stays as it came.
+        assert!(matches!(parsed[2], InputTransformation::Other(_)));
+        assert!(matches!(parsed[3], InputTransformation::Other(_)));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), entries);
+
+        // Capabilities serialized before the flag existed still parse, with it off.
+        let mut old = serde_json::to_value(ModelCapabilities::default()).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("preserved_thinking")
+            .unwrap();
+        let caps: ModelCapabilities = serde_json::from_value(old).unwrap();
+        assert!(!caps.preserved_thinking);
+        assert!(
+            ModelCapabilities::default()
+                .with_preserved_thinking(true)
+                .preserved_thinking
+        );
+    }
+
+    #[test]
     fn reasoning_effort_wire_names_match_serde() {
         for effort in [
             ReasoningEffort::None,

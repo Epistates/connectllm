@@ -122,6 +122,37 @@ impl std::str::FromStr for ReasoningEffort {
     }
 }
 
+/// What Anthropic does with a thinking block that fails the prefix check: something before it
+/// (the system prompt, the tools or an earlier message) changed after the model produced it.
+/// Serialized in snake_case.
+///
+/// Only models with preserved thinking run the check (see
+/// [`ModelCapabilities::preserved_thinking`](crate::ModelCapabilities::preserved_thinking)).
+/// Without this setting, what happens depends on the model: a 400 error, which surfaces as
+/// [`LlmError::ThinkingBindingMismatch`](crate::LlmError::ThinkingBindingMismatch), or no error
+/// and the block reaches the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PrefixMismatchBehavior {
+    /// Reject the request, naming the first invalid block.
+    Error,
+    /// Drop the invalid blocks and answer without them. Dropped reasoning costs output tokens
+    /// and the prompt cache from the first dropped block on; the response lists the blocks in
+    /// [`ResponseMeta::input_transformations`](crate::ResponseMeta::input_transformations).
+    DropBlock,
+}
+
+impl PrefixMismatchBehavior {
+    /// The wire name: `error` or `drop_block`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::DropBlock => "drop_block",
+        }
+    }
+}
+
 /// Reasoning ("thinking") controls for a chat request. `None` fields keep the provider's
 /// default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +170,13 @@ pub struct ReasoningConfig {
     /// Responses `false` turns off reasoning summaries, which are on by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_thoughts: Option<bool>,
+    /// What Anthropic does with a thinking block that fails the prefix check (`thinking.
+    /// block_binding.prefix_mismatch_behavior`). `None` leaves it to the model. Anthropic
+    /// Messages and Bedrock Converse send it with the beta it needs; it needs thinking on, and
+    /// a request that turns thinking off with it set fails before it is sent. Other providers
+    /// ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_mismatch_behavior: Option<PrefixMismatchBehavior>,
 }
 
 impl ReasoningConfig {
@@ -160,6 +198,13 @@ impl ReasoningConfig {
     #[must_use]
     pub fn with_include_thoughts(mut self, include_thoughts: bool) -> Self {
         self.include_thoughts = Some(include_thoughts);
+        self
+    }
+
+    /// Sets [`prefix_mismatch_behavior`](Self::prefix_mismatch_behavior).
+    #[must_use]
+    pub fn with_prefix_mismatch_behavior(mut self, behavior: PrefixMismatchBehavior) -> Self {
+        self.prefix_mismatch_behavior = Some(behavior);
         self
     }
 }
