@@ -94,6 +94,7 @@ pub(crate) fn record(
         billed: Billed::default(),
         settled,
         created_ms: now_ms(),
+        stream_request: None,
     }
 }
 

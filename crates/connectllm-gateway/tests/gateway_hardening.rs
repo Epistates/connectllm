@@ -3738,6 +3738,81 @@ async fn a_background_stream_the_client_left_is_topped_up_to_the_final_usage() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A gateway that stops mid-stream (here the stream is leaked, so neither it nor its meter is
+/// ever dropped, as in a crash) leaves the stream's budget hold pending. Reconciling it offline
+/// counts toward the background response, so after a restart the retrieval bills only the rest
+/// of the final usage, not all of it on top of the reconciled amount.
+#[tokio::test]
+async fn a_reconciled_stream_hold_counts_toward_its_background_response() {
+    let dir = temp_dir("background_reconcile");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ledger.db");
+    let ledger_key = LedgerKey::generate().unwrap();
+    let upstream = BackgroundUpstream::new();
+    upstream.next_submission(Submission::WritesThenHangs);
+    let budgeted = |upstream: Arc<BackgroundUpstream>| {
+        let mut ep = EndpointEntry::new("oai", WireProtocol::OpenResponses);
+        ep.raw = Some(upstream);
+        let client = Client::builder().register_endpoint(ep).build();
+        let mut alice = VirtualKeyConfig::from_plaintext("alice", "vk_alice");
+        alice.max_budget_microdollars = Some(10_000_000);
+        Arc::new(GatewayState::new(
+            client,
+            VirtualKeyStore::new(vec![alice]),
+            AuditLedger::open(&path, ledger_key.clone()).unwrap(),
+        ))
+    };
+
+    let state = budgeted(upstream.clone());
+    let submit = r#"{"model":"gpt-5.4-mini","input":"hi","background":true,"stream":true}"#;
+    let res = build_router(state.clone())
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    let mut body = res.into_body().into_data_stream();
+    read_until(&mut body, "xxxx").await;
+    std::mem::forget(body);
+    state.ledger.flush().await.unwrap();
+    assert_eq!(state.ledger.event_count().await.unwrap(), 0);
+    let pending = state.ledger.pending_spend().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    drop(state);
+
+    // Offline, the operator bills the hold at what the stream had shown: the input estimate
+    // and about 100 output tokens.
+    let ledger = AuditLedger::open(&path, ledger_key.clone()).unwrap();
+    let mut entry = connectllm_gateway::AuditEntry::default();
+    entry.key_id = "alice".into();
+    entry.request_id = pending[0].request_id.clone();
+    entry.input_tokens = 10;
+    entry.output_tokens = 100;
+    entry.cost_microdollars = 458;
+    entry.status = 499;
+    entry.usage_source = Some("estimated".into());
+    ledger.reconcile_pending(entry).await.unwrap();
+    assert!(ledger.pending_spend().await.unwrap().is_empty());
+    ledger.flush().await.unwrap();
+    drop(ledger);
+
+    let state = budgeted(upstream.clone());
+    let res = build_router(state.clone())
+        .oneshot(authed(
+            Method::GET,
+            "/v1/responses/resp_bg1",
+            "vk_alice",
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(read_body_json(res).await["status"], "completed");
+    let total = alice_spent(&state).await;
+    assert!((2990..=3005).contains(&total), "{total}");
+    assert_eq!(state.ledger.event_count().await.unwrap(), 2);
+    stop(state).await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `gemini_stream_resume` on a `gemini_generate` endpoint resumes a stream that drops after a
 /// checkpoint; without it the stream ends with an error after the partial output.
 #[tokio::test]

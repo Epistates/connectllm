@@ -1160,6 +1160,7 @@ mod tests {
                 billed: Default::default(),
                 settled: false,
                 created_ms: now_ms(),
+                stream_request: None,
             })
             .await
             .unwrap();

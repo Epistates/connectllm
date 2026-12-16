@@ -293,7 +293,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again, and a stream the client left billed its output estimate, which the retrieval billed
   again. Each record now keeps the tokens and microdollars billed for its response so far, and
   every event for it bills only what is left, in the same transaction that updates the record,
-  so the order of the connections, a restart or a crash cannot bill the same usage twice. A
+  so the order of the connections, a restart or a crash cannot bill the same usage twice. The
+  record names the submitting stream's request, so reconciling that stream's hold with
+  `AuditLedger::reconcile_pending` after a crash also bills only what is left, and a later
+  retrieval does not bill the reconciled amount again. A
   unary submission is recorded in the transaction that bills it. Each row has its own MAC.
   The ledger keeps the newest 10,000 records, none older than 30 days. A gateway on an
   in-memory ledger keeps them only while it runs, as before.

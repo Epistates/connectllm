@@ -69,8 +69,11 @@ const BACKGROUND_TABLE: &str = "CREATE TABLE IF NOT EXISTS background_responses(
     billed_cost INTEGER NOT NULL,
     settled INTEGER NOT NULL,
     created_ms INTEGER NOT NULL,
+    stream_request TEXT,
     mac TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS background_responses_created ON background_responses(created_ms);";
+CREATE INDEX IF NOT EXISTS background_responses_created ON background_responses(created_ms);
+CREATE INDEX IF NOT EXISTS background_responses_stream_request
+    ON background_responses(stream_request);";
 
 /// Environment variable that holds the ledger HMAC key as hex.
 pub const LEDGER_KEY_ENV: &str = "CONNECTLLM_LEDGER_KEY";
@@ -372,6 +375,9 @@ pub(crate) struct BackgroundRecord {
     pub settled: bool,
     /// When the gateway submitted it, in milliseconds since the Unix epoch.
     pub created_ms: u64,
+    /// The gateway request id of the stream that submitted it, whose own event (and budget
+    /// hold) may still be pending. Reconciling that hold bills against this record.
+    pub stream_request: Option<String>,
 }
 
 /// Tokens and microdollars billed for one background response so far.
@@ -702,6 +708,11 @@ impl AuditLedger {
     /// Replaces an unresolved estimate with the verified outcome after an interruption.
     /// Use offline with the gateway stopped. Repeating this operation fails with
     /// [`LedgerError::NoReservation`] and cannot append another charge.
+    ///
+    /// When the hold belongs to a stream that submitted a background response, `entry` is
+    /// billed like that stream's own event: only what the response's record does not hold yet
+    /// (nothing, if a retrieval already billed its final usage), and the record counts it, so
+    /// a later retrieval bills only the rest.
     pub async fn reconcile_pending(&self, entry: AuditEntry) -> Result<String, LedgerError> {
         self.call(move |db| {
             db.verify(VerifyMode::Full)?;
@@ -1190,6 +1201,14 @@ impl LedgerDb {
                     None => return Ok(None),
                 }
             }
+            // A reconciled hold of a stream that submitted a background response.
+            None if require_hold => {
+                if let Some(id) = background_of_stream(&tx, &entry.request_id)?
+                    && let Some(left) = bill_background(&tx, mac_key, &id, &entry, false)?
+                {
+                    left.apply_to(&mut entry);
+                }
+            }
             None => {}
         }
         let entry = &entry;
@@ -1469,8 +1488,8 @@ fn insert_background(
     conn.execute(
         "INSERT OR REPLACE INTO background_responses
             (id, owner, endpoint, model, billed_input, billed_output, billed_cached,
-             billed_reasoning, billed_cost, settled, created_ms, mac)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             billed_reasoning, billed_cost, settled, created_ms, stream_request, mac)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             record.id,
             record.owner,
@@ -1483,6 +1502,7 @@ fn insert_background(
             signed(record.billed.cost_microdollars)?,
             i64::from(record.settled),
             signed(record.created_ms)?,
+            record.stream_request,
             background_mac(key, record),
         ],
     )?;
@@ -1509,7 +1529,7 @@ fn read_background(
     let Some((record, mac)) = conn
         .query_row(
             "SELECT owner, endpoint, model, billed_input, billed_output, billed_cached,
-                    billed_reasoning, billed_cost, settled, created_ms, mac
+                    billed_reasoning, billed_cost, settled, created_ms, stream_request, mac
              FROM background_responses WHERE id = ?1",
             [id],
             |row| {
@@ -1528,8 +1548,9 @@ fn read_background(
                         },
                         settled: row.get::<_, i64>(8)? != 0,
                         created_ms: unsigned(row.get(9)?)?,
+                        stream_request: row.get(10)?,
                     },
-                    row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
                 ))
             },
         )
@@ -1543,6 +1564,21 @@ fn read_background(
         ));
     }
     Ok(Some(record))
+}
+
+/// The background response the stream with gateway request id `request_id` submitted, if
+/// the ledger keeps it. The record's MAC, which covers the link, is checked when it is billed.
+fn background_of_stream(
+    conn: &Connection,
+    request_id: &str,
+) -> Result<Option<String>, LedgerError> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM background_responses WHERE stream_request = ?1",
+            [request_id],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 /// Bills `entry`, everything known to have been spent on the background response `id`,
@@ -1599,7 +1635,8 @@ fn background_mac(key: &hmac::Key, record: &BackgroundRecord) -> String {
             record.billed.reasoning_tokens,
             record.billed.cost_microdollars,
             record.settled,
-            record.created_ms
+            record.created_ms,
+            record.stream_request
         ])
         .to_string()
         .as_bytes(),
@@ -1713,6 +1750,7 @@ mod recovery_tests {
             billed: Billed::default(),
             settled: false,
             created_ms,
+            stream_request: None,
         }
     }
 
@@ -1857,6 +1895,56 @@ mod recovery_tests {
             assert_eq!(record.billed.output_tokens, 500, "{id}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reconciling a stream's hold bills against the background response the stream
+    /// submitted: nothing once a retrieval billed the final usage, and otherwise an amount the
+    /// retrieval then does not bill again.
+    #[test]
+    fn reconciled_stream_holds_bill_against_their_background_response() {
+        let mut db = LedgerDb::init(Connection::open_in_memory().unwrap(), key()).unwrap();
+        for (id, request) in [("r1", "req-1"), ("r2", "req-2")] {
+            let mut record = background(id, now());
+            record.stream_request = Some(request.into());
+            insert_background(&db.conn, &db.key, &record, 100).unwrap();
+            db.update_hold("alice", request, Some(600)).unwrap();
+        }
+        let settle = |id: &str| BackgroundWrite::Settle(id.into());
+
+        db.append_with(
+            &usage("r1-get", 1000, 500, 3000),
+            false,
+            Some(&settle("r1")),
+        )
+        .unwrap()
+        .unwrap();
+        db.append_with(&usage("req-1", 10, 100, 458), true, None)
+            .unwrap()
+            .unwrap();
+
+        db.append_with(&usage("req-2", 10, 100, 458), true, None)
+            .unwrap()
+            .unwrap();
+        db.append_with(
+            &usage("r2-get", 1000, 500, 3000),
+            false,
+            Some(&settle("r2")),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            events(&db),
+            [
+                ("r1-get".to_string(), 1000, 500, 3000),
+                ("req-1".into(), 0, 0, 0),
+                ("req-2".into(), 10, 100, 458),
+                ("r2-get".into(), 990, 400, 2542),
+            ]
+        );
+        assert!(db.holds().unwrap().is_empty());
+        assert_eq!(db.verify(VerifyMode::Full).unwrap().event_count, 4);
+        assert_eq!(db.balances.get("alice"), Some(&6_000));
     }
 
     /// An estimate above the final usage stands; a follow-up then bills only what the estimate

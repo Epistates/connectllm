@@ -2228,6 +2228,7 @@ async fn passthrough_stream(
         .background
         .clone()
         .map(|submit| (submit, route.effective_model.clone()));
+    let stream_request = meter.req_id().to_string();
     let mut stream_meter = StreamMeter::new(meter, pt_ep, raw_resp.status);
     // Only a successful stream is SSE; an error status relays the upstream's error body as is.
     let sse = (200..300).contains(&raw_resp.status);
@@ -2299,7 +2300,9 @@ async fn passthrough_stream(
                     }
                     if let (Some((submit, model)), Some(id)) = (&background, &stream_meter.response_id) {
                         // Remembered before the client sees the id, so it can follow up at once.
-                        let record = background::record(submit, id, &stream_meter.endpoint, model, false);
+                        let mut record = background::record(submit, id, &stream_meter.endpoint, model, false);
+                        // Links the stream's pending hold to the response, for reconciliation.
+                        record.stream_request = Some(stream_request.clone());
                         if let Err(err) = state.ledger.remember_background(record).await {
                             tracing::error!(error = %err, "failed remembering a background response");
                         }

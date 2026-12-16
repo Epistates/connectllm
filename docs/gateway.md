@@ -231,7 +231,9 @@ the shared format cannot carry is a 400 (`invalid_request_error`), never silentl
   zero, and updates the record (and marks it settled, for the final usage) in the same
   transaction. So the usage is billed once whichever connection reports it first, two
   follow-ups at once bill it once, and a restart or crash between any two of them changes
-  nothing. Once a response is settled nothing more is billed: a follow-up writes no event, and
+  nothing. The record also names the submitting stream's request, so if the gateway stops
+  before that stream's event is written, reconciling its hold offline counts toward the
+  response in the same way. Once a response is settled nothing more is billed: a follow-up writes no event, and
   the submitting stream, if it ends later, writes a zero event (which still releases its
   budget hold). An estimate is topped up to the final usage but never lowered, so where it was
   higher it stands. Budgets count what the ledger billed. A unary submission's record is
@@ -410,8 +412,11 @@ stand up to tampering. The gateway refuses to open a ledger with the wrong key o
 3. After interruption, verify the ledger and review the summary. An unresolved hold continues
    to count against spend. With the writer stopped, match the pending key and request IDs
    to provider records. Once the outcome is known, record one verified settlement with those
-   IDs via `AuditLedger::reconcile_pending` and verify again. Never manually delete a hold. Keep uncertain
-   calls reserved. The gateway does not automatically reconcile provider invoices.
+   IDs via `AuditLedger::reconcile_pending` and verify again. A hold of a stream that
+   submitted a background response is billed like that stream's own event: only what the
+   response's record does not hold yet (nothing, if a retrieval already billed its final
+   usage), and the record counts it, so a later retrieval bills only the rest. Never manually
+   delete a hold. Keep uncertain calls reserved. The gateway does not automatically reconcile provider invoices.
 4. Monitor `connectllm_ledger_queue_depth` and `connectllm_ledger_ready`. The 1,024
    writer slots cover queued work and capacity reserved for in-flight settlements. A capped
    request with a positive hold needs a second slot for the insert. Saturation rejects new
