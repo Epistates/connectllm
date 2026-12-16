@@ -37,12 +37,4 @@ The MSRV is 1.89; CI checks it with `cargo +1.89 check --workspace --all-feature
 
 ## Publishing to crates.io (Maintainers)
 
-The crates depend on each other's exact version (`=x.y.z`), so bump all five together. Publish them in dependency order:
-
-```sh
-cargo publish -p connectllm-core
-cargo publish -p connectllm-engine
-cargo publish -p connectllm
-cargo publish -p connectllm-gateway
-cargo publish -p connectllm-cli
-```
+Releases are published by CI when a version tag is pushed. See [RELEASING.md](RELEASING.md) for the steps and the one-time crates.io settings.
