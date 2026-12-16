@@ -66,6 +66,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The gateway's Anthropic dialect maps `thinking.block_binding` and a system message's
   `clear_at` into the request, and returns `input_transformations` on the message and on the
   final `message_delta` of a stream.
+- Gateway: OpenAI Responses background mode on a native pass-through. A `background: true`
+  request to a route that passes through to an `open_responses` endpoint is forwarded, and the
+  gateway serves `GET /v1/responses/{id}` (with `stream=true` and `starting_after=N` to resume
+  the event stream, and `include`), and `POST /v1/responses/{id}/cancel` by forwarding them to
+  the endpoint that holds the response. Only the key that submitted a response can reach it,
+  and only while this gateway process remembers it (the last 10,000). The submission is billed
+  at the input estimate; the first fetch that shows the response stopped is billed once for the
+  provider's usage less that estimate. A zero-retention route or endpoint refuses `background`
+  with a 403, and any route that cannot pass it through still answers 400 and names it.
+- Gateway: `gemini_stream_resume` and `gemini_max_continuations` on `gemini_generate` and
+  `vertex_generate` endpoints turn on stream resume from a checkpoint and set the continuation
+  budget. Other protocols reject them. `EndpointEntry::gemini` is now public, so a host that
+  builds a `GeminiAdapter` with `with_stream_resume` can register it.
+- `.github/workflows/release.yml` publishes the five crates in dependency order when a `v*`
+  tag is pushed, with crates.io Trusted Publishing, after the same checks as CI. `RELEASING.md`
+  lists the crates.io settings each crate needs.
 
 
 ### Breaking
@@ -86,6 +102,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `..`. `StreamEvent::Citation` has a new `citation` field and `StreamEvent` has a new variant,
   `BlockExtra`. The serialized forms are unchanged when the fields are empty, and older JSON
   without them still reads.
+- Gateway: `anthropic_beta_allowlist` no longer drops a beta. Empty (the default) now forwards
+  the client's `anthropic-beta` header to a pass-through upstream exactly as sent; before, it
+  forwarded none, which left body fields such as `context_management` without the beta that
+  enables them. When the list is set, a request that names a beta outside it (other than the
+  thinking-binding and mid-conversation system message betas) is refused with a 400 that names
+  the beta, where before the beta was removed and the request went on. Set the list to keep
+  betas from reaching the upstream. `GatewayState::anthropic_beta_allowlist` has the same
+  meaning.
+- Gateway: a Responses request with `background: true` is no longer always a 400. See Added.
 
 ### Changed
 
