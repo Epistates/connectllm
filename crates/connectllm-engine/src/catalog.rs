@@ -597,6 +597,7 @@ impl Catalog {
                 .caps(|c| {
                     c.batch = anthropic_batch();
                     c.preserved_thinking = true;
+                    c.mid_conversation_system = true;
                 })
                 .aliases(&["claude-fable"])
                 .pricing(
@@ -608,6 +609,7 @@ impl Catalog {
                 .caps(|c| {
                     c.batch = anthropic_batch();
                     c.preserved_thinking = true;
+                    c.mid_conversation_system = true;
                 })
                 .pricing(claude_46([
                     10_000_000, 50_000_000, 250_000, 12_500_000, 20_000_000,
@@ -617,6 +619,7 @@ impl Catalog {
                 .caps(|c| {
                     c.batch = anthropic_batch();
                     c.preserved_thinking = true;
+                    c.mid_conversation_system = true;
                 })
                 .pricing(
                     claude_46([4_000_000, 20_000_000, 200_000, 5_000_000, 8_000_000])
@@ -624,14 +627,20 @@ impl Catalog {
                 )
                 .checked(REVIEWED, ANTHROPIC),
             Builtin::new("claude-opus-5", "anthropic", chat(1_000_000, 128_000))
-                .caps(|c| c.batch = anthropic_batch())
+                .caps(|c| {
+                    c.batch = anthropic_batch();
+                    c.mid_conversation_system = true;
+                })
                 .pricing(
                     claude_46([5_000_000, 25_000_000, 500_000, 6_250_000, 10_000_000])
                         .with_multiplier("speed:fast", 2_000),
                 )
                 .checked(REVIEWED, ANTHROPIC),
             Builtin::new("claude-opus-4-8", "anthropic", chat(1_000_000, 128_000))
-                .caps(|c| c.batch = anthropic_batch())
+                .caps(|c| {
+                    c.batch = anthropic_batch();
+                    c.mid_conversation_system = true;
+                })
                 .pricing(claude_46([
                     5_000_000, 25_000_000, 500_000, 6_250_000, 10_000_000,
                 ]))
@@ -647,6 +656,7 @@ impl Catalog {
                 .caps(|c| {
                     c.batch = anthropic_batch();
                     c.preserved_thinking = true;
+                    c.mid_conversation_system = true;
                 })
                 .pricing(claude_46([
                     2_000_000, 10_000_000, 100_000, 2_500_000, 4_000_000,
@@ -667,7 +677,10 @@ impl Catalog {
                 .checked(REVIEWED, ANTHROPIC),
             // Prompts over 100K tokens price the whole request at the higher tier.
             Builtin::new("claude-haiku-5-5", "anthropic", chat(1_000_000, 128_000))
-                .caps(|c| c.preserved_thinking = true)
+                .caps(|c| {
+                    c.preserved_thinking = true;
+                    c.mid_conversation_system = true;
+                })
                 .aliases(&["claude-haiku-5"])
                 .pricing(
                     claude_46([100_000, 500_000, 10_000, 125_000, 200_000]).with_long_context(

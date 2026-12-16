@@ -238,18 +238,33 @@ fn a_converse_stream_delivers_citations_and_input_transformations() {
 }
 
 #[test]
-fn a_system_message_in_the_middle_goes_to_system_with_a_warning() {
+fn a_system_message_in_the_middle_goes_in_place_as_a_user_message_with_a_warning() {
     let req = ChatRequest::new(
         MODEL,
         vec![
             Message::user("hi"),
+            Message::assistant("hello"),
+            Message::user("next"),
             Message::system_reminder("be brief"),
             Message::system_in_place("always cite"),
         ],
     );
     let (body, warnings) = build(&req);
-    assert_eq!(body["system"].as_array().unwrap().len(), 2);
-    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    // Nothing joins `system`: that would change what the earlier turns were answered under.
+    assert!(body.get("system").is_none());
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(
+        messages[2]["content"],
+        json!([{"text": "next"}, {"text": "be brief"}, {"text": "always cite"}])
+    );
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert!(warnings[0].contains("does not clear it"), "{warnings:?}");
+
+    // Under `Strict` the downgrade is refused.
+    let strict = CallContext::pinned("test", MODEL);
+    assert!(matches!(
+        bedrock().build_converse_body(&strict, &req),
+        Err(connectllm_core::LlmError::UnsupportedCapability { .. })
+    ));
 }

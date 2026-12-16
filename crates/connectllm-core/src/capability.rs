@@ -107,6 +107,13 @@ pub struct ModelCapabilities {
     /// [`PrefixMismatchBehavior`](crate::PrefixMismatchBehavior).
     #[serde(default)]
     pub preserved_thinking: bool,
+    /// Whether the model on this protocol takes a system message in the middle of a
+    /// conversation, in place (see [`Message::clear_at`](crate::Message::clear_at)): Anthropic
+    /// Messages and Bedrock InvokeModel on the Claude models that accept it. When false, the
+    /// adapters send such a message as a user message at the same position (or refuse it under
+    /// [`DegradationPolicy::Strict`](crate::DegradationPolicy::Strict)); they never move it.
+    #[serde(default)]
+    pub mid_conversation_system: bool,
 }
 
 impl ModelCapabilities {
@@ -212,6 +219,13 @@ impl ModelCapabilities {
     #[must_use]
     pub fn with_local(mut self, local: bool) -> Self {
         self.local = local;
+        self
+    }
+
+    /// Sets [`mid_conversation_system`](Self::mid_conversation_system).
+    #[must_use]
+    pub fn with_mid_conversation_system(mut self, mid_conversation_system: bool) -> Self {
+        self.mid_conversation_system = mid_conversation_system;
         self
     }
 

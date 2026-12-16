@@ -76,6 +76,8 @@ mod google_and_local;
     feature = "hf-cache"
 ))]
 mod hf_cache_and_token_count;
+#[cfg(all(feature = "anthropic", feature = "openai", feature = "bedrock"))]
+mod in_place_system;
 #[cfg(all(
     feature = "openai",
     feature = "anthropic",
@@ -100,5 +102,4 @@ mod preserved_thinking;
     feature = "vertex"
 ))]
 mod protocol_regressions;
-#[cfg(all(feature = "anthropic", feature = "openai", feature = "bedrock"))]
 mod tool_changes;

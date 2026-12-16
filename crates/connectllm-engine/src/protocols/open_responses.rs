@@ -142,6 +142,11 @@ impl OpenResponsesAdapter {
             &mut warnings,
         )?;
         let req = folded.as_ref().unwrap_or(req);
+        crate::protocols::tool_changes::note_uncleared_reminders(
+            "OpenAI Responses",
+            req,
+            &mut warnings,
+        );
         let caps = self.capabilities.get(&req.model);
         let schema_plan = preflight_response_format(
             WireProtocol::OpenResponses,
@@ -189,7 +194,9 @@ impl OpenResponsesAdapter {
 
         for msg in &req.messages {
             let role_str = match msg.role {
-                Role::System if system_in_input => "system",
+                // A system message sent in place stays in `input`, where the reasoning items
+                // before it keep their prefix; `instructions` would change what precedes them.
+                Role::System if system_in_input || msg.is_in_place_system() => "system",
                 Role::System => {
                     let text: String = msg
                         .content

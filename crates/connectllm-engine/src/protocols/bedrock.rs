@@ -15,7 +15,7 @@ use crate::transport::{HttpTransport, RawHttpEndpoint, extract_request_id, forwa
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use connectllm_core::{
     AuthSigner, BlobStager, BoxFuture, BoxStream, CallContext, CapabilityLevel, ChatModel,
-    ChatRequest, ChatResponse, Citation, ClearAt, ContentBlock, DegradationPolicy, DiscoveredModel,
+    ChatRequest, ChatResponse, Citation, ContentBlock, DegradationPolicy, DiscoveredModel,
     EmbeddingModel, EmbeddingRequest, EmbeddingResponse, EmbeddingTask, ErrorProvenance,
     FinishReason, LlmError, MediaKind, MediaSource, Message, ModelCapabilities, ModelDiscovery,
     OpaqueToken, ReasoningBlock, ReasoningEffort, RerankModel, RerankRequest, RerankResponse,
@@ -283,7 +283,6 @@ impl BedrockConverseAdapter {
         req: &ChatRequest,
     ) -> Result<(Value, Option<String>, Vec<String>), LlmError> {
         let mut warnings = Vec::new();
-        // Converse takes no system message in the middle of a conversation.
         let folded = crate::protocols::tool_changes::fold_tool_changes(
             ctx,
             &self.endpoint_id,
@@ -292,6 +291,14 @@ impl BedrockConverseAdapter {
             &mut warnings,
         )?;
         let req = folded.as_ref().unwrap_or(req);
+        let in_place = crate::protocols::tool_changes::in_place_system_as_user(
+            ctx,
+            &self.endpoint_id,
+            "AWS Bedrock Converse",
+            req,
+            &mut warnings,
+        )?;
+        let req = in_place.as_ref().unwrap_or(req);
         let caps = self.capabilities(&req.model);
         let schema_plan = preflight_response_format(
             WireProtocol::BedrockConverse,
@@ -342,17 +349,6 @@ impl BedrockConverseAdapter {
         for msg in &req.messages {
             match msg.role {
                 Role::System | Role::Developer => {
-                    if let Some(clear_at) = msg.clear_at {
-                        // Only InvokeModel takes a `role: "system"` message in `messages`.
-                        warnings.push(format!(
-                            "AWS Bedrock Converse takes no system message in the middle of a conversation; sent it in `system`{}",
-                            if clear_at == ClearAt::NextUserMessage {
-                                ", where the next user message does not clear it"
-                            } else {
-                                ""
-                            }
-                        ));
-                    }
                     for block in &msg.content {
                         if let ContentBlock::Text {
                             text,

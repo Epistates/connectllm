@@ -145,3 +145,73 @@ fn add_tool(tools: &mut Vec<ToolDefinition>, tool: ToolDefinition) {
         None => tools.push(tool),
     }
 }
+
+/// For a protocol or model that takes no system message in the middle of a conversation: `req`
+/// with each in-place system message (see [`Message::is_in_place_system`]) sent as a user
+/// message at the same position, or `None` when there is none.
+///
+/// The text stays where it is, so the prefix of everything already sent is unchanged; it is
+/// not moved into the system prompt. A turn-scoped message (`clear_at: next_user_message`)
+/// stays for the rest of the conversation, because nothing clears a user message. Each message
+/// adds a warning to `warnings`; under [`DegradationPolicy::Strict`] the request fails instead.
+pub(crate) fn in_place_system_as_user(
+    ctx: &CallContext,
+    endpoint: &str,
+    protocol: &str,
+    req: &ChatRequest,
+    warnings: &mut Vec<String>,
+) -> Result<Option<ChatRequest>, LlmError> {
+    if !req.messages.iter().any(Message::is_in_place_system) {
+        return Ok(None);
+    }
+    if matches!(ctx.degradation, DegradationPolicy::Strict) {
+        return Err(LlmError::unsupported(
+            "mid-conversation system messages",
+            endpoint.to_string(),
+            req.model.clone(),
+        ));
+    }
+    let mut out = req.clone();
+    let mut messages = Vec::with_capacity(out.messages.len());
+    for mut msg in std::mem::take(&mut out.messages) {
+        if !msg.is_in_place_system() {
+            messages.push(msg);
+            continue;
+        }
+        let turn_scoped = msg.clear_at == Some(connectllm_core::ClearAt::NextUserMessage);
+        msg.content
+            .retain(|b| matches!(b, ContentBlock::Text { .. }));
+        if msg.content.is_empty() {
+            continue;
+        }
+        msg.role = Role::User;
+        msg.clear_at = None;
+        warnings.push(format!(
+            "{protocol} takes no mid-conversation system message; sent it as a user message in place{}",
+            if turn_scoped {
+                ", where the next user message does not clear it"
+            } else {
+                ""
+            }
+        ));
+        messages.push(msg);
+    }
+    out.messages = messages;
+    Ok(Some(out))
+}
+
+/// Notes in `warnings` that a turn-scoped system message stays for the rest of the
+/// conversation on a protocol that keeps system messages in place but cannot clear them.
+pub(crate) fn note_uncleared_reminders(
+    protocol: &str,
+    req: &ChatRequest,
+    warnings: &mut Vec<String>,
+) {
+    if req.messages.iter().any(|m| {
+        m.is_in_place_system() && m.clear_at == Some(connectllm_core::ClearAt::NextUserMessage)
+    }) {
+        warnings.push(format!(
+            "{protocol} cannot clear a turn-scoped system message; it stays for the rest of the conversation"
+        ));
+    }
+}

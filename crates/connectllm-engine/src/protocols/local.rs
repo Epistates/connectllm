@@ -405,6 +405,14 @@ impl LmStudioLifecycle {
             &mut warnings,
         )?;
         let req = folded.as_ref().unwrap_or(req);
+        let in_place = crate::protocols::tool_changes::in_place_system_as_user(
+            ctx,
+            &self.endpoint_id,
+            "LM Studio native chat",
+            req,
+            &mut warnings,
+        )?;
+        let req = in_place.as_ref().unwrap_or(req);
         crate::protocols::drop_builtin_tools(
             ctx,
             req,

@@ -2477,6 +2477,17 @@ impl Client {
             .catalog
             .resolve(model)
             .is_some_and(|entry| entry.capabilities.preserved_thinking);
+        // Only the Messages API takes them in place; Converse never does.
+        if self
+            .endpoints
+            .get(endpoint)
+            .is_some_and(|e| e.protocol == WireProtocol::AnthropicMessages)
+        {
+            caps.mid_conversation_system |= self
+                .catalog
+                .resolve(model)
+                .is_some_and(|entry| entry.capabilities.mid_conversation_system);
+        }
         caps
     }
 

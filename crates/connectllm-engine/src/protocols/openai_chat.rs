@@ -248,6 +248,7 @@ impl OpenAiChatAdapter {
             &mut warnings,
         )?;
         let req = folded.as_ref().unwrap_or(req);
+        crate::protocols::tool_changes::note_uncleared_reminders("OpenAI Chat", req, &mut warnings);
         let caps = self.capabilities.get(&req.model);
         let schema_plan = preflight_response_format(
             WireProtocol::OpenAiChat,

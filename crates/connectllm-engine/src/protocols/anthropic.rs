@@ -363,19 +363,33 @@ impl AnthropicAdapter {
         let rules = ClaudeRules::for_model_or_legacy(&req.model);
         let known_model = ClaudeRules::for_model(&req.model).is_some();
         // A model that takes no system message in the middle of a conversation gets the tool
-        // changes as part of its tool list.
-        let folded = if known_model && !rules.mid_conversation_system {
-            crate::protocols::tool_changes::fold_tool_changes(
+        // changes as part of its tool list and the other messages as user messages in place.
+        let (folded, in_place) = if known_model && !rules.mid_conversation_system {
+            let folded = crate::protocols::tool_changes::fold_tool_changes(
                 ctx,
                 &self.endpoint_id,
                 "Anthropic Messages on this model",
                 req,
                 &mut warnings,
-            )?
+            )?;
+            let in_place = crate::protocols::tool_changes::in_place_system_as_user(
+                ctx,
+                &self.endpoint_id,
+                "Anthropic Messages on this model",
+                folded.as_ref().unwrap_or(req),
+                &mut warnings,
+            )?;
+            (folded, in_place)
         } else {
-            None
+            (None, None)
         };
-        let req = folded.as_ref().unwrap_or(req);
+        let req = in_place.as_ref().or(folded.as_ref()).unwrap_or(req);
+        if let Some(bad) = req.misplaced_system_messages().first() {
+            return Err(LlmError::invalid_request(format!(
+                "messages[{}]: {}",
+                bad.index, bad.reason
+            )));
+        }
         if req.logprobs.is_some() {
             match ctx.degradation {
                 connectllm_core::DegradationPolicy::WarnAndDrop => {
@@ -401,14 +415,7 @@ impl AnthropicAdapter {
                     if msg.clear_at.is_some()
                         || crate::protocols::tool_changes::has_tool_change(msg) =>
                 {
-                    if let Some(entry) = self.encode_in_place_system(
-                        ctx,
-                        req,
-                        &rules,
-                        known_model,
-                        msg,
-                        &mut warnings,
-                    )? {
+                    if let Some(entry) = self.encode_in_place_system(msg, &mut warnings)? {
                         // Never merged with a neighbour: it keeps its place in the prompt.
                         messages.push(entry);
                     }
@@ -1109,27 +1116,9 @@ impl AnthropicAdapter {
     /// text. A turn-scoped one is text only and carries no `cache_control`.
     fn encode_in_place_system(
         &self,
-        ctx: &CallContext,
-        req: &ChatRequest,
-        rules: &ClaudeRules,
-        known_model: bool,
         msg: &Message,
         warnings: &mut Vec<String>,
     ) -> Result<Option<Value>, LlmError> {
-        let model = req.model.as_str();
-        if known_model && !rules.mid_conversation_system {
-            degrade(
-                ctx,
-                &self.endpoint_id,
-                model,
-                format!("mid-conversation system messages on {model}"),
-                format!(
-                    "Anthropic `{model}` does not accept mid-conversation system messages; left it out"
-                ),
-                warnings,
-            )?;
-            return Ok(None);
-        }
         let turn_scoped = msg.clear_at == Some(ClearAt::NextUserMessage);
         let mut blocks = Vec::new();
         for block in &msg.content {
@@ -2050,6 +2039,8 @@ impl ChatModel for AnthropicAdapter {
                 caps.vision = CapabilityLevel::Native;
                 caps.preserved_thinking =
                     ClaudeRules::for_model(model).is_some_and(|r| r.preserved_thinking);
+                caps.mid_conversation_system =
+                    ClaudeRules::for_model(model).is_some_and(|r| r.mid_conversation_system);
                 caps
             })
         })

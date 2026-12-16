@@ -185,6 +185,14 @@ impl GeminiInteractionsAdapter {
             &mut warnings,
         )?;
         let req = folded.as_ref().unwrap_or(req);
+        let in_place = crate::protocols::tool_changes::in_place_system_as_user(
+            ctx,
+            &self.endpoint_id,
+            "Gemini Interactions",
+            req,
+            &mut warnings,
+        )?;
+        let req = in_place.as_ref().unwrap_or(req);
         let model = normalize_gemini_model(&req.model);
         let caps = self
             .capabilities

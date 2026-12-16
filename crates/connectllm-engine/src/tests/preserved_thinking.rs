@@ -646,6 +646,9 @@ fn models_that_reject_system_messages_leave_them_out_or_fail() {
         );
         let (body, warnings) = encode(&lenient(model), &req).unwrap();
         assert_eq!(body["messages"].as_array().unwrap().len(), 3, "{model}");
+        // The text is sent in place, in the last user message, not left out.
+        let last = body["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(last.last().unwrap()["text"], "Hello", "{model}");
         assert!(
             warnings.iter().any(|w| w.contains("mid-conversation")),
             "{model}: {warnings:?}"
@@ -666,4 +669,61 @@ fn an_ordinary_system_message_is_still_hoisted_wherever_it_sits() {
         json!([{"type": "text", "text": "base"}, {"type": "text", "text": "late"}])
     );
     assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn mid_conversation_system_capability_follows_the_rules_the_catalog_and_the_protocol() {
+    let adapter = anthropic();
+    let flag = |model: &str| adapter.capabilities(model).unwrap().mid_conversation_system;
+    for model in [
+        "claude-fable-5",
+        "claude-fable-5-2",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-opus-5-5-20260915",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+    ] {
+        assert!(flag(model), "{model}");
+    }
+    for model in [
+        "claude-sonnet-5",
+        "claude-opus-4-7",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5-20251001",
+        "not-a-claude",
+    ] {
+        assert!(!flag(model), "{model}");
+    }
+    // Converse takes no system message in place, whatever the model.
+    assert!(
+        !bedrock()
+            .capabilities("us.anthropic.claude-opus-5-5-v1:0")
+            .unwrap()
+            .mid_conversation_system
+    );
+    // The client resolves aliases, and the catalog says what the rules say.
+    let client = Client::builder()
+        .with_anthropic("anthropic", "https://api.anthropic.com", signer())
+        .unwrap()
+        .build();
+    for model in ["claude-fable", "claude-haiku-5"] {
+        assert!(
+            client
+                .capabilities("anthropic", model)
+                .unwrap()
+                .mid_conversation_system,
+            "{model}"
+        );
+    }
+    for entry in Catalog::builtin().all_models() {
+        if entry.id.starts_with("claude-") {
+            assert_eq!(
+                entry.capabilities.mid_conversation_system,
+                flag(&entry.id),
+                "{}",
+                entry.id
+            );
+        }
+    }
 }
