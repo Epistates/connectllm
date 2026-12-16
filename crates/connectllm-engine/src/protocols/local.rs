@@ -397,6 +397,14 @@ impl LmStudioLifecycle {
         stream: bool,
     ) -> Result<(Value, Vec<String>), LlmError> {
         let mut warnings = Vec::new();
+        let folded = crate::protocols::tool_changes::fold_tool_changes(
+            ctx,
+            &self.endpoint_id,
+            "LM Studio native chat",
+            req,
+            &mut warnings,
+        )?;
+        let req = folded.as_ref().unwrap_or(req);
         crate::protocols::drop_builtin_tools(
             ctx,
             req,

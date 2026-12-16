@@ -12,7 +12,7 @@ use connectllm_core::{
     ContextEdit, ContextTrigger, FallbackModel, FinishReason, InputTransformation, McpServerConfig,
     MediaKind, MediaSource, Message, OpaqueToken, PrefixMismatchBehavior, ReasoningBlock,
     ReasoningConfig, ReasoningEffort, RefusalFallbacks, ResponseMeta, Role, StreamEvent,
-    ThinkingKeep, ToolChoice, ToolDefinition, ToolResultContent, Usage,
+    ThinkingKeep, ToolChoice, ToolDefinition, ToolOffer, ToolReference, ToolResultContent, Usage,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -493,8 +493,67 @@ fn content_block(item: &Value) -> Result<ContentBlock, String> {
             // as it came, for an Anthropic upstream.
             None => ContentBlock::opaque(PROTOCOL, item.clone()),
         },
+        "tool_addition" => ContentBlock::ToolAddition {
+            tool: tool_offer(item.get("tool"))?,
+        },
+        "tool_removal" => ContentBlock::ToolRemoval {
+            tool: item.get("tool").and_then(ToolReference::from_wire).ok_or(
+                "tool_removal needs a `tool` that is a tool, MCP tool or MCP toolset reference",
+            )?,
+        },
         _ => ContentBlock::opaque(PROTOCOL, item.clone()),
     })
+}
+
+/// The `tool` of a `tool_addition`: a reference, or a `tool_definition`. A definition that is a
+/// plain custom tool becomes a [`ToolDefinition`]; any other (`mcp_toolset`, extra fields) is
+/// kept as sent.
+fn tool_offer(tool: Option<&Value>) -> Result<ToolOffer, String> {
+    let tool = tool.ok_or("tool_addition is missing its `tool`")?;
+    if let Some(reference) = ToolReference::from_wire(tool) {
+        return Ok(ToolOffer::Reference { tool: reference });
+    }
+    if tool.get("type").and_then(Value::as_str) != Some("tool_definition") {
+        return Err("tool_addition `tool` must be a tool reference or a `tool_definition`".into());
+    }
+    let definition = tool
+        .get("definition")
+        .filter(|d| d.is_object())
+        .ok_or("tool_definition is missing its `definition`")?;
+    const KNOWN: [&str; 7] = [
+        "name",
+        "description",
+        "input_schema",
+        "strict",
+        "cache_control",
+        "defer_loading",
+        "type",
+    ];
+    let plain = only_keys(definition, &KNOWN)
+        && definition
+            .get("type")
+            .is_none_or(|t| t.as_str() == Some("custom"))
+        && definition.get("input_schema").is_some();
+    if !plain {
+        return Ok(ToolOffer::Raw {
+            definition: definition.clone(),
+        });
+    }
+    let mut def = ToolDefinition::new(
+        required_str(definition, "name", "tool_definition")?,
+        definition["input_schema"].clone(),
+    );
+    def.description = str_field(definition, "description");
+    def.strict = definition
+        .get("strict")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    def.cache_control = parse_cache_control(definition.get("cache_control"));
+    def.defer_loading = definition
+        .get("defer_loading")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(ToolOffer::Definition { definition: def })
 }
 
 /// An `image` or `document` block's kind and source, or `None` for a source type the IR does
@@ -596,6 +655,10 @@ fn anthropic_tool(t: &Value, req: &mut ChatRequest) -> Result<(), String> {
         tool.description = str_field(t, "description");
         tool.strict = t.get("strict").and_then(Value::as_bool).unwrap_or(false);
         tool.cache_control = parse_cache_control(t.get("cache_control"));
+        tool.defer_loading = t
+            .get("defer_loading")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         req.tools.push(tool);
     } else if ty.starts_with("web_search_")
         && allows(&[

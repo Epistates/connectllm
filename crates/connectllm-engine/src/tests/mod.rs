@@ -98,3 +98,5 @@ mod preserved_thinking;
     feature = "vertex"
 ))]
 mod protocol_regressions;
+#[cfg(all(feature = "anthropic", feature = "openai", feature = "bedrock"))]
+mod tool_changes;

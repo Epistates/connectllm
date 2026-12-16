@@ -471,6 +471,21 @@ pub enum ContentBlock {
         /// The compacted context, replayed verbatim.
         token: OpaqueToken,
     },
+    /// Offers a tool from this point of the conversation on. Only in a [`Role::System`]
+    /// message, which Anthropic Messages then sends in place (see [`Message::clear_at`]); it
+    /// cannot be turn-scoped. Protocols that cannot change tools mid-conversation fold it into
+    /// the request's tool list and note it in the response's warnings. See
+    /// [`ToolDefinition::defer_loading`](crate::ToolDefinition::defer_loading).
+    ToolAddition {
+        /// What is offered.
+        tool: ToolOffer,
+    },
+    /// Withdraws a tool from this point of the conversation on. Only in a [`Role::System`]
+    /// message; see [`ToolAddition`](Self::ToolAddition).
+    ToolRemoval {
+        /// The tool withdrawn.
+        tool: ToolReference,
+    },
     /// A provider-native block the IR does not model, kept verbatim: a server tool call or
     /// result (web search, code execution), an MCP call or listing, an approval request and
     /// so on.
@@ -530,6 +545,34 @@ impl ContentBlock {
             .unwrap_or_default()
     }
 
+    /// A [`ToolAddition`](Self::ToolAddition) that offers `tool`.
+    pub fn tool_addition(tool: ToolOffer) -> Self {
+        Self::ToolAddition { tool }
+    }
+
+    /// A [`ToolAddition`](Self::ToolAddition) that defines `definition` where it is added.
+    pub fn add_tool(definition: crate::ToolDefinition) -> Self {
+        Self::ToolAddition {
+            tool: ToolOffer::Definition { definition },
+        }
+    }
+
+    /// A [`ToolAddition`](Self::ToolAddition) that offers the declared tool `name`.
+    pub fn offer_tool(name: impl Into<String>) -> Self {
+        Self::ToolAddition {
+            tool: ToolOffer::Reference {
+                tool: ToolReference::tool(name),
+            },
+        }
+    }
+
+    /// A [`ToolRemoval`](Self::ToolRemoval) of the declared tool `name`.
+    pub fn remove_tool(name: impl Into<String>) -> Self {
+        Self::ToolRemoval {
+            tool: ToolReference::tool(name),
+        }
+    }
+
     /// A [`Text`](Self::Text) block citing `citations`.
     pub fn text_with_citations(text: impl Into<String>, citations: Vec<Citation>) -> Self {
         Self::Text {
@@ -539,6 +582,96 @@ impl ContentBlock {
             extra: Map::new(),
         }
     }
+}
+
+/// A tool named in a tool change: what a [`ContentBlock::ToolAddition`] offers by name and a
+/// [`ContentBlock::ToolRemoval`] withdraws. Serialized as an object tagged by `type` in
+/// snake_case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolReference {
+    /// A tool declared in the request's tools (Anthropic `tool_reference`).
+    Tool {
+        /// The tool's name.
+        name: String,
+    },
+    /// One tool of an MCP connector server (`mcp_tool_reference`).
+    McpTool {
+        /// The MCP server's name.
+        server_name: String,
+        /// The tool's name.
+        name: String,
+    },
+    /// Every tool of an MCP connector server (`mcp_toolset_reference`).
+    McpToolset {
+        /// The MCP server's name.
+        server_name: String,
+    },
+}
+
+impl ToolReference {
+    /// A reference to the declared tool `name`.
+    pub fn tool(name: impl Into<String>) -> Self {
+        Self::Tool { name: name.into() }
+    }
+
+    /// The Anthropic wire object: `{"type": "tool_reference", "name": …}`,
+    /// `mcp_tool_reference` or `mcp_toolset_reference`.
+    pub fn to_wire(&self) -> Value {
+        match self {
+            Self::Tool { name } => serde_json::json!({"type": "tool_reference", "name": name}),
+            Self::McpTool { server_name, name } => serde_json::json!({
+                "type": "mcp_tool_reference", "server_name": server_name, "name": name
+            }),
+            Self::McpToolset { server_name } => serde_json::json!({
+                "type": "mcp_toolset_reference", "server_name": server_name
+            }),
+        }
+    }
+
+    /// Reads an Anthropic wire reference. `None` when `wire` is not one of the three forms.
+    pub fn from_wire(wire: &Value) -> Option<Self> {
+        let text = |key: &str| wire.get(key).and_then(Value::as_str).map(str::to_string);
+        match wire.get("type").and_then(Value::as_str)? {
+            "tool_reference" => Some(Self::Tool {
+                name: text("name")?,
+            }),
+            "mcp_tool_reference" => Some(Self::McpTool {
+                server_name: text("server_name")?,
+                name: text("name")?,
+            }),
+            "mcp_toolset_reference" => Some(Self::McpToolset {
+                server_name: text("server_name")?,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// What a [`ContentBlock::ToolAddition`] offers. Serialized as an object tagged by `type` in
+/// snake_case.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolOffer {
+    /// A tool already declared in the request's tools, by name. A tool declared with
+    /// [`defer_loading`](crate::ToolDefinition::defer_loading) becomes available from here on.
+    Reference {
+        /// The tool to offer.
+        tool: ToolReference,
+    },
+    /// A new tool, defined where it is added (Anthropic `tool_definition`).
+    Definition {
+        /// The tool.
+        definition: crate::ToolDefinition,
+    },
+    /// A definition the IR does not model, kept verbatim: an `mcp_toolset`, or a tool with
+    /// fields a [`ToolDefinition`](crate::ToolDefinition) has no place for.
+    Raw {
+        /// The `definition` object exactly as sent.
+        definition: Value,
+    },
 }
 
 /// How long an in-place system message (see [`Message::clear_at`]) stays in the prompt.
@@ -588,7 +721,9 @@ pub struct Message {
     /// instructions only adds to the conversation and the thinking already in it stays valid
     /// (see [`ModelCapabilities::preserved_thinking`](crate::ModelCapabilities::preserved_thinking)).
     /// [`ClearAt::NextUserMessage`] needs a beta, which the adapter adds. Place it right after a
-    /// user turn; the provider rejects other positions. Models that don't accept it (see
+    /// user turn; the provider rejects other positions. A system message that holds
+    /// [`ContentBlock::ToolAddition`] or [`ContentBlock::ToolRemoval`] blocks is always sent in
+    /// place, whether or not this is set, and cannot be turn-scoped. Models that don't accept it (see
     /// [`DegradationPolicy`](crate::DegradationPolicy)), Bedrock Converse and every other
     /// protocol treat it as an ordinary system message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -622,6 +757,14 @@ impl Message {
     /// clears: a reminder for one turn. See [`clear_at`](Self::clear_at).
     pub fn system_reminder(text: impl Into<String>) -> Self {
         Self::system(text).with_clear_at(ClearAt::NextUserMessage)
+    }
+
+    /// A mid-conversation [`Role::System`] message that changes the tools: it holds `changes`,
+    /// which are [`ContentBlock::ToolAddition`] and [`ContentBlock::ToolRemoval`] blocks (and
+    /// may hold text). It stays for the rest of the conversation. See
+    /// [`ToolDefinition::defer_loading`](crate::ToolDefinition::defer_loading).
+    pub fn system_tool_changes(changes: Vec<ContentBlock>) -> Self {
+        Self::new(Role::System, changes).with_clear_at(ClearAt::Never)
     }
 
     /// A [`Role::Developer`] message holding `text`.
@@ -673,6 +816,8 @@ impl Message {
                 } => *slot = Some(cache_control),
                 ContentBlock::Reasoning(_)
                 | ContentBlock::ToolUse { .. }
+                | ContentBlock::ToolAddition { .. }
+                | ContentBlock::ToolRemoval { .. }
                 | ContentBlock::Compaction { .. }
                 | ContentBlock::Opaque { .. } => {}
             }

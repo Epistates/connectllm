@@ -156,6 +156,34 @@ mod tests {
         assert!(matches!(parsed[3], InputTransformation::Other(_)));
         assert_eq!(serde_json::to_value(&parsed).unwrap(), entries);
 
+        // Tool changes and deferred tools round-trip, and older JSON still reads.
+        let change = Message::system_tool_changes(vec![
+            ContentBlock::add_tool(ToolDefinition::new("a", serde_json::json!({}))),
+            ContentBlock::offer_tool("b"),
+            ContentBlock::remove_tool("c"),
+        ]);
+        let json = serde_json::to_value(&change).unwrap();
+        assert_eq!(json["content"][1]["type"], "tool_addition");
+        assert_eq!(serde_json::from_value::<Message>(json).unwrap(), change);
+        let tool: ToolDefinition = serde_json::from_value(
+            serde_json::json!({"name": "t", "parameters": {}, "strict": false}),
+        )
+        .unwrap();
+        assert!(!tool.defer_loading);
+        assert!(
+            serde_json::to_value(&tool)
+                .unwrap()
+                .get("defer_loading")
+                .is_none()
+        );
+        let wire =
+            serde_json::json!({"type": "mcp_tool_reference", "server_name": "s", "name": "n"});
+        assert_eq!(ToolReference::from_wire(&wire).unwrap().to_wire(), wire);
+        assert_eq!(
+            ToolReference::from_wire(&serde_json::json!({"type": "x"})),
+            None
+        );
+
         // Capabilities serialized before the flag existed still parse, with it off.
         let mut old = serde_json::to_value(ModelCapabilities::default()).unwrap();
         old.as_object_mut()

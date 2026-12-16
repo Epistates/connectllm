@@ -48,6 +48,15 @@ pub(crate) mod open_responses;
 pub(crate) mod openai_chat;
 mod rerank;
 pub(crate) mod sse;
+#[cfg(any(
+    feature = "openai",
+    feature = "local",
+    feature = "anthropic",
+    feature = "gemini",
+    feature = "gemini-interactions",
+    feature = "bedrock"
+))]
+pub(crate) mod tool_changes;
 #[cfg(feature = "vertex")]
 mod vertex;
 

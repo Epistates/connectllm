@@ -122,6 +122,20 @@ pub(crate) const BLOCK_BINDING_BETA: &str = "thinking-binding-controls-2026-08-0
 #[cfg(feature = "anthropic")]
 pub(crate) const CLEAR_AT_BETA: &str = "mid-conversation-system-clear-at-2026-08-21";
 
+/// The beta flag a tool change that defines a tool in a system message needs. It also covers
+/// changes that only name tools.
+#[cfg(feature = "anthropic")]
+pub(crate) const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
+
+/// The beta flag a tool change that only names declared tools needs, on platforms without
+/// `inline-tools-2026-09-15`.
+#[cfg(feature = "anthropic")]
+pub(crate) const TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
+
+/// The beta flag an `mcp_toolset` defined in a tool change needs beside `INLINE_TOOLS_BETA`.
+#[cfg(feature = "anthropic")]
+pub(crate) const MCP_CLIENT_BETA: &str = "mcp-client-2026-09-15";
+
 /// What one Claude model accepts, from a single table that the Anthropic Messages and Bedrock
 /// Converse adapters both consult, so their rules can't drift apart.
 ///

@@ -235,6 +235,17 @@ pub struct ToolDefinition {
     /// Cache breakpoint after this tool's definition, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
+    /// Keep the tool out of the model's context until a message or a tool search result
+    /// refers to it (Anthropic `defer_loading`). Offer it later with a
+    /// [`ContentBlock::ToolAddition`](crate::ContentBlock::ToolAddition) that names it. A
+    /// deferred tool can be added, changed or removed without invalidating the thinking
+    /// already in the conversation (see
+    /// [`ModelCapabilities::preserved_thinking`](crate::ModelCapabilities::preserved_thinking)).
+    /// Declare at least one tool that is not deferred. Protocols other than Anthropic Messages
+    /// send the tool as an ordinary one and note it in the response's warnings. Defaults to
+    /// `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defer_loading: bool,
 }
 
 impl ToolDefinition {
@@ -246,6 +257,7 @@ impl ToolDefinition {
             parameters,
             strict: false,
             cache_control: None,
+            defer_loading: false,
         }
     }
 
@@ -266,6 +278,13 @@ impl ToolDefinition {
     #[must_use]
     pub fn with_cache_control(mut self, cache_control: CacheControl) -> Self {
         self.cache_control = Some(cache_control);
+        self
+    }
+
+    /// Sets [`defer_loading`](Self::defer_loading).
+    #[must_use]
+    pub fn with_defer_loading(mut self, defer_loading: bool) -> Self {
+        self.defer_loading = defer_loading;
         self
     }
 }

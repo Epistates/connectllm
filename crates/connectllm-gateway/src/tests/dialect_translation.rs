@@ -9,8 +9,8 @@ use crate::dialects::{
 use crate::error::GatewayError;
 use connectllm_core::{
     BuiltinTool, ChatResponse, ContentBlock, FinishReason, MediaKind, MediaSource, Message,
-    OpaqueToken, ReasoningBlock, ResponseMeta, Role, StreamEvent, ToolChoice, ToolResultContent,
-    Usage,
+    OpaqueToken, ReasoningBlock, ResponseMeta, Role, StreamEvent, ToolChoice, ToolOffer,
+    ToolReference, ToolResultContent, Usage,
 };
 use serde_json::{Value, json};
 
@@ -1187,4 +1187,70 @@ fn anthropic_ingress_keeps_the_fields_of_documents_images_and_tool_results() {
         if item["type"] == "search_result"));
     assert!(matches!(&content[2], ToolResultContent::Opaque { item, .. }
         if item["tool_name"] == "get_weather"));
+}
+
+#[test]
+fn anthropic_ingress_reads_tool_changes_and_deferred_tools() {
+    let parsed = anthropic_messages_value(&json!({
+        "model": "m", "max_tokens": 10,
+        "tools": [
+            {"name": "calc", "input_schema": {"type": "object"}},
+            {"name": "search_tickets", "input_schema": {"type": "object"}, "defer_loading": true}
+        ],
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": [
+                {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "search_tickets"}},
+                {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {
+                    "name": "get_weather", "description": "d",
+                    "input_schema": {"type": "object"}, "defer_loading": true}}},
+                {"type": "tool_addition", "tool": {"type": "tool_definition",
+                    "definition": {"type": "mcp_toolset", "mcp_server_name": "calendar"}}},
+                {"type": "tool_addition", "tool": {"type": "mcp_toolset_reference", "server_name": "calendar"}},
+                {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "calc"}},
+                {"type": "tool_removal", "tool": {"type": "mcp_tool_reference",
+                    "server_name": "calendar", "name": "delete"}}
+            ]}
+        ]
+    }))
+    .unwrap();
+    assert!(!parsed.request.tools[0].defer_loading);
+    assert!(parsed.request.tools[1].defer_loading);
+    let msg = &parsed.request.messages[1];
+    assert_eq!(msg.role, Role::System);
+    assert_eq!(msg.clear_at, Some(connectllm_core::ClearAt::Never));
+    let c = &msg.content;
+    assert!(matches!(&c[0], ContentBlock::ToolAddition {
+        tool: ToolOffer::Reference { tool: ToolReference::Tool { name } } } if name == "search_tickets"));
+    assert!(matches!(&c[1], ContentBlock::ToolAddition {
+        tool: ToolOffer::Definition { definition } }
+        if definition.name == "get_weather" && definition.defer_loading
+            && definition.description.as_deref() == Some("d")));
+    assert!(matches!(&c[2], ContentBlock::ToolAddition {
+        tool: ToolOffer::Raw { definition } } if definition["type"] == "mcp_toolset"));
+    assert!(matches!(
+        &c[3],
+        ContentBlock::ToolAddition {
+            tool: ToolOffer::Reference {
+                tool: ToolReference::McpToolset { .. }
+            }
+        }
+    ));
+    assert!(
+        matches!(&c[4], ContentBlock::ToolRemoval { tool: ToolReference::Tool { name } }
+        if name == "calc")
+    );
+    assert!(matches!(
+        &c[5],
+        ContentBlock::ToolRemoval {
+            tool: ToolReference::McpTool { .. }
+        }
+    ));
+
+    let bad = anthropic_messages_value(&json!({
+        "model": "m", "max_tokens": 10,
+        "messages": [{"role": "system", "content": [
+            {"type": "tool_removal", "tool": {"type": "hologram"}}]}]
+    }));
+    assert!(bad.is_err());
 }

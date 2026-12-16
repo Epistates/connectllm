@@ -1,9 +1,10 @@
 use crate::protocols::anthropic_context;
 use crate::protocols::claude::{
     BLOCK_BINDING_BETA, CLEAR_AT_BETA, ClaudeRules, DEFAULT_MAX_TOKENS, FAST_MODE_BETA, FastMode,
-    apply_block_binding, degrade, downgrade_forced_tool_choice, drop_prefill,
-    enforce_claude_sampling, excess_cache_breakpoints, map_claude_stop_reason, parse_claude_model,
-    plan_claude_thinking, strip_thinking_incompatible_sampling,
+    INLINE_TOOLS_BETA, MCP_CLIENT_BETA, TOOL_CHANGES_BETA, apply_block_binding, degrade,
+    downgrade_forced_tool_choice, drop_prefill, enforce_claude_sampling, excess_cache_breakpoints,
+    map_claude_stop_reason, parse_claude_model, plan_claude_thinking,
+    strip_thinking_incompatible_sampling,
 };
 use crate::protocols::sse::{SseFrame, SseParser};
 use crate::protocols::{
@@ -19,8 +20,8 @@ use connectllm_core::{
     DiscoveredModel, ErrorProvenance, FinishReason, InputTransformation, LlmError, MediaKind,
     MediaSource, Message, ModelCapabilities, ModelDiscovery, OpaqueToken, RawHttpRequest,
     ReasoningBlock, ResponseMeta, Role, StreamEvent, TokenCountInput, TokenCountModel,
-    TokenCountRequest, TokenCountResponse, ToolChoice, ToolResultContent, Usage, UsageIteration,
-    WireProtocol,
+    TokenCountRequest, TokenCountResponse, ToolChoice, ToolDefinition, ToolOffer,
+    ToolResultContent, Usage, UsageIteration, WireProtocol,
 };
 use futures_util::StreamExt;
 use http::Method;
@@ -172,6 +173,55 @@ impl AnthropicAdapter {
         }) {
             push_unique(CLEAR_AT_BETA);
         }
+        // A tool change needs `inline-tools-2026-09-15` when it defines a tool in the message
+        // and `mid-conversation-tool-changes-2026-07-01` when it only names declared tools. A
+        // newer beta of either family that the caller configured includes the one added here.
+        if rules.is_none_or(|r| r.mid_conversation_system) {
+            let mut defines = false;
+            let mut mcp_toolset = false;
+            let mut names = false;
+            for block in req
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::System)
+                .flat_map(|m| &m.content)
+            {
+                match block {
+                    ContentBlock::ToolAddition {
+                        tool: ToolOffer::Definition { .. },
+                    } => defines = true,
+                    ContentBlock::ToolAddition {
+                        tool: ToolOffer::Raw { definition },
+                    } => {
+                        defines = true;
+                        mcp_toolset |=
+                            definition.get("type").and_then(Value::as_str) == Some("mcp_toolset");
+                    }
+                    ContentBlock::ToolAddition { .. } | ContentBlock::ToolRemoval { .. } => {
+                        names = true
+                    }
+                    _ => {}
+                }
+            }
+            let has = |prefix: &str| {
+                self.beta_headers
+                    .iter()
+                    .flat_map(|b| b.split(','))
+                    .any(|b| b.trim().starts_with(prefix))
+            };
+            if defines && !has("inline-tools-") {
+                push_unique(INLINE_TOOLS_BETA);
+            } else if names
+                && !defines
+                && !has("inline-tools-")
+                && !has("mid-conversation-tool-changes-")
+            {
+                push_unique(TOOL_CHANGES_BETA);
+            }
+            if mcp_toolset && !has("mcp-client-") {
+                push_unique(MCP_CLIENT_BETA);
+            }
+        }
         // The Files API and one-hour cache TTLs are generally available and need no beta.
         if req.speed.as_deref() == Some("fast")
             && ClaudeRules::for_model(&req.model).is_some_and(|r| r.fast_mode == FastMode::Beta)
@@ -312,6 +362,20 @@ impl AnthropicAdapter {
 
         let rules = ClaudeRules::for_model_or_legacy(&req.model);
         let known_model = ClaudeRules::for_model(&req.model).is_some();
+        // A model that takes no system message in the middle of a conversation gets the tool
+        // changes as part of its tool list.
+        let folded = if known_model && !rules.mid_conversation_system {
+            crate::protocols::tool_changes::fold_tool_changes(
+                ctx,
+                &self.endpoint_id,
+                "Anthropic Messages on this model",
+                req,
+                &mut warnings,
+            )?
+        } else {
+            None
+        };
+        let req = folded.as_ref().unwrap_or(req);
         if req.logprobs.is_some() {
             match ctx.degradation {
                 connectllm_core::DegradationPolicy::WarnAndDrop => {
@@ -333,7 +397,10 @@ impl AnthropicAdapter {
 
         for msg in &req.messages {
             match msg.role {
-                Role::System if msg.clear_at.is_some() => {
+                Role::System
+                    if msg.clear_at.is_some()
+                        || crate::protocols::tool_changes::has_tool_change(msg) =>
+                {
                     if let Some(entry) = self.encode_in_place_system(
                         ctx,
                         req,
@@ -515,6 +582,12 @@ impl AnthropicAdapter {
                                 }
                             }
                             ContentBlock::Compaction { .. } => {}
+                            ContentBlock::ToolAddition { .. }
+                            | ContentBlock::ToolRemoval { .. } => {
+                                return Err(LlmError::invalid_request(
+                                    "tool changes belong in a system message; a user or assistant message cannot hold one",
+                                ));
+                            }
                             ContentBlock::Opaque { provider, item } => {
                                 if let Some(item) = crate::protocols::replay_opaque(
                                     "anthropic",
@@ -590,19 +663,7 @@ impl AnthropicAdapter {
             .tools
             .iter()
             .map(|t| {
-                let mut tool = json!({
-                    "name": t.name,
-                    "input_schema": t.parameters,
-                });
-                if t.strict {
-                    tool["strict"] = Value::Bool(true);
-                }
-                if let Some(desc) = &t.description {
-                    tool["description"] = Value::String(desc.clone());
-                }
-                if let Some(cc) = &t.cache_control {
-                    tool["cache_control"] = encode_cache_control(cc);
-                }
+                let mut tool = encode_tool_definition(t);
                 // Stream tool arguments as they are generated rather than in one burst.
                 if eager_input_streaming && !t.strict {
                     tool["eager_input_streaming"] = Value::Bool(true);
@@ -1072,6 +1133,15 @@ impl AnthropicAdapter {
         let turn_scoped = msg.clear_at == Some(ClearAt::NextUserMessage);
         let mut blocks = Vec::new();
         for block in &msg.content {
+            if crate::protocols::tool_changes::is_tool_change(block) {
+                if turn_scoped {
+                    return Err(LlmError::invalid_request(
+                        "a tool change cannot be in a turn-scoped system message (`clear_at: next_user_message`); send it with `clear_at: never`",
+                    ));
+                }
+                blocks.extend(encode_tool_change(block));
+                continue;
+            }
             let ContentBlock::Text {
                 text,
                 cache_control,
@@ -1347,6 +1417,52 @@ fn has_toolset(tools: &[Value], name: &str) -> bool {
     tools.iter().any(|t| {
         t.get("type").and_then(Value::as_str) == Some("mcp_toolset")
             && t.get("mcp_server_name").and_then(Value::as_str) == Some(name)
+    })
+}
+
+/// A client tool as the Messages API takes it, in `tools` or in a `tool_addition`.
+fn encode_tool_definition(t: &ToolDefinition) -> Value {
+    let mut tool = json!({
+        "name": t.name,
+        "input_schema": t.parameters,
+    });
+    if t.strict {
+        tool["strict"] = Value::Bool(true);
+    }
+    if let Some(desc) = &t.description {
+        tool["description"] = Value::String(desc.clone());
+    }
+    if let Some(cc) = &t.cache_control {
+        tool["cache_control"] = encode_cache_control(cc);
+    }
+    if t.defer_loading {
+        tool["defer_loading"] = Value::Bool(true);
+    }
+    tool
+}
+
+/// A tool change as a content block of an in-place system message.
+fn encode_tool_change(block: &ContentBlock) -> Option<Value> {
+    Some(match block {
+        ContentBlock::ToolAddition { tool } => {
+            let tool = match tool {
+                ToolOffer::Reference { tool } => tool.to_wire(),
+                ToolOffer::Definition { definition } => json!({
+                    "type": "tool_definition",
+                    "definition": encode_tool_definition(definition),
+                }),
+                ToolOffer::Raw { definition } => json!({
+                    "type": "tool_definition",
+                    "definition": definition,
+                }),
+                _ => return None,
+            };
+            json!({ "type": "tool_addition", "tool": tool })
+        }
+        ContentBlock::ToolRemoval { tool } => {
+            json!({ "type": "tool_removal", "tool": tool.to_wire() })
+        }
+        _ => return None,
     })
 }
 

@@ -283,6 +283,15 @@ impl BedrockConverseAdapter {
         req: &ChatRequest,
     ) -> Result<(Value, Option<String>, Vec<String>), LlmError> {
         let mut warnings = Vec::new();
+        // Converse takes no system message in the middle of a conversation.
+        let folded = crate::protocols::tool_changes::fold_tool_changes(
+            ctx,
+            &self.endpoint_id,
+            "AWS Bedrock Converse",
+            req,
+            &mut warnings,
+        )?;
+        let req = folded.as_ref().unwrap_or(req);
         let caps = self.capabilities(&req.model);
         let schema_plan = preflight_response_format(
             WireProtocol::BedrockConverse,

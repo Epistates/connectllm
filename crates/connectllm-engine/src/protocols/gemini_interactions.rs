@@ -177,6 +177,14 @@ impl GeminiInteractionsAdapter {
         req: &ChatRequest,
     ) -> Result<(Value, Vec<String>), LlmError> {
         let mut warnings = Vec::new();
+        let folded = crate::protocols::tool_changes::fold_tool_changes(
+            ctx,
+            &self.endpoint_id,
+            "Gemini Interactions",
+            req,
+            &mut warnings,
+        )?;
+        let req = folded.as_ref().unwrap_or(req);
         let model = normalize_gemini_model(&req.model);
         let caps = self
             .capabilities

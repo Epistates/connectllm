@@ -134,6 +134,14 @@ impl OpenResponsesAdapter {
         stream: bool,
     ) -> Result<(Value, Vec<String>), LlmError> {
         let mut warnings = Vec::new();
+        let folded = crate::protocols::tool_changes::fold_tool_changes(
+            ctx,
+            &self.endpoint_id,
+            "OpenAI Responses",
+            req,
+            &mut warnings,
+        )?;
+        let req = folded.as_ref().unwrap_or(req);
         let caps = self.capabilities.get(&req.model);
         let schema_plan = preflight_response_format(
             WireProtocol::OpenResponses,
