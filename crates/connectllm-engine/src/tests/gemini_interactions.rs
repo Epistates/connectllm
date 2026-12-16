@@ -40,7 +40,7 @@ fn client(base: &str) -> crate::Client {
 
 fn signed_thought(summary: &str, signature: &str) -> ContentBlock {
     let mut block = ReasoningBlock::default();
-    block.summary = Some(summary.into());
+    block.summary = vec![summary.into()];
     block.signature = Some(OpaqueToken::new("gemini_interactions", signature));
     ContentBlock::Reasoning(block)
 }
@@ -53,6 +53,31 @@ fn call(id: &str, name: &str, input: Value) -> ContentBlock {
         provider_item_id: None,
         extra: Default::default(),
     }
+}
+
+/// A signed thought goes back with one summary text item per stored part.
+#[test]
+fn interactions_thought_summary_keeps_its_parts() {
+    let mut block = ReasoningBlock::default();
+    block.summary = vec!["First.".into(), "Second.".into()];
+    block.signature = Some(OpaqueToken::new("gemini_interactions", "sig_2"));
+    let req = ChatRequest::new(
+        "gemini-4-carbon",
+        vec![
+            Message::user("Q"),
+            Message::new(Role::Assistant, vec![ContentBlock::Reasoning(block)]),
+            Message::user("Go on"),
+        ],
+    );
+    let (body, _) = adapter()
+        .build_request_body(&strict("gemini-4-carbon"), &req)
+        .unwrap();
+    assert_eq!(
+        body["input"][1],
+        json!({"type": "thought", "signature": "sig_2",
+               "summary": [{"type": "text", "text": "First."},
+                           {"type": "text", "text": "Second."}]})
+    );
 }
 
 /// A conversation with every kind of content goes out as the documented steps, with the
@@ -297,7 +322,7 @@ async fn interactions_unary_response_decodes_and_replays() {
     assert_eq!(resp.usage.service_tier.as_deref(), Some("standard"));
     let reasoning = resp.reasoning_blocks();
     assert_eq!(reasoning.len(), 1);
-    assert_eq!(reasoning[0].summary.as_deref(), Some("Need weather"));
+    assert_eq!(reasoning[0].summary, ["Need weather"]);
     assert_eq!(
         resp.tool_uses(),
         vec![("fc_1", "get_weather", &json!({"city": "Paris"}))]
@@ -560,7 +585,7 @@ async fn interactions_stream_decodes_steps_into_one_message() {
     assert_eq!(resp.usage.input_tokens, 45);
     assert_eq!(resp.usage.output_tokens, 20);
     let reasoning = resp.reasoning_blocks();
-    assert_eq!(reasoning[0].summary.as_deref(), Some("Plan"));
+    assert_eq!(reasoning[0].summary, ["Plan"]);
     assert_eq!(
         reasoning[0].signature,
         Some(OpaqueToken::new("gemini_interactions", "sig_t"))

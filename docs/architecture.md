@@ -46,6 +46,9 @@ Every crate uses edition 2024, MSRV 1.89, and forbids `unsafe` code.
   encrypted reasoning, Anthropic signatures and redacted thinking, and Gemini thought signatures are
   replayed on the next turn. In a stream, `ReasoningStart` names a reasoning block's item id as the
   block opens (OpenAI Responses), before its deltas and its closing `ReasoningSignature`.
+  `ReasoningBlock::summary` holds one string per summary part, and adapters replay the parts as
+  they came; `summary_text()` joins them for display. A stream's `ReasoningDelta` names the part
+  each summary delta extends in `summary_index`.
 - **Streaming**: every stream ends with exactly one `MessageEnd` or one error. A stream cut off
   before its terminal event ends with a transient error, never with a made-up `Stop`.
   `StreamAccumulator` folds events into a `ChatResponse`; `try_finish` rejects tool calls whose

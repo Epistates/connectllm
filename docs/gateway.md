@@ -256,7 +256,8 @@ on the part they were issued on: the `functionCall` or text part, not a separate
 accumulators rebuild the unary response:
 - Responses streams send `response.created` and `response.in_progress`, numbered events
   (`sequence_number`), `output_item.added`/`done` with whole items, content part, text,
-  function call argument and reasoning summary events, and end with `response.completed`,
+  function call argument and reasoning summary events (one summary part per upstream part,
+  numbered by `summary_index`), and end with `response.completed`,
   `response.incomplete` (`max_output_tokens` or `content_filter`) or `response.failed`.
 - Anthropic streams start with a full `message_start` message and a `ping`, number content
   blocks contiguously, and report `refusal` (with `stop_details`), `pause_turn` and

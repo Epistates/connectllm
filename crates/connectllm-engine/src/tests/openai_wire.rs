@@ -1252,12 +1252,142 @@ fn stream_names_a_reasoning_item_before_its_summary() {
     let ContentBlock::Reasoning(rb) = &resp.message.content[0] else {
         panic!("reasoning first");
     };
-    assert_eq!(rb.summary.as_deref(), Some("Plan."));
+    assert_eq!(rb.summary, ["Plan."]);
     let sig = rb.signature.as_ref().unwrap();
     assert_eq!(
         (sig.value.as_str(), sig.item_id.as_deref()),
         ("enc", Some("rs_1"))
     );
+}
+
+/// The `reasoning` input item the adapter replays for `resp`'s reasoning block.
+fn replayed_reasoning_item(resp: &ChatResponse) -> Value {
+    let req = ChatRequest::new(
+        "gpt-6.2-sol",
+        vec![
+            Message::user("Q"),
+            resp.message.clone(),
+            Message::user("Go on"),
+        ],
+    );
+    let (body, _) = responses()
+        .build_request_body(&strict("gpt-6.2-sol"), &req, false)
+        .unwrap();
+    body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "reasoning")
+        .cloned()
+        .expect("a replayed reasoning item")
+}
+
+/// A reasoning item with several summary parts, as OpenAI returns it.
+fn multi_part_reasoning_item() -> Value {
+    json!({"type": "reasoning", "id": "rs_7", "encrypted_content": "enc_7",
+           "summary": [{"type": "summary_text", "text": "**Plan**\n\nRead the file."},
+                       {"type": "summary_text", "text": "**Check**\nRun the tests."},
+                       {"type": "summary_text", "text": ""}]})
+}
+
+#[test]
+fn reasoning_summary_parts_replay_as_the_same_parts() {
+    let body = json!({"id": "resp_7", "model": "gpt-6.2-sol", "status": "completed",
+        "output": [multi_part_reasoning_item(),
+                   {"type": "message", "id": "msg_7", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Done."}]}],
+        "usage": {"input_tokens": 3, "output_tokens": 2}});
+    let resp = responses()
+        .parse_response(body.to_string().as_bytes(), None, 1, Vec::new())
+        .unwrap();
+    let ContentBlock::Reasoning(rb) = &resp.message.content[0] else {
+        panic!("reasoning first");
+    };
+    assert_eq!(
+        rb.summary,
+        [
+            "**Plan**\n\nRead the file.",
+            "**Check**\nRun the tests.",
+            ""
+        ]
+    );
+    let item = replayed_reasoning_item(&resp);
+    let original = multi_part_reasoning_item();
+    assert_eq!(item["summary"], original["summary"]);
+    assert_eq!(item["id"], "rs_7");
+    assert_eq!(item["encrypted_content"], "enc_7");
+}
+
+#[test]
+fn streamed_reasoning_summary_parts_stay_apart_and_replay_exactly() {
+    let part = |event: &str, index: u64, extra: Value| {
+        let mut frame = json!({"type": event, "output_index": 0, "item_id": "rs_7",
+                               "summary_index": index});
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        frame
+    };
+    let added = |i| {
+        part(
+            "response.reasoning_summary_part.added",
+            i,
+            json!({"part": {"type": "summary_text", "text": ""}}),
+        )
+    };
+    let delta = |i, d: &str| {
+        part(
+            "response.reasoning_summary_text.delta",
+            i,
+            json!({"delta": d}),
+        )
+    };
+    let frames = [
+        json!({"type": "response.created",
+               "response": {"id": "resp_7", "model": "gpt-6.2-sol", "status": "in_progress"}}),
+        json!({"type": "response.output_item.added", "output_index": 0,
+               "item": {"type": "reasoning", "id": "rs_7", "summary": []}}),
+        added(0),
+        delta(0, "**Plan**\n\nRead"),
+        delta(0, " the file."),
+        added(1),
+        delta(1, "**Check**\n"),
+        delta(1, "Run the tests."),
+        // A part that opens and gets no text still comes back.
+        added(2),
+        json!({"type": "response.output_item.done", "output_index": 0,
+               "item": multi_part_reasoning_item()}),
+        json!({"type": "response.completed",
+               "response": {"id": "resp_7", "status": "completed",
+                            "usage": {"input_tokens": 3, "output_tokens": 2}}}),
+    ];
+    let mut dec =
+        OpenResponsesStreamDecoder::new("openai".into(), "gpt-6.2-sol".into(), None, Vec::new());
+    let mut events = dec.push_bytes(sse(&frames).as_bytes());
+    events.extend(dec.finish());
+    let (resp, seen) = accumulate(events);
+    let indices: Vec<usize> = seen
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ReasoningDelta { summary_index, .. } => Some(*summary_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(indices, [0, 0, 0, 1, 1, 1, 2]);
+    let ContentBlock::Reasoning(rb) = &resp.message.content[0] else {
+        panic!("reasoning first");
+    };
+    assert_eq!(
+        rb.summary,
+        [
+            "**Plan**\n\nRead the file.",
+            "**Check**\nRun the tests.",
+            ""
+        ]
+    );
+    let item = replayed_reasoning_item(&resp);
+    assert_eq!(item["summary"], multi_part_reasoning_item()["summary"]);
 }
 
 #[tokio::test]

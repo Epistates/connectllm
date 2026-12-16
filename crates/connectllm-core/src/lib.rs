@@ -424,6 +424,7 @@ mod tests {
             block_index: 0,
             text_delta: Some("Step 1. ".into()),
             summary_delta: None,
+            summary_index: 0,
         });
         acc.push(&StreamEvent::ReasoningSignature {
             block_index: 0,
@@ -498,12 +499,66 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_summary_serializes_as_parts_and_reads_the_old_string() {
+        let block = ReasoningBlock {
+            summary: vec!["One.".into(), "Two.".into()],
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&block).unwrap();
+        assert_eq!(json["summary"], serde_json::json!(["One.", "Two."]));
+        let back: ReasoningBlock = serde_json::from_value(json).unwrap();
+        assert_eq!(back, block);
+        assert_eq!(back.summary_text().as_deref(), Some("One.\n\nTwo."));
+
+        // Before 0.2 the summary was one string, or absent.
+        let old: ReasoningBlock =
+            serde_json::from_str(r#"{"summary":"One.\nTwo.","redacted":false}"#).unwrap();
+        assert_eq!(old.summary, ["One.\nTwo."]);
+        for absent in [r#"{"summary":null}"#, "{}"] {
+            let old: ReasoningBlock = serde_json::from_str(absent).unwrap();
+            assert!(old.summary.is_empty(), "{absent}");
+            assert_eq!(old.summary_text(), None);
+        }
+        let empty = serde_json::to_value(ReasoningBlock::default()).unwrap();
+        assert!(empty.get("summary").is_none());
+    }
+
+    #[test]
+    fn stream_accumulator_keeps_summary_parts_apart() {
+        let mut acc = StreamAccumulator::new();
+        for (summary_index, delta) in [(0, "A"), (0, "b"), (1, ""), (1, "C"), (2, ""), (1, "d")] {
+            acc.push(&StreamEvent::ReasoningDelta {
+                block_index: 0,
+                text_delta: None,
+                summary_delta: Some(delta.into()),
+                summary_index,
+            });
+        }
+        let resp = acc.finish();
+        assert_eq!(resp.reasoning_blocks()[0].summary, ["Ab", "Cd", ""]);
+
+        // An event without the index reads as part 0.
+        let ev: StreamEvent = serde_json::from_str(
+            r#"{"event":"reasoning_delta","block_index":0,"summary_delta":"x"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ev,
+            StreamEvent::ReasoningDelta {
+                summary_index: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn stream_accumulator_appends_chunked_reasoning_signature() {
         let mut acc = StreamAccumulator::new();
         acc.push(&StreamEvent::ReasoningDelta {
             block_index: 0,
             text_delta: Some("thinking".into()),
             summary_delta: None,
+            summary_index: 0,
         });
         acc.push(&StreamEvent::ReasoningSignature {
             block_index: 0,
@@ -532,6 +587,7 @@ mod tests {
             block_index: 0,
             text_delta: Some("think".into()),
             summary_delta: None,
+            summary_index: 0,
         });
         // An adapter that reuses index 0 for the answer text must not lose it.
         acc.push(&StreamEvent::TextDelta {

@@ -1188,7 +1188,7 @@ impl ChatResponse {
         let joined: String = self
             .reasoning_blocks()
             .into_iter()
-            .filter_map(|r| r.text.as_deref().or(r.summary.as_deref()))
+            .filter_map(|r| r.text.clone().or_else(|| r.summary_text()))
             .collect::<Vec<_>>()
             .join("\n");
         if joined.is_empty() {

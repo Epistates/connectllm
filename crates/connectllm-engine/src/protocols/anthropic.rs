@@ -1855,6 +1855,7 @@ impl AnthropicStreamDecoder {
                                     block_index: idx,
                                     text_delta: Some(t.to_string()),
                                     summary_delta: None,
+                                    summary_index: 0,
                                 }));
                             }
                         }

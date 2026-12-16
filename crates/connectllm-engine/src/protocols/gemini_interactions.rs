@@ -279,13 +279,17 @@ impl GeminiInteractionsAdapter {
                         };
                         flush(&mut steps, &mut content);
                         let mut thought = json!({ "type": "thought", "signature": sig.value });
-                        if let Some(summary) = rb
-                            .summary
-                            .as_deref()
-                            .or(rb.text.as_deref())
-                            .filter(|s| !s.is_empty())
-                        {
-                            thought["summary"] = json!([{ "type": "text", "text": summary }]);
+                        let parts: Vec<Value> = if rb.summary.is_empty() {
+                            rb.text.iter().cloned().collect()
+                        } else {
+                            rb.summary.clone()
+                        }
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|text| json!({ "type": "text", "text": text }))
+                        .collect();
+                        if !parts.is_empty() {
+                            thought["summary"] = Value::Array(parts);
                         }
                         steps.push(thought);
                     }
@@ -884,12 +888,15 @@ fn push_step_blocks(step: &Value, blocks: &mut Vec<ContentBlock>, saw_tool_call:
                 .filter_map(|c| c["text"].as_str())
                 .collect();
             let mut block = ReasoningBlock::default();
-            block.summary = (!summary.is_empty()).then_some(summary);
+            // One part, as streaming builds it: this API's deltas carry no part index.
+            if !summary.is_empty() {
+                block.summary = vec![summary];
+            }
             block.signature = step["signature"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(|s| OpaqueToken::new(PROTOCOL, s));
-            if block.summary.is_some() || block.signature.is_some() {
+            if !block.summary.is_empty() || block.signature.is_some() {
                 blocks.push(ContentBlock::Reasoning(block));
             }
         }
@@ -1338,6 +1345,7 @@ impl InteractionsStreamDecoder {
                         block_index: block,
                         text_delta: None,
                         summary_delta: Some(summary),
+                        summary_index: 0,
                     }));
                 }
                 OpenStep::Thought {
@@ -1412,6 +1420,7 @@ impl InteractionsStreamDecoder {
                         block_index: block,
                         text_delta: None,
                         summary_delta: Some(text.to_string()),
+                        summary_index: 0,
                     }));
                 }
             }

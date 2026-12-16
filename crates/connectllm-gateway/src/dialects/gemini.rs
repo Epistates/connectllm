@@ -10,8 +10,8 @@
 
 use super::content::{decode_base64, media_kind, string_list};
 use super::{
-    IngressDialect, ParsedIngressRequest, ToolBuffer, drop_opaque, envelope, parse_effort,
-    restrict_tools, sse_data, str_field,
+    IngressDialect, ParsedIngressRequest, ReasoningFlattener, ToolBuffer, drop_opaque, envelope,
+    parse_effort, restrict_tools, sse_data, str_field,
 };
 use connectllm_core::{
     BuiltinTool, ChatRequest, ChatResponse, ContentBlock, FinishReason, MediaSource, Message,
@@ -476,8 +476,8 @@ pub(super) fn render_gemini_generate(resp: &ChatResponse) -> Value {
             ContentBlock::Reasoning(rb) => {
                 let text = rb
                     .text
-                    .as_deref()
-                    .or(rb.summary.as_deref())
+                    .clone()
+                    .or_else(|| rb.summary_text())
                     .filter(|t| !t.is_empty());
                 match (text, signature_value(rb.signature.as_ref(), rb.redacted)) {
                     (Some(text), sig) => {
@@ -525,6 +525,7 @@ pub(super) struct GeminiSse {
     tools: ToolBuffer,
     pending: Option<String>,
     thought_blocks: HashSet<usize>,
+    reasoning: ReasoningFlattener,
 }
 
 fn chunk(parts: Vec<Value>) -> String {
@@ -552,11 +553,14 @@ impl GeminiSse {
                 block_index,
                 text_delta,
                 summary_delta,
+                summary_index,
             } => {
-                let txt = text_delta
-                    .as_deref()
-                    .or(summary_delta.as_deref())
-                    .unwrap_or_default();
+                let txt = self.reasoning.text(
+                    *block_index,
+                    text_delta.as_deref(),
+                    summary_delta.as_deref(),
+                    *summary_index,
+                );
                 if !txt.is_empty() {
                     if let Some(prev) = self.pending.take() {
                         frames.push(chunk(vec![json!({"text": "", "thoughtSignature": prev})]));

@@ -795,16 +795,19 @@ impl OpenResponsesAdapter {
                 outcome.note_item(item_type);
                 match item_type {
                     "reasoning" => {
+                        // One string per part, so replay sends back the same parts.
                         let summary = item
                             .get("summary")
                             .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|s| s.get("text").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
+                            .into_iter()
+                            .flatten()
+                            .map(|part| {
+                                part.get("text")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string()
                             })
-                            .filter(|s| !s.is_empty());
+                            .collect();
                         let signature = reasoning_token(item);
                         blocks.push(ContentBlock::Reasoning({
                             let mut block = ReasoningBlock::default();
@@ -1167,7 +1170,8 @@ pub fn compaction_token(item: &Value) -> Option<OpaqueToken> {
 }
 
 /// Rebuilds a `reasoning` input item for replay: `id`, `summary` (always present, `[]` when
-/// empty) and `encrypted_content` when the original response carried it.
+/// empty, one `summary_text` part per stored part) and `encrypted_content` when the original
+/// response carried it.
 fn reasoning_input_item(rb: &ReasoningBlock) -> Option<Value> {
     let sig = rb
         .signature
@@ -1392,6 +1396,14 @@ impl OpenResponsesStreamDecoder {
     }
 }
 
+/// The `summary_index` of a reasoning summary event, 0 when absent.
+fn summary_index(val: &Value) -> usize {
+    val.get("summary_index")
+        .and_then(Value::as_u64)
+        .and_then(|i| usize::try_from(i).ok())
+        .unwrap_or(0)
+}
+
 fn output_index_key(val: &Value) -> Option<String> {
     val.get("output_index")
         .and_then(Value::as_u64)
@@ -1511,6 +1523,16 @@ impl OpenResponsesStreamDecoder {
                         }
                     }
                 }
+                "response.reasoning_summary_part.added" => {
+                    // Opens the part, so an empty part still comes back on replay.
+                    let idx = self.delta_block(&val);
+                    out.push(Ok(StreamEvent::ReasoningDelta {
+                        block_index: idx,
+                        text_delta: None,
+                        summary_delta: Some(String::new()),
+                        summary_index: summary_index(&val),
+                    }));
+                }
                 "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                     if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                         self.meta.mark_first_token();
@@ -1520,6 +1542,7 @@ impl OpenResponsesStreamDecoder {
                             block_index: idx,
                             text_delta: (!summary).then(|| delta.to_string()),
                             summary_delta: summary.then(|| delta.to_string()),
+                            summary_index: if summary { summary_index(&val) } else { 0 },
                         }));
                     }
                 }

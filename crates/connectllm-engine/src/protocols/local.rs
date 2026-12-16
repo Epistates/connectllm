@@ -1063,6 +1063,7 @@ impl LmStudioStreamDecoder {
                             block_index: idx,
                             text_delta: Some(content.to_string()),
                             summary_delta: None,
+                            summary_index: 0,
                         }));
                     }
                 }

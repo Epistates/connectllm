@@ -131,9 +131,18 @@ pub struct ReasoningBlock {
     /// Full reasoning trace (Anthropic thinking, Gemini thoughts, DeepSeek/Qwen R1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Provider-summarized CoT (OpenAI Responses reasoning summaries).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
+    /// Provider-summarized CoT, one string per summary part in the provider's order (OpenAI
+    /// Responses `summary_text` parts, Gemini Interactions thought summaries).
+    ///
+    /// Adapters replay the parts as they came, so keep them as they are. Use
+    /// [`summary_text`](Self::summary_text) to read the summary as one string. Older JSON with
+    /// a single string here reads as one part.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "summary_parts_serde::deserialize"
+    )]
+    pub summary: Vec<String>,
     /// Cryptographic or encrypted token needed for lossless multi-turn continuation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<OpaqueToken>,
@@ -147,10 +156,47 @@ impl ReasoningBlock {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
             text: Some(text.into()),
-            summary: None,
+            summary: Vec::new(),
             signature: None,
             redacted: false,
         }
+    }
+
+    /// Text placed between summary parts by [`summary_text`](Self::summary_text). Gateway
+    /// dialects that flatten a streamed summary use it too, so both read the same.
+    pub const SUMMARY_PART_SEPARATOR: &'static str = "\n\n";
+
+    /// The summary parts joined with [`SUMMARY_PART_SEPARATOR`](Self::SUMMARY_PART_SEPARATOR),
+    /// or `None` when there are none or all are empty. For display; replay uses the parts.
+    pub fn summary_text(&self) -> Option<String> {
+        if self.summary.iter().all(String::is_empty) {
+            return None;
+        }
+        Some(self.summary.join(Self::SUMMARY_PART_SEPARATOR))
+    }
+}
+
+/// Reads [`ReasoningBlock::summary`] from an array of strings, or from the single string (or
+/// null) that versions before 0.2 wrote.
+mod summary_parts_serde {
+    use serde::{Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Parts {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(match Option::<Parts>::deserialize(deserializer)? {
+            None => Vec::new(),
+            Some(Parts::One(text)) => vec![text],
+            Some(Parts::Many(parts)) => parts,
+        })
     }
 }
 

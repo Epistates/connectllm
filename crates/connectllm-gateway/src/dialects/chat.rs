@@ -4,8 +4,8 @@
 use super::content::{openai_content, openai_tool_output, required_str};
 use super::responses::parse_verbosity;
 use super::{
-    IngressDialect, ParsedIngressRequest, drop_opaque, parse_effort, parse_openai_response_format,
-    random_id, sse_data, str_field, unix_now,
+    IngressDialect, ParsedIngressRequest, ReasoningFlattener, drop_opaque, parse_effort,
+    parse_openai_response_format, random_id, sse_data, str_field, unix_now,
 };
 use connectllm_core::{
     BuiltinTool, ChatRequest, ChatResponse, ContentBlock, FinishReason, Message, ReasoningConfig,
@@ -293,6 +293,7 @@ pub(super) struct ChatSse {
     model: String,
     tool_indices: HashMap<usize, usize>,
     sent_text: bool,
+    reasoning: ReasoningFlattener,
 }
 
 impl ChatSse {
@@ -303,6 +304,7 @@ impl ChatSse {
             model: String::new(),
             tool_indices: HashMap::new(),
             sent_text: false,
+            reasoning: ReasoningFlattener::default(),
         }
     }
 
@@ -332,14 +334,20 @@ impl ChatSse {
                 vec![self.chunk(json!({ "role": "assistant", "content": null }), None)]
             }
             StreamEvent::ReasoningDelta {
+                block_index,
                 text_delta,
                 summary_delta,
-                ..
+                summary_index,
             } => {
-                let txt = text_delta
-                    .as_deref()
-                    .or(summary_delta.as_deref())
-                    .unwrap_or("");
+                let txt = self.reasoning.text(
+                    *block_index,
+                    text_delta.as_deref(),
+                    summary_delta.as_deref(),
+                    *summary_index,
+                );
+                if txt.is_empty() {
+                    return Vec::new();
+                }
                 vec![self.chunk(json!({ "reasoning_content": txt }), None)]
             }
             StreamEvent::TextDelta { text, .. } => {

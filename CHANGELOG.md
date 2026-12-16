@@ -215,6 +215,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is unaffected; older JSON without the fields reads as empty and false.
 - An Anthropic model that takes no system message in the middle of a conversation no longer
   drops one; see Changed for what it sends.
+- `ReasoningBlock::summary` is now `Vec<String>`, one string per summary part, instead of
+  `Option<String>`; no summary is an empty vector. New `ReasoningBlock::summary_text()` gives
+  the parts joined with `ReasoningBlock::SUMMARY_PART_SEPARATOR` (a blank line) for display.
+  It serializes as an array of strings and is left out when empty; JSON from 0.1 with a single
+  string (or `null`) still reads, as one part (or none). `StreamEvent::ReasoningDelta` has a
+  new field, `summary_index`, the part a `summary_delta` extends (0 for providers without
+  parts; left out of the JSON when 0, and read as 0 when absent). Code that builds the variant
+  with a struct literal must add it, and a pattern that names every field needs `..`.
 
 ### Changed
 
@@ -252,6 +260,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- OpenAI Responses reasoning items with several summary parts were joined into one string and
+  replayed as one `summary_text` part, so the model got back a different item than it sent and
+  GPT-6.2 and later dropped the reasoning. Each part is now kept and replayed as it came, empty
+  parts included, from unary responses and from streams (`reasoning_summary_part.added` and
+  `reasoning_summary_text.delta` by `summary_index`; deltas of different parts are no longer
+  glued together). Gemini Interactions thoughts replay one summary text item per part. The
+  gateway's Responses dialect reads, renders and streams the parts separately, with the right
+  `summary_index`, and its Chat Completions, Anthropic and Gemini dialects, which have no
+  parts, join them with a blank line in both streamed and unary output (`reasoning_text()` on a
+  response does the same). Before, the Responses dialect joined them with a newline and the
+  streamed text glued them together. Empty reasoning deltas no longer produce an empty
+  `reasoning_content` chunk on the Chat Completions dialect.
 - Anthropic text blocks that carry `citations` (web search, web fetch, search results, document
   citations) lost them on decode, in the IR and on encode, and so did any other field the IR
   does not model on a text block and `caller` on a `tool_use` block. Resending such an assistant

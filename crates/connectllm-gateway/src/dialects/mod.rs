@@ -206,6 +206,50 @@ pub(super) fn drop_opaque(provider: &str, dialect: IngressDialect) {
     );
 }
 
+/// Turns streamed reasoning into one text for dialects without summary parts (Chat
+/// Completions, Anthropic, Gemini). Puts [`ReasoningBlock::SUMMARY_PART_SEPARATOR`] where a new
+/// summary part starts, so the streamed text reads as [`ReasoningBlock::summary_text`] does in
+/// a unary response.
+///
+/// [`ReasoningBlock::SUMMARY_PART_SEPARATOR`]: connectllm_core::ReasoningBlock::SUMMARY_PART_SEPARATOR
+/// [`ReasoningBlock::summary_text`]: connectllm_core::ReasoningBlock::summary_text
+#[derive(Default)]
+pub(super) struct ReasoningFlattener {
+    /// The engine block and summary part of the last summary text sent.
+    last: Option<(usize, usize)>,
+}
+
+impl ReasoningFlattener {
+    /// The text to send for a `ReasoningDelta`, empty when there is none.
+    pub(super) fn text(
+        &mut self,
+        block_index: usize,
+        text_delta: Option<&str>,
+        summary_delta: Option<&str>,
+        summary_index: usize,
+    ) -> String {
+        if let Some(text) = text_delta {
+            return text.to_string();
+        }
+        let Some(delta) = summary_delta.filter(|d| !d.is_empty()) else {
+            return String::new();
+        };
+        let new_part = matches!(
+            self.last,
+            Some((block, part)) if block == block_index && part != summary_index
+        );
+        self.last = Some((block_index, summary_index));
+        if new_part {
+            format!(
+                "{}{delta}",
+                connectllm_core::ReasoningBlock::SUMMARY_PART_SEPARATOR
+            )
+        } else {
+            delta.to_string()
+        }
+    }
+}
+
 /// A tool call whose arguments are complete.
 pub(super) struct BufferedTool {
     /// The call's `block_index` in the engine's stream.

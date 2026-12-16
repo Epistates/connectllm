@@ -25,6 +25,12 @@ pub enum StreamEvent {
         text_delta: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary_delta: Option<String>,
+        /// The summary part `summary_delta` extends, counted from 0 (OpenAI Responses
+        /// `summary_index`). Deltas with different indices go to different parts of
+        /// [`ReasoningBlock::summary`]; an empty delta opens a part. 0 for providers without
+        /// summary parts.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        summary_index: usize,
     },
     ReasoningSignature {
         block_index: usize,
@@ -122,7 +128,7 @@ enum PartialBlock {
     Text(String),
     Reasoning {
         text: String,
-        summary: String,
+        summary: Vec<String>,
         signature: Option<OpaqueToken>,
         redacted: bool,
     },
@@ -143,7 +149,7 @@ impl PartialBlock {
     fn empty_reasoning(redacted: bool) -> Self {
         Self::Reasoning {
             text: String::new(),
-            summary: String::new(),
+            summary: Vec::new(),
             signature: None,
             redacted,
         }
@@ -207,6 +213,7 @@ impl StreamAccumulator {
                 block_index,
                 text_delta,
                 summary_delta,
+                summary_index,
             } => {
                 let block = self.block_mut(
                     *block_index,
@@ -218,7 +225,10 @@ impl StreamAccumulator {
                         text.push_str(d);
                     }
                     if let Some(d) = summary_delta {
-                        summary.push_str(d);
+                        if summary.len() <= *summary_index {
+                            summary.resize(*summary_index + 1, String::new());
+                        }
+                        summary[*summary_index].push_str(d);
                     }
                 }
             }
@@ -443,11 +453,7 @@ impl StreamAccumulator {
                     redacted,
                 } => content.push(ContentBlock::Reasoning(ReasoningBlock {
                     text: if text.is_empty() { None } else { Some(text) },
-                    summary: if summary.is_empty() {
-                        None
-                    } else {
-                        Some(summary)
-                    },
+                    summary,
                     signature,
                     redacted,
                 })),
@@ -508,6 +514,10 @@ impl StreamAccumulator {
         };
         (response, problem)
     }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl StreamEvent {

@@ -127,6 +127,7 @@ fn events(scenario: Scenario, dialect: IngressDialect) -> Vec<StreamEvent> {
                     block_index: 0,
                     text_delta: Some(delta.into()),
                     summary_delta: None,
+                    summary_index: 0,
                 });
             }
             events.push(StreamEvent::ReasoningSignature {
@@ -668,6 +669,7 @@ fn responses_reasoning_items_keep_their_id_from_added_to_done() {
         block_index: 0,
         text_delta: None,
         summary_delta: Some(delta.into()),
+        summary_index: 0,
     };
     let signed = |token: OpaqueToken| StreamEvent::ReasoningSignature {
         block_index: 0,
@@ -709,6 +711,7 @@ fn responses_reasoning_items_keep_their_id_from_added_to_done() {
                     block_index: 0,
                     text_delta: Some("Hmm.".into()),
                     summary_delta: None,
+                    summary_index: 0,
                 },
                 signed(OpaqueToken::new("anthropic", "sig")),
             ],
@@ -746,6 +749,151 @@ fn responses_reasoning_items_keep_their_id_from_added_to_done() {
     }
 }
 
+/// A two-part reasoning summary at `block_index`, as the Responses adapter streams it: each
+/// part opens with an empty delta and gets two deltas.
+fn summary_parts(block_index: usize) -> Vec<StreamEvent> {
+    [
+        (0, ""),
+        (0, "Plan"),
+        (0, " ahead."),
+        (1, ""),
+        (1, "Check"),
+        (1, " twice."),
+    ]
+    .into_iter()
+    .map(|(summary_index, delta)| StreamEvent::ReasoningDelta {
+        block_index,
+        text_delta: None,
+        summary_delta: Some(delta.into()),
+        summary_index,
+    })
+    .collect()
+}
+
+/// Summary parts stay separate parts for a Responses client, streamed and unary, and come
+/// back as the same parts when the client replays the item. Clients of APIs without parts
+/// see one text with the parts separated the same way in the stream and the unary response.
+#[test]
+fn reasoning_summary_parts_stay_separate() {
+    let mut events = vec![
+        StreamEvent::MessageStart {
+            endpoint: "upstream".into(),
+            model: MODEL.into(),
+            provider_request_id: None,
+        },
+        StreamEvent::ReasoningStart {
+            block_index: 0,
+            item_id: Some("rs_parts".into()),
+        },
+    ];
+    events.extend(summary_parts(0));
+    events.push(StreamEvent::ReasoningSignature {
+        block_index: 0,
+        signature: OpaqueToken::new("open_responses", "enc").with_item_id("rs_parts"),
+        redacted: false,
+    });
+    events.push(text(1, "Done."));
+    for dialect in [
+        IngressDialect::OpenResponses,
+        IngressDialect::AnthropicMessages,
+        IngressDialect::OpenAiChat,
+        IngressDialect::GeminiGenerate,
+    ] {
+        let mut events = events.clone();
+        let mut meta = ResponseMeta::default();
+        meta.resolved_model = MODEL.into();
+        meta.provider_response_id = Some(response_id(dialect).into());
+        events.push(StreamEvent::MessageEnd {
+            finish_reason: FinishReason::Stop,
+            usage: Usage::default(),
+            meta,
+        });
+        let (mut unary, frames) = render_both(dialect, &events);
+        let mut streamed = match dialect {
+            IngressDialect::OpenResponses => accumulate_responses(&frames),
+            IngressDialect::AnthropicMessages => accumulate_anthropic(&frames),
+            IngressDialect::OpenAiChat => accumulate_chat(&frames),
+            _ => accumulate_gemini(&frames),
+        };
+        match dialect {
+            IngressDialect::OpenResponses => {
+                unary["created_at"] = json!(0);
+                streamed["created_at"] = json!(0);
+                assert_eq!(
+                    unary["output"][0]["summary"],
+                    json!([{"type": "summary_text", "text": "Plan ahead."},
+                           {"type": "summary_text", "text": "Check twice."}])
+                );
+                let indices: Vec<(String, u64)> = frames
+                    .iter()
+                    .map(|f| parse_frame(f).1)
+                    .filter(|ev| ev["type"].as_str().unwrap().contains("reasoning_summary"))
+                    .map(|ev| {
+                        (
+                            ev["type"].as_str().unwrap().to_string(),
+                            ev["summary_index"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect();
+                let expected: Vec<(String, u64)> = [
+                    ("part.added", 0),
+                    ("text.delta", 0),
+                    ("text.delta", 0),
+                    ("text.done", 0),
+                    ("part.done", 0),
+                    ("part.added", 1),
+                    ("text.delta", 1),
+                    ("text.delta", 1),
+                    ("text.done", 1),
+                    ("part.done", 1),
+                ]
+                .into_iter()
+                .map(|(t, i)| {
+                    let kind = if t.starts_with("part") {
+                        t.replace("part", "response.reasoning_summary_part")
+                    } else {
+                        t.replace("text", "response.reasoning_summary_text")
+                    };
+                    (kind, i)
+                })
+                .collect();
+                assert_eq!(indices, expected);
+
+                // The client sends the item back; the engine gets the same two parts.
+                let back = history(dialect, &unary);
+                let replayed: Vec<_> = back.request.messages[1]
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        connectllm_core::ContentBlock::Reasoning(rb) => Some(rb.summary.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(replayed, [vec!["Plan ahead.", "Check twice."]]);
+            }
+            IngressDialect::AnthropicMessages => {
+                assert_eq!(
+                    unary["content"][0]["thinking"],
+                    "Plan ahead.\n\nCheck twice."
+                );
+            }
+            IngressDialect::OpenAiChat => {
+                assert_eq!(
+                    unary["choices"][0]["message"]["reasoning_content"],
+                    "Plan ahead.\n\nCheck twice."
+                );
+            }
+            _ => {
+                assert_eq!(
+                    unary["candidates"][0]["content"]["parts"][0]["text"],
+                    "Plan ahead.\n\nCheck twice."
+                );
+            }
+        }
+        assert_eq!(streamed, unary, "{dialect:?}");
+    }
+}
+
 /// The reasoning a provider's adapter streams, as `(label, events)`: each upstream that issues
 /// reasoning state, in the shapes its adapter emits (a visible block and a redacted one for
 /// Claude, a stored or encrypted item for Responses, a thought and a signed call for Gemini).
@@ -754,6 +902,7 @@ fn upstream_reasoning() -> Vec<(&'static str, Vec<StreamEvent>)> {
         block_index,
         text_delta: Some(text.into()),
         summary_delta: None,
+        summary_index: 0,
     };
     let signed = |block_index: usize, signature: OpaqueToken, redacted: bool| {
         StreamEvent::ReasoningSignature {
@@ -782,6 +931,7 @@ fn upstream_reasoning() -> Vec<(&'static str, Vec<StreamEvent>)> {
             block_index: 0,
             text_delta: None,
             summary_delta: Some("Plan ahead.".into()),
+            summary_index: 0,
         },
         signed(
             0,
@@ -797,6 +947,7 @@ fn upstream_reasoning() -> Vec<(&'static str, Vec<StreamEvent>)> {
             block_index: 0,
             text_delta: None,
             summary_delta: Some("Plan ahead.".into()),
+            summary_index: 0,
         },
         signed(
             0,
@@ -806,6 +957,18 @@ fn upstream_reasoning() -> Vec<(&'static str, Vec<StreamEvent>)> {
     ];
     stored.extend(tool(1, "call_a", "lookup", &["{}"]));
     cases.push(("open_responses stored", stored));
+    let mut parts = vec![StreamEvent::ReasoningStart {
+        block_index: 0,
+        item_id: Some("rs_parts".into()),
+    }];
+    parts.extend(summary_parts(0));
+    parts.push(signed(
+        0,
+        OpaqueToken::new("open_responses", "gAAAA_parts").with_item_id("rs_parts"),
+        false,
+    ));
+    parts.extend(tool(1, "call_a", "lookup", &["{}"]));
+    cases.push(("open_responses summary parts", parts));
     let mut gemini = vec![
         thought(0, "Weighing the options."),
         signed(0, OpaqueToken::new("gemini", "c2lnX3Rob3VnaHQ="), false),

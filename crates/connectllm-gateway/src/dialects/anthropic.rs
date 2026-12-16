@@ -3,9 +3,9 @@
 
 use super::content::{decode_base64, media_kind, only_keys, required_str, string_list};
 use super::{
-    BufferedTool, IngressDialect, ParsedIngressRequest, ToolBuffer, drop_opaque, envelope,
-    parse_cache_control, parse_effort, parse_openai_response_format, random_id, sse_named,
-    str_field,
+    BufferedTool, IngressDialect, ParsedIngressRequest, ReasoningFlattener, ToolBuffer,
+    drop_opaque, envelope, parse_cache_control, parse_effort, parse_openai_response_format,
+    random_id, sse_named, str_field,
 };
 use connectllm_core::{
     BuiltinTool, ChatRequest, ChatResponse, Citation, ClearAt, CompactionRequest, ContentBlock,
@@ -741,8 +741,8 @@ fn thinking_block(rb: &ReasoningBlock) -> Option<Value> {
     if rb.redacted {
         return sig.map(|data| json!({"type": "redacted_thinking", "data": data}));
     }
-    let text = rb.text.as_deref().or(rb.summary.as_deref());
-    if text.is_none_or(str::is_empty) && sig.is_none() {
+    let text = rb.text.clone().or_else(|| rb.summary_text());
+    if text.as_deref().is_none_or(str::is_empty) && sig.is_none() {
         return None;
     }
     Some(json!({
@@ -947,6 +947,7 @@ pub(super) struct AnthropicSse {
     tools: ToolBuffer,
     /// Provider fields for blocks that have not opened yet, by the engine's block index.
     extras: HashMap<usize, Map<String, Value>>,
+    reasoning: ReasoningFlattener,
 }
 
 impl AnthropicSse {
@@ -958,6 +959,7 @@ impl AnthropicSse {
             next_index: 0,
             tools: ToolBuffer::default(),
             extras: HashMap::new(),
+            reasoning: ReasoningFlattener::default(),
         }
     }
 
@@ -1090,11 +1092,14 @@ impl AnthropicSse {
                 block_index,
                 text_delta,
                 summary_delta,
+                summary_index,
             } => {
-                let txt = text_delta
-                    .as_deref()
-                    .or(summary_delta.as_deref())
-                    .unwrap_or_default();
+                let txt = self.reasoning.text(
+                    *block_index,
+                    text_delta.as_deref(),
+                    summary_delta.as_deref(),
+                    *summary_index,
+                );
                 if !txt.is_empty() {
                     let index =
                         self.streaming_block(BlockKind::Thinking, *block_index, &mut frames);

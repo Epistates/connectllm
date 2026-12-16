@@ -2876,6 +2876,7 @@ impl BedrockConverseStreamDecoder {
                                 block_index: idx,
                                 text_delta: Some(t.to_string()),
                                 summary_delta: None,
+                                summary_index: 0,
                             }));
                         }
                         if let Some(sig) = rc.get("signature").and_then(Value::as_str) {

@@ -37,7 +37,7 @@ fn gateway_dialect_parity_tools_stop_reasoning_and_sse_framing() {
         parsed_or.request.messages[0].content[0],
         connectllm_core::ContentBlock::Reasoning({
             let mut block = connectllm_core::ReasoningBlock::default();
-            block.summary = Some("sum".into());
+            block.summary = vec!["sum".into()];
             block.signature = Some(OpaqueToken::new("open_responses", "enc_1"));
             block
         })

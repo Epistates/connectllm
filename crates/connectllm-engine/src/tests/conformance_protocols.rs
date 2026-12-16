@@ -44,7 +44,7 @@ fn open_responses_roundtrips_encrypted_reasoning_and_parses_stream() {
                 vec![
                     ContentBlock::Reasoning({
                         let mut block = ReasoningBlock::default();
-                        block.summary = Some("Initial thought".into());
+                        block.summary = vec!["Initial thought".into()];
                         block.signature = Some(OpaqueToken::new("open_responses", "enc_prev_001"));
                         block
                     }),

@@ -217,21 +217,23 @@ fn input_item(
             );
         }
         Some("reasoning") => {
-            let join = |field: &str| {
+            let texts = |field: &str| {
                 item.get(field)
                     .and_then(Value::as_array)
-                    .map(|parts| {
-                        parts
-                            .iter()
-                            .filter_map(|s| s.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                    .into_iter()
+                    .flatten()
+                    .map(|part| {
+                        part.get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
                     })
-                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
             };
             let mut block = ReasoningBlock::default();
-            block.summary = join("summary");
-            block.text = join("content");
+            // Summary parts stay separate, so a Responses upstream gets them back as sent.
+            block.summary = texts("summary");
+            block.text = Some(texts("content").join("\n")).filter(|s| !s.is_empty());
             block.signature = connectllm_engine::protocols::reasoning_token(item);
             // Another provider's reasoning state the gateway sent in an envelope goes back to
             // that provider as it was, with its own item id (if any) instead of this item's.
@@ -496,12 +498,12 @@ fn reasoning_id(signature: Option<&OpaqueToken>, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
-fn reasoning_item(id: &str, status: &str, summary: &str, encrypted: Option<&str>) -> Value {
-    let summary = if summary.is_empty() {
-        json!([])
-    } else {
-        json!([{"type": "summary_text", "text": summary}])
-    };
+/// A reasoning item with one `summary_text` part per string in `summary`.
+fn reasoning_item(id: &str, status: &str, summary: &[String], encrypted: Option<&str>) -> Value {
+    let summary: Vec<Value> = summary
+        .iter()
+        .map(|text| json!({"type": "summary_text", "text": text}))
+        .collect();
     let mut item = json!({"id": id, "type": "reasoning", "status": status, "summary": summary});
     if let Some(encrypted) = encrypted {
         item["encrypted_content"] = json!(encrypted);
@@ -619,18 +621,19 @@ pub(super) fn render_open_responses(resp: &ChatResponse) -> Value {
         let index = output.len();
         let item = match block {
             ContentBlock::Reasoning(rb) => {
-                let summary = rb
-                    .summary
-                    .as_deref()
-                    .or(rb.text.as_deref())
-                    .unwrap_or_default();
+                // Another provider's reasoning text reads as a one-part summary.
+                let summary = if rb.summary.is_empty() {
+                    rb.text.iter().filter(|t| !t.is_empty()).cloned().collect()
+                } else {
+                    rb.summary.clone()
+                };
                 let native = native_reasoning(rb.signature.as_ref());
                 let encrypted = encrypted_content(rb.signature.as_ref(), rb.redacted);
                 if summary.is_empty() && native.is_none() && encrypted.is_none() {
                     continue;
                 }
                 let rs_id = reasoning_id(native, &item_id("rs", &id, index));
-                reasoning_item(&rs_id, "completed", summary, encrypted.as_deref())
+                reasoning_item(&rs_id, "completed", &summary, encrypted.as_deref())
             }
             ContentBlock::ToolUse {
                 id: call_id,
@@ -681,8 +684,10 @@ struct OpenReasoning {
     index: usize,
     id: String,
     block: usize,
-    summary: String,
-    part_open: bool,
+    /// Text of each summary part so far, by `summary_index`.
+    summary: Vec<String>,
+    /// The part receiving deltas, between its `part.added` and `part.done`.
+    open_part: Option<usize>,
     /// The item's `encrypted_content`, once its signature arrived.
     encrypted: Option<String>,
 }
@@ -761,13 +766,16 @@ impl ResponsesSse {
                 block_index,
                 text_delta,
                 summary_delta,
+                summary_index,
             } => {
-                let delta = summary_delta
-                    .as_deref()
-                    .or(text_delta.as_deref())
-                    .unwrap_or_default();
+                // Another provider's reasoning text streams as summary part 0.
+                let (delta, part) = match (summary_delta, text_delta) {
+                    (Some(delta), _) => (delta.as_str(), *summary_index),
+                    (None, Some(delta)) => (delta.as_str(), 0),
+                    (None, None) => ("", 0),
+                };
                 self.close_message("completed", &mut out);
-                self.reasoning_delta(*block_index, delta, &mut out);
+                self.reasoning_delta(*block_index, part, delta, &mut out);
             }
             StreamEvent::ReasoningSignature {
                 block_index,
@@ -1128,7 +1136,7 @@ impl ResponsesSse {
     fn open_reasoning(&mut self, block: usize, upstream_id: Option<&str>, out: &mut Vec<String>) {
         let index = self.output.len();
         let id = upstream_id.map_or_else(|| item_id("rs", &self.id, index), str::to_string);
-        let item = reasoning_item(&id, "in_progress", "", None);
+        let item = reasoning_item(&id, "in_progress", &[], None);
         self.output.push(item.clone());
         self.events.push(
             out,
@@ -1138,13 +1146,16 @@ impl ResponsesSse {
             index,
             id,
             block,
-            summary: String::new(),
-            part_open: false,
+            summary: Vec::new(),
+            open_part: None,
             encrypted: None,
         });
     }
 
-    fn reasoning_delta(&mut self, block: usize, delta: &str, out: &mut Vec<String>) {
+    /// Streams `delta` into summary part `part` of the reasoning item for engine block
+    /// `block`. A new part index closes the open part and opens that one; an empty delta only
+    /// opens it.
+    fn reasoning_delta(&mut self, block: usize, part: usize, delta: &str, out: &mut Vec<String>) {
         if self.reasoning.as_ref().is_some_and(|r| r.block != block) {
             self.close_reasoning("completed", out);
         }
@@ -1154,57 +1165,84 @@ impl ResponsesSse {
             }
             self.open_reasoning(block, None, out);
         }
+        if self
+            .reasoning
+            .as_ref()
+            .is_some_and(|r| r.open_part != Some(part))
+        {
+            self.close_summary_part(out);
+            let Some(r) = &mut self.reasoning else {
+                return;
+            };
+            // SDKs index parts by position, so fill any skipped index with an empty part.
+            while r.summary.len() <= part {
+                let index = r.summary.len();
+                r.summary.push(String::new());
+                let event = json!({
+                    "type": "response.reasoning_summary_part.added",
+                    "item_id": r.id,
+                    "output_index": r.index,
+                    "summary_index": index,
+                    "part": {"type": "summary_text", "text": ""},
+                });
+                self.events.push(out, event);
+            }
+            r.open_part = Some(part);
+        }
         let Some(r) = &mut self.reasoning else {
             return;
         };
-        if !r.part_open {
-            r.part_open = true;
-            let event = json!({
-                "type": "response.reasoning_summary_part.added",
-                "item_id": r.id,
-                "output_index": r.index,
-                "summary_index": 0,
-                "part": {"type": "summary_text", "text": ""},
-            });
-            self.events.push(out, event);
+        if delta.is_empty() {
+            return;
         }
-        r.summary.push_str(delta);
+        r.summary[part].push_str(delta);
         let event = json!({
             "type": "response.reasoning_summary_text.delta",
             "item_id": r.id,
             "output_index": r.index,
-            "summary_index": 0,
+            "summary_index": part,
             "delta": delta,
         });
         self.events.push(out, event);
     }
 
+    /// Sends `text.done` and `part.done` for the open summary part, if any.
+    fn close_summary_part(&mut self, out: &mut Vec<String>) {
+        let Some(r) = &mut self.reasoning else {
+            return;
+        };
+        let Some(part) = r.open_part.take() else {
+            return;
+        };
+        let text = r.summary[part].clone();
+        let (id, index) = (r.id.clone(), r.index);
+        self.events.push(
+            out,
+            json!({
+                "type": "response.reasoning_summary_text.done",
+                "item_id": id,
+                "output_index": index,
+                "summary_index": part,
+                "text": text,
+            }),
+        );
+        self.events.push(
+            out,
+            json!({
+                "type": "response.reasoning_summary_part.done",
+                "item_id": id,
+                "output_index": index,
+                "summary_index": part,
+                "part": {"type": "summary_text", "text": text},
+            }),
+        );
+    }
+
     fn close_reasoning(&mut self, status: &str, out: &mut Vec<String>) {
+        self.close_summary_part(out);
         let Some(r) = self.reasoning.take() else {
             return;
         };
-        if r.part_open {
-            self.events.push(
-                out,
-                json!({
-                    "type": "response.reasoning_summary_text.done",
-                    "item_id": r.id,
-                    "output_index": r.index,
-                    "summary_index": 0,
-                    "text": r.summary,
-                }),
-            );
-            self.events.push(
-                out,
-                json!({
-                    "type": "response.reasoning_summary_part.done",
-                    "item_id": r.id,
-                    "output_index": r.index,
-                    "summary_index": 0,
-                    "part": {"type": "summary_text", "text": r.summary},
-                }),
-            );
-        }
         let item = reasoning_item(&r.id, status, &r.summary, r.encrypted.as_deref());
         self.output[r.index] = item.clone();
         self.events.push(

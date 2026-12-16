@@ -1583,7 +1583,8 @@ fn output_bytes(resp: &ChatResponse) -> u64 {
             ContentBlock::Text { text, .. } => text.len(),
             ContentBlock::ToolUse { input, .. } => serialized_len(input),
             ContentBlock::Reasoning(r) => {
-                r.text.as_ref().map_or(0, String::len) + r.summary.as_ref().map_or(0, String::len)
+                r.text.as_ref().map_or(0, String::len)
+                    + r.summary.iter().map(String::len).sum::<usize>()
             }
             _ => 0,
         } as u64)
@@ -1669,7 +1670,9 @@ pub fn estimate_chat_input_tokens(req: &ChatRequest) -> u64 {
                 ContentBlock::Text { text, .. } => add(&mut bytes, text.len()),
                 ContentBlock::Reasoning(r) => {
                     add(&mut bytes, r.text.as_deref().map_or(0, str::len));
-                    add(&mut bytes, r.summary.as_deref().map_or(0, str::len));
+                    for part in &r.summary {
+                        add(&mut bytes, part.len());
+                    }
                 }
                 ContentBlock::ToolUse { name, input, .. } => {
                     add(&mut bytes, name.len() + input.to_string().len());

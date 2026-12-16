@@ -557,6 +557,7 @@ async fn gateway_anthropic_sse_tracks_thinking_tool_and_text_blocks_and_cancels_
                         block_index: 0,
                         text_delta: Some("step 1".into()),
                         summary_delta: None,
+                        summary_index: 0,
                     });
                     yield Ok(StreamEvent::ReasoningSignature {
                         block_index: 0,

@@ -189,7 +189,7 @@ impl PiiScanner {
             match block {
                 ContentBlock::Text { text, .. } => Self::scan_text(text, out),
                 ContentBlock::Reasoning(reasoning) => {
-                    for text in [&reasoning.text, &reasoning.summary].into_iter().flatten() {
+                    for text in reasoning.text.iter().chain(&reasoning.summary) {
                         Self::scan_text(text, out);
                     }
                 }

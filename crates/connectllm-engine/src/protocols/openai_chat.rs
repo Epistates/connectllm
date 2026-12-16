@@ -1484,6 +1484,7 @@ impl OpenAiChatStreamDecoder {
                     block_index: idx,
                     text_delta: Some(reasoning.to_string()),
                     summary_delta: None,
+                    summary_index: 0,
                 }));
             }
 
