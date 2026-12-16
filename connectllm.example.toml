@@ -51,8 +51,9 @@ live_models_min_interval_secs = 10
 # unpriced remote models.
 # fallback_pricing = { input_micros_per_1m = 5000000, output_micros_per_1m = 25000000 }
 
-# anthropic-beta values forwarded on pass-through. Empty (the default) forwards none, because
-# betas can switch on paid features the cost model doesn't price.
+# anthropic-beta is forwarded on pass-through exactly as the client sent it. Set this list to
+# restrict it: a request naming a beta outside the list is refused with a 400, never forwarded
+# without it. Betas can switch on paid features the cost model doesn't price.
 # anthropic_beta_allowlist = ["interleaved-thinking-2025-05-14"]
 
 # Optional Ed25519-signed model catalog override:
@@ -131,6 +132,18 @@ billable = false # independent of local and zdr, defaults to charging remote end
 # zdr = false
 
 # [[endpoints]]
+# id = "gemini-generate"
+# protocol = "gemini_generate"
+# base_url = "https://generativelanguage.googleapis.com/v1beta"
+# auth_env = "GEMINI_API_KEY"
+# auth_header = "x-goog-api-key"
+# # Resume a dropped long stream from its latest checkpoint instead of failing it. Off by
+# # default: output after a checkpoint is held back, so it arrives in bursts. See
+# # docs/providers-and-auth.md.
+# gemini_stream_resume = true
+# # gemini_max_continuations = 16 # 0 turns continuation off
+
+# [[endpoints]]
 # id = "bedrock"
 # protocol = "bedrock_converse"
 # region = "us-east-1"
@@ -155,6 +168,9 @@ billable = false # independent of local and zdr, defaults to charging remote end
 # project = "my-gcp-project"
 # location = "us-central1" # "global" -> https://aiplatform.googleapis.com; "us"/"eu" -> https://aiplatform.{us,eu}.rep.googleapis.com
 # # gcp_use_metadata = false
+# # Resume a dropped long stream from its latest checkpoint (see docs/providers-and-auth.md):
+# # gemini_stream_resume = true
+# # gemini_max_continuations = 16
 # # base_url = "https://us-central1-aiplatform.googleapis.com"
 # # allowed_hosts = ["us-central1-aiplatform.googleapis.com"]
 # zdr = false # opt in only after reviewing retention, logging and staging

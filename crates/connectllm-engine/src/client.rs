@@ -282,9 +282,13 @@ impl EndpointEntry {
         entry.with_raw(adapter)
     }
 
+    /// The endpoint a Gemini API adapter serves: chat, embeddings, token counting, discovery,
+    /// pass-through and (with the `batch` feature) batch. Use it for an adapter built with
+    /// [`GeminiAdapter::with_stream_resume`] or [`GeminiAdapter::with_max_continuations`];
+    /// [`ClientBuilder::with_gemini`] builds one with the defaults.
     #[cfg(feature = "gemini")]
-    pub(crate) fn gemini(id: String, adapter: Arc<GeminiAdapter>) -> Self {
-        let entry = Self::new(id, WireProtocol::GeminiGenerate)
+    pub fn gemini(id: impl Into<String>, adapter: Arc<GeminiAdapter>) -> Self {
+        let entry = Self::new(id.into(), WireProtocol::GeminiGenerate)
             .with_chat(adapter.clone())
             .with_transport_chat()
             .with_embeddings(adapter.clone())

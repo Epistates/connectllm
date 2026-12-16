@@ -4,7 +4,7 @@ use connectllm_engine::auth::{BearerAuthSigner, HeaderAuthSigner, NoAuthSigner};
 use connectllm_engine::cloud_auth::{
     AwsSigV4Signer, DefaultAwsCredentials, GcpAdcTokenSource, resolve_aws_region,
 };
-use connectllm_engine::protocols::{BedrockConverseAdapter, VertexAdapter};
+use connectllm_engine::protocols::{BedrockConverseAdapter, GeminiAdapter, VertexAdapter};
 use connectllm_engine::{ClientBuilder, EndpointEntry};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,7 +46,7 @@ impl ProviderRegistry {
     /// chain. `vertex_generate` uses GCP Application Default Credentials.
     pub fn with_builtins() -> Self {
         let mut reg = Self::new();
-        let signed: [(&str, SignedPreset); 6] = [
+        let signed: [(&str, SignedPreset); 5] = [
             ("open_responses", |b, id, url, signer| {
                 b.with_openai_responses(id, url, signer)
             }),
@@ -55,9 +55,6 @@ impl ProviderRegistry {
             }),
             ("anthropic_messages", |b, id, url, signer| {
                 b.with_anthropic(id, url, signer)
-            }),
-            ("gemini_generate", |b, id, url, signer| {
-                b.with_gemini(id, url, signer)
             }),
             ("gemini_interactions", |b, id, url, signer| {
                 b.with_gemini_interactions(id, url, signer)
@@ -87,6 +84,7 @@ impl ProviderRegistry {
         reg.register("azure_openai", Arc::new(AzureOpenAiFactory));
         reg.register("rerank", Arc::new(RerankFactory));
         reg.register("vertex_generate", Arc::new(VertexFactory));
+        reg.register("gemini_generate", Arc::new(GeminiFactory));
         reg
     }
 
@@ -331,6 +329,30 @@ impl EndpointFactory for BedrockFactory {
     }
 }
 
+/// `gemini_generate`: the Gemini API with the endpoint's continuation settings.
+struct GeminiFactory;
+impl EndpointFactory for GeminiFactory {
+    fn build(
+        &self,
+        ep: &EndpointConfig,
+        mut builder: ClientBuilder,
+    ) -> Result<ClientBuilder, LlmError> {
+        let mut adapter = GeminiAdapter::new(
+            ep.id.clone(),
+            ep.base_url.clone(),
+            builder.http_transport()?,
+            signer_for_endpoint(ep)?,
+        );
+        if let Some(on) = ep.gemini_stream_resume {
+            adapter = adapter.with_stream_resume(on);
+        }
+        if let Some(max) = ep.gemini_max_continuations {
+            adapter = adapter.with_max_continuations(max);
+        }
+        Ok(builder.register_endpoint(EndpointEntry::gemini(ep.id.clone(), Arc::new(adapter))))
+    }
+}
+
 struct VertexFactory;
 impl EndpointFactory for VertexFactory {
     fn build(
@@ -364,6 +386,12 @@ impl EndpointFactory for VertexFactory {
         }
         if !ep.vertex_publishers.is_empty() {
             adapter = adapter.with_vertex_publishers(ep.vertex_publishers.clone());
+        }
+        if let Some(on) = ep.gemini_stream_resume {
+            adapter = adapter.with_stream_resume(on);
+        }
+        if let Some(max) = ep.gemini_max_continuations {
+            adapter = adapter.with_max_continuations(max);
         }
         Ok(builder.register_endpoint(EndpointEntry::vertex(&ep.id, Arc::new(adapter))))
     }

@@ -95,6 +95,17 @@ pub struct EndpointConfig {
     /// `google`.
     #[serde(default)]
     pub vertex_publishers: Vec<String>,
+    /// Resume a dropped Gemini stream from its latest checkpoint, for `gemini_generate` and
+    /// `vertex_generate`. Off by default, because it holds output back between checkpoints,
+    /// about every 5,000 tokens, once a response is long. See
+    /// `GeminiAdapter::with_stream_resume`.
+    #[serde(default)]
+    pub gemini_stream_resume: Option<bool>,
+    /// Most continuation requests, resumes included, one Gemini call may make, for
+    /// `gemini_generate` and `vertex_generate`. Defaults to 16; `0` turns continuation off. See
+    /// `GeminiAdapter::with_max_continuations`.
+    #[serde(default)]
+    pub gemini_max_continuations: Option<u32>,
     /// Deployment retention assertion. Hosted endpoints default to false.
     #[serde(default)]
     pub zdr: Option<bool>,
@@ -145,6 +156,17 @@ impl EndpointConfig {
                     self.id
                 ));
             }
+        }
+        if (self.gemini_stream_resume.is_some() || self.gemini_max_continuations.is_some())
+            && !matches!(
+                self.protocol.as_str(),
+                "gemini_generate" | "vertex_generate"
+            )
+        {
+            return Err(format!(
+                "endpoint `{}` has Gemini continuation options, which only `gemini_generate` and `vertex_generate` take",
+                self.id
+            ));
         }
         if self.auth_header.is_some() && self.auth_env.is_none() {
             return Err(format!(
@@ -241,8 +263,10 @@ pub struct GatewayConfig {
     /// call unpriced remote models.
     #[serde(default)]
     pub fallback_pricing: Option<ModelPricing>,
-    /// `anthropic-beta` values forwarded on pass-through. Empty forwards none, except the
-    /// thinking-binding and mid-conversation system message betas, which always pass.
+    /// Restricts the `anthropic-beta` values a pass-through request may carry. Empty (the
+    /// default) forwards the header exactly as sent. When set, a request that names another beta
+    /// is refused with a 400 instead of being forwarded without it. The thinking-binding and
+    /// mid-conversation system message betas always pass.
     #[serde(default)]
     pub anthropic_beta_allowlist: Vec<String>,
     /// HTTP(S) proxy for all upstream calls.
