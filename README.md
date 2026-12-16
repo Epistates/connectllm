@@ -79,7 +79,7 @@ async fn main() -> Result<(), LlmError> {
 | Google Gemini (`generateContent`) | `gemini` | Thought signatures, long-output continuation, Search, URL context, code execution |
 | Google Gemini Interactions API | `gemini-interactions` | Stored-interaction chaining, background interactions |
 | Google Vertex AI | `vertex` | ADC, service accounts, workload identity, Flex and Priority PayGo, multi-region |
-| AWS Bedrock (Converse) | `bedrock` | SigV4 or API keys, inference profiles, cache points, embeddings, rerank |
+| AWS Bedrock (Converse, and InvokeModel for Claude) | `bedrock` | SigV4 or API keys, inference profiles, cache points, embeddings, rerank |
 | Ollama, LM Studio, llama.cpp, vLLM | `local` | Model discovery, load and unload, context, VRAM and queue telemetry |
 | Cohere, Jina, Voyage, vLLM, TEI rerank | always | `with_rerank` |
 | Your own backend | always | Implement `ChatModel` and friends, or a `ProviderPlugin` |
@@ -272,7 +272,7 @@ connectllm conformance                                              # offline se
 | `local` *(default)* | Ollama, LM Studio, llama.cpp and vLLM lifecycles and discovery |
 | `gemini-interactions` | The Gemini Interactions API (turns on `gemini`) |
 | `vertex` | Google Vertex AI (turns on `gemini` and `gcp-auth`) |
-| `bedrock` | AWS Bedrock Converse, embeddings and rerank (turns on `aws-auth`) |
+| `bedrock` | AWS Bedrock Converse and Claude InvokeModel, embeddings and rerank (turns on `aws-auth` and `anthropic`) |
 | `aws-auth` | AWS SigV4 and the AWS credential chain (env, profiles, SSO, STS, IMDS, containers, `credential_process`) |
 | `gcp-auth` | GCP Application Default Credentials, service accounts, workload and workforce identity |
 | `azure-auth` | Entra ID tokens: client secret, workload identity, and managed identity (including Azure Arc and Service Fabric) |

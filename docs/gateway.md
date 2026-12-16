@@ -438,8 +438,10 @@ only busy or its queue is full); for a stream the failure is logged.
 [`connectllm.example.toml`](../connectllm.example.toml) covers server limits, upstream transport,
 the ledger key, metrics auth, fallback pricing, the `anthropic-beta` allowlist, local runtimes
 (`ollama_native`, `llamacpp_native`, `vllm_native`), cloud backends (`open_responses`,
-`anthropic_messages`, `gemini_interactions`, `bedrock_converse`, `vertex_generate`, `azure_openai`, `rerank`), signed
-catalogs, EWMA persistence, OTLP export and virtual keys.
+`anthropic_messages`, `gemini_interactions`, `bedrock_converse`, `bedrock_invoke`, `vertex_generate`, `azure_openai`, `rerank`), signed
+catalogs, EWMA persistence, OTLP export and virtual keys. `bedrock_invoke` is `bedrock_converse` with
+Claude chat sent through InvokeModel (system messages in place, tool changes and block binding
+need it) and takes the same options.
 Local runtime presets infer locality only on loopback. Use `local = true` to assert an approved
 internal deployment. In gateway configuration, local endpoints default to ZDR and an explicit
 `zdr = false` overrides that default. Bedrock and Vertex are remote by default. Confirm the

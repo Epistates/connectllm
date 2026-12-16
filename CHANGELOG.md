@@ -60,9 +60,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Message::system_in_place`, `system_reminder`, `with_clear_at`) marks a `Role::System` message
   to be sent in place as a `role: "system"` entry in `messages` instead of in `system`, so new
   instructions only add to the conversation and earlier thinking stays valid. A turn-scoped one
-  sends `clear_at` with the beta `mid-conversation-system-clear-at-2026-08-21`. Models that
-  don't accept them (Sonnet 5, Opus before 4.8, Haiku before 5.5 and so on) leave the message
-  out with a warning, or fail under `Strict`. Messages without `clear_at` still join `system`.
+  sends `clear_at` with the beta `mid-conversation-system-clear-at-2026-08-21`. Messages
+  without `clear_at` still join `system`. A protocol or model that cannot keep one in place
+  gets its text as a user message at the same position, with a warning, and never moves it
+  into the system prompt (see Changed); `Strict` fails with `UnsupportedCapability`.
+- `ModelCapabilities::mid_conversation_system` (`with_mid_conversation_system`; false when
+  absent from older JSON): whether the model takes system messages in the middle of a
+  conversation. Anthropic Messages reads it from the model id (Fable and Mythos 5, Opus 4.8 and
+  later, Sonnet and Haiku 5.5 and later; not Sonnet 5), the built-in catalog says the same, and
+  `Client::capabilities` reads the catalog for aliases on Anthropic Messages and Bedrock
+  InvokeModel endpoints. Bedrock Converse always reports false. Use it instead of
+  `preserved_thinking` to decide whether to send `clear_at` messages.
+- `ChatRequest::misplaced_system_messages` returns the `MisplacedSystemMessage { index, reason }`
+  entries for in-place system messages the Anthropic API rejects: first in the conversation,
+  right after an assistant turn (other than one ending in a server tool result), or right
+  before a user message (a run of consecutive ones is checked together). Anthropic Messages and
+  Bedrock InvokeModel now fail such a request with `InvalidRequest` naming `messages[N]`
+  instead of sending it to be answered with a 400.
+- `BedrockInvokeAdapter` and `WireProtocol::BedrockInvoke`: Claude chat on AWS Bedrock through
+  `InvokeModel` and `InvokeModelWithResponseStream`. The body is the Anthropic Messages body
+  with `anthropic_version: "bedrock-2023-05-31"` and the betas in `anthropic_beta`; the model id
+  is in the URL (inference profiles and the Converse signer are reused); the stream is AWS
+  EventStream whose `chunk` frames hold base64 Messages events, read by the Anthropic stream
+  decoder. Everything the Messages encoder does works there: system messages in place,
+  `clear_at`, tool changes and deferred tools, `thinking.block_binding`, citations. Choose it
+  for Claude when a conversation needs what Converse cannot carry; keep Converse for other model
+  families. The client builder has `with_bedrock_invoke`, `with_bedrock_invoke_custom`,
+  `with_bedrock_invoke_default` and `with_bedrock_invoke_api_key`; the gateway has the protocol
+  `bedrock_invoke`, with the same options as `bedrock_converse`. Embeddings, rerank, token
+  counting, discovery, batch and pass-through of such an endpoint are the Converse adapter's.
+  Thinking signatures it returns carry the `anthropic` protocol.
+- `ChatRequest::provider_betas` (`with_provider_betas`): beta flags for one request. Anthropic
+  Messages adds them to the `anthropic-beta` header after the adapter's configured and derived
+  flags (each once; an entry may be a comma list; a newer beta of a family the encoder derives
+  suppresses the older), Bedrock InvokeModel to the body's `anthropic_beta`, and Bedrock
+  Converse to `additionalModelRequestFields.anthropic_beta` for Claude models. Every other
+  protocol leaves them out with a warning, or fails under `Strict`.
 - The gateway's Anthropic dialect maps `thinking.block_binding` and a system message's
   `clear_at` into the request, and returns `input_transformations` on the message and on the
   final `message_delta` of a stream.
@@ -170,6 +203,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wildcard arm is unaffected. The serialized forms are unchanged when the fields are empty.
   `ToolDefinition::defer_loading` is a new field of a `#[non_exhaustive]` struct and reads as
   `false` from older JSON.
+- `ChatRequest::provider_betas`, `ModelCapabilities::mid_conversation_system` and
+  `WireProtocol::BedrockInvoke` are new on `#[non_exhaustive]` types, so code outside the crates
+  is unaffected; older JSON without the fields reads as empty and false.
+- An Anthropic model that takes no system message in the middle of a conversation no longer
+  drops one; see Changed for what it sends.
 
 ### Changed
 
@@ -191,9 +229,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   type in a tool result is still refused.
 - A text document (`text/plain`) goes to Anthropic Messages as a `text` source, as the client
   sent it, instead of as base64.
-- Bedrock Converse notes in the response's warnings that it sent a `clear_at` system message
-  in `system`: Converse takes no system message in the middle of a conversation (the
-  InvokeModel API does).
+- Behaviour change: an in-place system message (`clear_at` set) on a protocol or model that
+  cannot keep it in place is now sent as a user-role text message at the same position, with a
+  warning, and `Strict` fails with `UnsupportedCapability`. Before, Anthropic models that
+  reject them (Sonnet 5, Opus before 4.8, Haiku before 5.5) left the message out, and OpenAI
+  Responses, Gemini, Gemini Interactions, LM Studio and Bedrock Converse merged it into the
+  top-level instructions, which changed the prefix of everything already sent. A turn-scoped
+  message sent this way is not cleared by the next user message, and the warning says so. This
+  follows the Anthropic guidance for models that take no system messages. OpenAI Responses now
+  sends the message in place in `input` as a `system` item, and OpenAI Chat already did; both
+  warn that a turn-scoped one is not cleared. Strict mode failing here is deliberate: under
+  `Strict` the text would be sent in a different role than the caller asked for.
+- Behaviour change: the `bedrock` feature now also turns on `anthropic`, because
+  `BedrockInvokeAdapter` uses the Messages encoder.
 
 ### Fixed
 

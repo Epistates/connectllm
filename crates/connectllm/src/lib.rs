@@ -21,7 +21,8 @@
 //! - `gemini-interactions`: the Gemini Interactions API, opt-in next to `generateContent`
 //!   (turns on `gemini`).
 //! - `vertex`: Google Vertex AI (turns on `gemini` and `gcp-auth`).
-//! - `bedrock`: AWS Bedrock Converse, embeddings and rerank (turns on `aws-auth`).
+//! - `bedrock`: AWS Bedrock Converse and Claude InvokeModel, embeddings and rerank (turns on
+//!   `aws-auth` and `anthropic`).
 //! - `aws-auth`: AWS SigV4 signing and the AWS credential chain.
 //! - `gcp-auth`: GCP Application Default Credentials and service-account JWTs.
 //! - `azure-auth`: the Azure Entra ID token source.

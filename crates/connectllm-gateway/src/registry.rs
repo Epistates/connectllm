@@ -38,14 +38,14 @@ impl ProviderRegistry {
     /// `anthropic_messages`, `gemini_generate`, `gemini_interactions` and `vllm_native` (signed
     /// with [`signer_for_endpoint`]); `ollama_native`, `lmstudio_native` and `llamacpp_native`
     /// (no auth, loopback only unless `allowed_hosts` is set); `bedrock_converse`,
-    /// `bedrock_invoke`,
-    /// `azure_openai`, `rerank` and `vertex_generate`.
+    /// `bedrock_invoke`, `azure_openai`, `rerank` and `vertex_generate`.
     ///
     /// `bedrock_invoke` is the same endpoint with Claude chat sent through InvokeModel (see
-    /// [`BedrockInvokeAdapter`](connectllm_engine::protocols::BedrockInvokeAdapter)); it takes the same options. `bedrock_converse` uses `auth_env` when set, then a Bedrock API key from the environment
-    /// unless the block asks for AWS credentials (`aws_profile`, `aws_use_imds` or
-    /// `aws_allow_credential_process`), and otherwise SigV4 with the default AWS credential
-    /// chain. `vertex_generate` uses GCP Application Default Credentials.
+    /// [`BedrockInvokeAdapter`](connectllm_engine::protocols::BedrockInvokeAdapter)); it takes
+    /// the same options. `bedrock_converse` uses `auth_env` when set, then a Bedrock API key
+    /// from the environment unless the block asks for AWS credentials (`aws_profile`,
+    /// `aws_use_imds` or `aws_allow_credential_process`), and otherwise SigV4 with the default
+    /// AWS credential chain. `vertex_generate` uses GCP Application Default Credentials.
     pub fn with_builtins() -> Self {
         let mut reg = Self::new();
         let signed: [(&str, SignedPreset); 5] = [
