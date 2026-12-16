@@ -1441,7 +1441,7 @@ async fn live_model_listing_is_rate_limited() {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn passthrough_forwards_traceparent_and_only_allowlisted_betas() {
+async fn passthrough_forwards_traceparent_and_refuses_betas_outside_the_allowlist() {
     let raw = Arc::new(ScriptedRaw::new(anthropic_ok_unary, no_stream));
     let client = Client::builder()
         .register_endpoint(raw_endpoint(
@@ -1454,12 +1454,12 @@ async fn passthrough_forwards_traceparent_and_only_allowlisted_betas() {
     state.anthropic_beta_allowlist = vec!["interleaved-thinking-2025-05-14".into()];
     let app = build_router(Arc::new(state));
     let parent_trace = "4bf92f3577b34da6a3ce929d0e0e4736";
-    let resp = app
+    let resp = app.clone()
         .oneshot(post_with(
             "/v1/messages",
             &[
                 ("x-connectllm-endpoint", "ant"),
-                ("anthropic-beta", "context-1m-2025-08-07, interleaved-thinking-2025-05-14"),
+                ("anthropic-beta", "interleaved-thinking-2025-05-14"),
                 ("traceparent", &format!("00-{parent_trace}-00f067aa0ba902b7-01")),
             ],
             r#"{"model":"claude-sonnet-4-6","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#,
@@ -1487,6 +1487,117 @@ async fn passthrough_forwards_traceparent_and_only_allowlisted_betas() {
         !tp.contains("00f067aa0ba902b7"),
         "upstream must see the gateway span as parent: {tp}"
     );
+    drop(seen);
+
+    // A beta outside the list is refused and named, not quietly dropped from the header while
+    // the body keeps the field it unlocks. The upstream is not called.
+    let resp = app
+        .oneshot(post_with(
+            "/v1/messages",
+            &[
+                ("x-connectllm-endpoint", "ant"),
+                ("anthropic-beta", "interleaved-thinking-2025-05-14, context-1m-2025-08-07"),
+            ],
+            r#"{"model":"claude-sonnet-4-6","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let error = read_body_json(resp).await;
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("context-1m-2025-08-07"),
+        "{error}"
+    );
+    assert_eq!(raw.seen.lock().unwrap().paths.len(), 1);
+}
+
+/// With no allowlist, a request with `context_management` reaches the Anthropic upstream with
+/// its body and its `anthropic-beta` header as sent, and the response's `context_management`
+/// comes back to the caller, unary and streamed.
+#[tokio::test]
+async fn context_management_and_its_betas_pass_through_as_sent() {
+    let applied = json!({"applied_edits": [
+        {"type": "clear_tool_uses_20250919", "cleared_tool_uses": 3, "cleared_input_tokens": 1200},
+        {"type": "clear_thinking_20251015", "cleared_thinking_turns": 2, "cleared_input_tokens": 800}
+    ]});
+    let unary_applied = applied.clone();
+    let raw = Arc::new(ScriptedRaw::new(
+        move |body| {
+            let mut out = json!({
+                "id": "msg_1", "type": "message", "role": "assistant", "model": body["model"],
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 12, "output_tokens": 6}
+            });
+            out["context_management"] = unary_applied.clone();
+            (200, Bytes::from(serde_json::to_vec(&out).unwrap()))
+        },
+        |_| {
+            vec![
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":1}}}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6},\"context_management\":{\"applied_edits\":[{\"type\":\"clear_tool_uses_20250919\",\"cleared_tool_uses\":3,\"cleared_input_tokens\":1200}]}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ]
+        },
+    ));
+    let client = Client::builder()
+        .register_endpoint(raw_endpoint(
+            "ant",
+            WireProtocol::AnthropicMessages,
+            raw.clone(),
+        ))
+        .build();
+    let app = build_router(Arc::new(GatewayState::new(
+        client,
+        VirtualKeyStore::default(),
+        mem_ledger(),
+    )));
+    let betas = "context-management-2025-06-27, compact-2026-01-12,fast-mode-2026-02-01";
+    let context_management = json!({"edits": [
+        {"type": "clear_tool_uses_20250919", "trigger": {"type": "input_tokens", "value": 30000},
+         "keep": {"type": "tool_uses", "value": 3}, "clear_at_least": {"type": "input_tokens", "value": 5000}},
+        {"type": "clear_thinking_20251015", "keep": {"type": "thinking_turns", "value": 1}},
+        {"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 150000}},
+        {"type": "future_edit_20991231", "option": true}
+    ]});
+    for stream in [false, true] {
+        let body = json!({"model": "claude-sonnet-5-5", "max_tokens": 100, "stream": stream,
+            "context_management": context_management,
+            "messages": [{"role": "user", "content": "hi"}]});
+        let resp = app
+            .clone()
+            .oneshot(post_with(
+                "/v1/messages",
+                &[("x-connectllm-endpoint", "ant"), ("anthropic-beta", betas)],
+                body.to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "stream={stream}");
+        assert_eq!(resp.headers()["x-connectllm-passthrough"], "true");
+        let text = read_body_text(resp).await;
+        if stream {
+            assert!(text.contains("\"cleared_tool_uses\":3"), "{text}");
+            assert!(text.contains("\"context_management\""), "{text}");
+        } else {
+            let out: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(out["context_management"], applied);
+        }
+        let seen = raw.seen.lock().unwrap();
+        let sent_body = seen.bodies.last().unwrap();
+        assert_eq!(sent_body["context_management"], context_management);
+        let header = seen
+            .headers
+            .last()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k == "anthropic-beta")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(header, Some(betas), "stream={stream}");
+    }
 }
 
 #[test]
@@ -2787,4 +2898,112 @@ async fn background_responses_are_refused_before_reaching_the_upstream() {
         );
     }
     assert_eq!(chat.calls.load(Ordering::SeqCst), 0);
+}
+
+/// `gemini_stream_resume` on a `gemini_generate` endpoint resumes a stream that drops after a
+/// checkpoint; without it the stream ends with an error after the partial output.
+#[tokio::test]
+async fn gemini_stream_resume_is_set_from_the_endpoint_config() {
+    fn chunk(text: &str, checkpoint: Option<&str>, finish: bool) -> String {
+        let mut candidate = json!({"content": {"role": "model", "parts": [{"text": text}]}});
+        if let Some(token) = checkpoint {
+            candidate["continuationToken"] = json!(token);
+        }
+        if finish {
+            candidate["finishReason"] = json!("STOP");
+        }
+        format!(
+            "data: {}\n\n",
+            json!({"candidates": [candidate],
+                   "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2}})
+        )
+    }
+    async fn run(resume: Option<bool>) -> (String, Vec<Value>) {
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let log = seen.clone();
+        let upstream = axum::Router::new().fallback(move |body: Bytes| {
+            let log = log.clone();
+            async move {
+                let body: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+                let resumed = body.get("continuationToken").is_some();
+                log.lock().unwrap().push(body);
+                let frames: Vec<Result<Bytes, std::io::Error>> = if resumed {
+                    vec![Ok(Bytes::from(chunk("gamma", None, true)))]
+                } else {
+                    vec![
+                        Ok(Bytes::from(chunk("Alpha ", None, false))),
+                        Ok(Bytes::from(chunk("beta ", Some("ckpt_1"), false))),
+                        Ok(Bytes::from(chunk("LOST", None, false))),
+                        Err(std::io::Error::other("connection reset")),
+                    ]
+                };
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(async_stream::stream! {
+                        for frame in frames {
+                            if frame.is_err() {
+                                // Let the earlier frames reach the client first.
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                            }
+                            yield frame;
+                        }
+                    }))
+                    .unwrap()
+            }
+        });
+        let addr = common::spawn_upstream(upstream).await;
+        let mut ep = EndpointConfig::default();
+        ep.id = "gem".into();
+        ep.protocol = "gemini_generate".into();
+        ep.base_url = format!("http://{addr}/v1beta");
+        ep.gemini_stream_resume = resume;
+        let client = ProviderRegistry::with_builtins()
+            .apply_endpoints(&[ep], Client::builder())
+            .unwrap()
+            .build();
+        let mut state = keyed_state(client, vec![]);
+        state.enable_passthrough = false;
+        let res = build_router(Arc::new(state))
+            .oneshot(post_with(
+                "/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse",
+                &[("x-connectllm-endpoint", "gem")],
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ))
+            .await
+            .unwrap();
+        let text = tokio::time::timeout(Duration::from_secs(10), read_body_text(res))
+            .await
+            .unwrap();
+        let seen = seen.lock().unwrap().clone();
+        (text, seen)
+    }
+
+    let (text, seen) = run(Some(true)).await;
+    assert_eq!(seen.len(), 2, "{text}");
+    assert_eq!(seen[1]["continuationToken"], "ckpt_1");
+    assert!(
+        text.contains("Alpha ") && text.contains("beta ") && text.contains("gamma"),
+        "{text}"
+    );
+    assert!(!text.contains("LOST"), "{text}");
+
+    for off in [None, Some(false)] {
+        let (text, seen) = run(off).await;
+        assert_eq!(seen.len(), 1, "{text}");
+        assert!(!text.contains("gamma"), "{text}");
+    }
+}
+
+/// The Gemini continuation options belong to the Gemini protocols only.
+#[test]
+fn gemini_continuation_options_are_refused_on_other_protocols() {
+    let config = |protocol: &str| -> connectllm_gateway::GatewayConfig {
+        serde_json::from_value(json!({"endpoints": [{
+            "id": "ep", "protocol": protocol, "base_url": "http://127.0.0.1:1",
+            "gemini_max_continuations": 2, "gemini_stream_resume": true}]}))
+        .unwrap()
+    };
+    assert!(config("openai_chat").validate().is_err());
+    assert!(config("gemini_generate").validate().is_ok());
+    assert!(config("vertex_generate").validate().is_ok());
 }

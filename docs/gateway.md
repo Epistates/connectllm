@@ -151,22 +151,25 @@ Keys, PII policy, budget and metering apply on both paths.
   the forwarded body may have its keys re-ordered. When the client did not set
   `include_usage = true`, the final usage-only chunk (empty `choices`) is metered and not
   relayed.
-- `anthropic-beta` values are forwarded only if listed in `anthropic_beta_allowlist`, which is
-  empty by default, because betas can switch on paid features the cost model does not price.
-  Native requests that use context editing, compaction or refusal fallbacks need their betas
-  listed (`context-management-2025-06-27`, `compact-2026-01-12`, `compact-2026-09-04`,
-  `server-side-fallback-2026-07-01`); translated requests get them from the adapter. Metering
-  prices each entry of `usage.iterations` (compaction passes, declined and fallback attempts)
-  at its own model's rates. Two betas are forwarded whatever the list says, because they price
-  nothing and their body fields fail without them: `thinking-binding-controls-*`
-  (`thinking.block_binding` and the response's `input_transformations`) and
-  `mid-conversation-system-clear-at-*` (a system message's `clear_at`). Pass-through relays the
-  body and the response unchanged, so thinking blocks with empty text, `block_binding` and
-  `input_transformations` reach their destination as sent. A translated Anthropic request keeps
-  `role: "system"` messages in place for an Anthropic upstream, maps `block_binding` and
-  `clear_at`, and returns `input_transformations` on the message, or on the final
-  `message_delta` of a stream (the stream's `message_start` goes out before the upstream
-  answers).
+- `anthropic-beta` is forwarded to the upstream exactly as the client sent it. A beta is never
+  dropped while the body field it unlocks stays: the provider would then fail the request or
+  ignore the field, which is what the provider's guidance for proxies warns against. Native
+  requests with `context_management` (`clear_tool_uses_20250919`, `clear_thinking_20251015`,
+  `compact_20260112`), refusal fallbacks, `thinking.block_binding` or a system message's
+  `clear_at` therefore work with the betas their SDK sends, and the response's
+  `context_management` fields come back unchanged. To restrict betas (they can switch on paid
+  features the cost model does not price), set `anthropic_beta_allowlist`. A request that names
+  a beta outside the list is then refused with a 400 that names it, instead of being forwarded
+  without it. `thinking-binding-controls-*` and `mid-conversation-system-clear-at-*` pass even
+  when they are not listed, because they price nothing and their body fields fail without
+  them. Translated requests get their betas from the adapter. Metering prices each entry of
+  `usage.iterations` (compaction passes, declined and fallback attempts) at its own model's
+  rates. Pass-through relays the body and the response unchanged, so thinking blocks with
+  empty text, `block_binding` and `input_transformations` reach their destination as sent. A
+  translated Anthropic request keeps `role: "system"` messages in place for an Anthropic
+  upstream, maps `block_binding` and `clear_at`, and returns `input_transformations` on the
+  message, or on the final `message_delta` of a stream (the stream's `message_start` goes out
+  before the upstream answers).
 - The gateway's own span continues the caller's W3C `traceparent`; the caller's header is not
   copied upstream.
 - A non-JSON 2xx upstream body returns 502 and is billed at the estimate.

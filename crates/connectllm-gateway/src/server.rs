@@ -96,7 +96,8 @@ pub struct GatewayState {
     pub metrics_token_sha256: Option<String>,
     /// Price for models missing from the catalog.
     pub fallback_pricing: Option<ModelPricing>,
-    /// `anthropic-beta` values forwarded on pass-through.
+    /// Restricts the `anthropic-beta` values a pass-through request may carry; empty forwards
+    /// the header as sent. See [`GatewayConfig::anthropic_beta_allowlist`](crate::GatewayConfig).
     pub anthropic_beta_allowlist: Vec<String>,
     pub(crate) budgets: BudgetBook,
     pub(crate) endpoint_telemetry: HashMap<String, EndpointTelemetry>,
@@ -1856,7 +1857,7 @@ async fn dispatch_chat(
             raw_body
         };
         // `traceparent` travels on `route.ctx`, so the transport adds it.
-        let fwd_headers = filter_passthrough_headers(&headers, &state.anthropic_beta_allowlist);
+        let fwd_headers = filter_passthrough_headers(&headers, &state.anthropic_beta_allowlist)?;
         let raw_req = RawHttpRequest {
             method: http::Method::POST,
             relative_path: upstream_path.to_string(),
@@ -2450,21 +2451,25 @@ fn select_passthrough_endpoint<'a>(
     (ep.protocol == target_proto && ep.raw.is_some()).then_some(ep.id.as_str())
 }
 
-/// Betas forwarded on pass-through whatever the allowlist says: they change how the request
-/// is checked or ordered, not what it costs, and the body fields they unlock
+/// Betas that pass even when `anthropic_beta_allowlist` is set: they change how the request is
+/// checked or ordered, not what it costs, and the body fields they unlock
 /// (`thinking.block_binding`, a system message's `clear_at`) fail without them.
 const ALWAYS_FORWARDED_BETAS: [&str; 2] = [
     "thinking-binding-controls-",
     "mid-conversation-system-clear-at-",
 ];
 
-/// Headers forwarded on pass-through. `anthropic-beta` values are filtered through the
-/// configured allowlist, because betas can switch on paid features the cost model doesn't price;
-/// [`ALWAYS_FORWARDED_BETAS`] pass regardless.
+/// Headers forwarded on pass-through.
+///
+/// `anthropic-beta` goes to the upstream exactly as the client sent it, because a beta that is
+/// dropped while the body field it unlocks stays (`context_management`, `thinking.block_binding`
+/// and so on) makes the provider fail or ignore the field. When `beta_allowlist` is set, a
+/// request that names a beta outside it, other than [`ALWAYS_FORWARDED_BETAS`], is refused with a
+/// 400 that names the beta; nothing is stripped. An empty allowlist forwards every beta.
 fn filter_passthrough_headers(
     headers: &HeaderMap,
     beta_allowlist: &[String],
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, GatewayError> {
     let mut out = Vec::new();
     for (k, v) in headers {
         let name = k.as_str().to_ascii_lowercase();
@@ -2472,22 +2477,23 @@ fn filter_passthrough_headers(
         match name.as_str() {
             "anthropic-version" | "content-type" => out.push((name, val.to_string())),
             "anthropic-beta" => {
-                let allowed: Vec<&str> = val
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|b| {
-                        beta_allowlist.iter().any(|a| a == b)
-                            || ALWAYS_FORWARDED_BETAS.iter().any(|p| b.starts_with(p))
+                if !beta_allowlist.is_empty()
+                    && let Some(refused) = val.split(',').map(str::trim).find(|b| {
+                        !b.is_empty()
+                            && !beta_allowlist.iter().any(|a| a == b)
+                            && !ALWAYS_FORWARDED_BETAS.iter().any(|p| b.starts_with(p))
                     })
-                    .collect();
-                if !allowed.is_empty() {
-                    out.push((name, allowed.join(",")));
+                {
+                    return Err(GatewayError::BadRequest(format!(
+                        "the `anthropic-beta` value `{refused}` is not on this gateway's `anthropic_beta_allowlist`; remove it from the request, or ask the operator to allow it"
+                    )));
                 }
+                out.push((name, val.to_string()));
             }
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2542,35 +2548,31 @@ mod boundary_tests {
     }
 
     #[test]
-    fn pass_through_always_forwards_the_thinking_and_system_message_betas() {
+    fn pass_through_forwards_betas_as_sent_and_refuses_what_an_allowlist_excludes() {
+        let sent = "thinking-binding-controls-2026-08-01, context-management-2025-06-27,fast-mode-2026-02-01";
         let mut headers = HeaderMap::new();
-        headers.insert(
-            "anthropic-beta",
-            HeaderValue::from_static(
-                "thinking-binding-controls-2026-08-01, mid-conversation-system-clear-at-2026-08-21, \
-                 fast-mode-2026-02-01, allowed-2026-01-01",
-            ),
-        );
+        headers.insert("anthropic-beta", HeaderValue::from_static(sent));
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         let beta = |allowlist: &[String]| {
-            filter_passthrough_headers(&headers, allowlist)
-                .into_iter()
-                .find(|(name, _)| name == "anthropic-beta")
-                .map(|(_, value)| value)
+            filter_passthrough_headers(&headers, allowlist).map(|out| {
+                out.into_iter()
+                    .find(|(name, _)| name == "anthropic-beta")
+                    .map(|(_, value)| value)
+            })
         };
-        // With an empty allowlist only those two get through; the rest of the allowlist's
-        // rules are unchanged.
-        assert_eq!(
-            beta(&[]).as_deref(),
-            Some(
-                "thinking-binding-controls-2026-08-01,mid-conversation-system-clear-at-2026-08-21"
-            )
-        );
-        assert_eq!(
-            beta(&["allowed-2026-01-01".to_string()]).as_deref(),
-            Some(
-                "thinking-binding-controls-2026-08-01,mid-conversation-system-clear-at-2026-08-21,allowed-2026-01-01"
-            )
+        // No allowlist: the header reaches the upstream byte for byte.
+        assert_eq!(beta(&[]).unwrap().as_deref(), Some(sent));
+        // An allowlist that covers the rest (the binding beta always passes): same.
+        let listed = [
+            "context-management-2025-06-27".to_string(),
+            "fast-mode-2026-02-01".into(),
+        ];
+        assert_eq!(beta(&listed).unwrap().as_deref(), Some(sent));
+        // A beta outside it refuses the request and names the beta; none is dropped quietly.
+        let err = beta(&["context-management-2025-06-27".to_string()]).unwrap_err();
+        assert!(
+            matches!(&err, GatewayError::BadRequest(m) if m.contains("fast-mode-2026-02-01")),
+            "{err:?}"
         );
     }
 
