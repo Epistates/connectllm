@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overflow with no endpoint is not learned from). Turn it off with
   `ClientBuilder::with_context_window_learning(false)`.
 
-### Changed
+### Breaking
 
 - `RawTransport::send_raw_stream` and `Client::send_raw_stream` return a non-2xx upstream
   response as a response, as `send_raw` does, instead of failing with the mapped error: the
@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `max_response_bytes` and handed over as one chunk. A proxy can forward a 400 context-length
   error or a 429 unchanged. An error body over the limit still fails the call. Code that matched
   on the error from `send_raw_stream` must now check `status`.
+### Changed
+
 - The gateway's pass-through relays the upstream's error content type, `retry-after`,
   `retry-after-ms`, rate-limit headers and request id, on both the unary and the streaming
   routes. It used to answer every pass-through with a fixed content type and no upstream
