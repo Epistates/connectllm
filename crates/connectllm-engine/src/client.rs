@@ -3469,7 +3469,10 @@ impl Client {
     }
 
     /// Like [`send_raw`](Self::send_raw), returning the response body as a stream. A non-2xx
-    /// status fails with the error it maps to.
+    /// status is returned as a response too, with its status, headers and body (read up to the
+    /// transport's response limit) as a one-chunk stream, so a proxy can relay a 400 or a 429
+    /// with its `retry-after` unchanged. Failures before a response (connection, timeout,
+    /// credentials, cancellation) are errors.
     pub async fn send_raw_stream(
         &self,
         ctx: &CallContext,

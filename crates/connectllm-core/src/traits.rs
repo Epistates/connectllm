@@ -240,8 +240,10 @@ pub trait RawTransport: Send + Sync {
         req: RawHttpRequest,
     ) -> BoxFuture<'a, Result<RawHttpResponse, LlmError>>;
 
-    /// Sends `req` and returns the response body as a stream. The default implementation
-    /// fails with [`LlmError::UnsupportedCapability`].
+    /// Sends `req` and returns the response body as a stream. Like
+    /// [`send_raw`](Self::send_raw), a non-2xx status is a response, not an error: its status,
+    /// headers and (bounded) body are returned as the stream's one chunk. The default
+    /// implementation fails with [`LlmError::UnsupportedCapability`].
     fn send_raw_stream<'a>(
         &'a self,
         _ctx: &'a CallContext,

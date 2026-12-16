@@ -2245,6 +2245,91 @@ impl RawTransport for Firehose {
     }
 }
 
+/// A pass-through upstream that answers every request with a 429 and a retry hint.
+struct RateLimited;
+
+impl RateLimited {
+    const BODY: &'static str = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+    const HEADERS: [(&'static str, &'static str); 3] = [
+        ("content-type", "application/json"),
+        ("retry-after", "9"),
+        ("request-id", "req_upstream_1"),
+    ];
+}
+
+impl RawTransport for RateLimited {
+    fn send_raw<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _req: RawHttpRequest,
+    ) -> BoxFuture<'a, Result<RawHttpResponse, LlmError>> {
+        Box::pin(async {
+            Ok(RawHttpResponse {
+                status: 429,
+                headers: Self::HEADERS
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                body: Bytes::from(Self::BODY),
+            })
+        })
+    }
+
+    fn send_raw_stream<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        _req: RawHttpRequest,
+    ) -> BoxFuture<'a, Result<RawHttpStreamResponse, LlmError>> {
+        Box::pin(async {
+            let stream: BoxStream<'static, Result<Bytes, LlmError>> =
+                Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(Self::BODY))]));
+            Ok(RawHttpStreamResponse {
+                status: 429,
+                headers: Self::HEADERS
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                stream,
+            })
+        })
+    }
+}
+
+/// A pass-through client gets the upstream's error status, retry hint, request id, content
+/// type and body unchanged, on both the unary and the streaming route.
+#[tokio::test]
+async fn passthrough_relays_an_upstream_error_with_its_headers_and_body() {
+    let mut ep = EndpointEntry::new("ant", WireProtocol::AnthropicMessages);
+    ep.raw = Some(Arc::new(RateLimited));
+    ep.zdr = true;
+    let client = Client::builder().register_endpoint(ep).build();
+    let state = Arc::new(keyed_state(
+        client,
+        vec![VirtualKeyConfig::from_plaintext("tenant", "vk_tenant")],
+    ));
+    let app = build_router(state);
+    for stream in [false, true] {
+        let body = format!(
+            r#"{{"model":"claude-sonnet-4-6","max_tokens":5,"stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+        );
+        let resp = app
+            .clone()
+            .oneshot(post_with(
+                "/v1/messages",
+                &[("x-api-key", "vk_tenant"), ("x-connectllm-endpoint", "ant")],
+                body,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "stream={stream}");
+        assert_eq!(resp.headers()["retry-after"], "9");
+        assert_eq!(resp.headers()["request-id"], "req_upstream_1");
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        assert_eq!(resp.headers()["x-connectllm-passthrough"], "true");
+        assert_eq!(read_body_text(resp).await, RateLimited::BODY);
+    }
+}
+
 #[tokio::test]
 async fn a_client_that_stops_reading_is_disconnected_and_billed_as_abandoned() {
     let mut ep = EndpointEntry::new("fire", WireProtocol::OpenAiChat);

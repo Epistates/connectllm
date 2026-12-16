@@ -205,3 +205,89 @@ fn classify_http_error_distinguishes_401_403_413_and_json_request_id() {
 fn audit_redaction_handles_unicode() {
     let _ = crate::transport::redact_secrets("Authorization: résumé");
 }
+
+fn raw_endpoint(base_url: &str, max_response_bytes: usize) -> RawHttpEndpoint {
+    let mut config = TransportConfig::default();
+    config.max_response_bytes = max_response_bytes;
+    RawHttpEndpoint {
+        endpoint_id: "local".into(),
+        base_url: base_url.into(),
+        transport: HttpTransport::new(config).unwrap(),
+        signer: Arc::new(crate::auth::NoAuthSigner::localhost()),
+    }
+}
+
+fn raw_get(path: &str) -> RawHttpRequest {
+    RawHttpRequest {
+        method: Method::POST,
+        relative_path: path.into(),
+        headers: Vec::new(),
+        body: Some(bytes::Bytes::from_static(b"{}")),
+    }
+}
+
+/// A proxy reads a 429 with its retry hint and request id, and a 400 with its body, from
+/// `send_raw_stream` as it does from `send_raw`.
+#[tokio::test]
+async fn raw_stream_returns_an_error_status_with_its_headers_and_body() {
+    use super::common::{MockHttpServer, MockResp};
+    use futures_util::StreamExt;
+    let srv = MockHttpServer::start(|_, n| match n {
+        0 => MockResp {
+            status: 429,
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("retry-after".into(), "7".into()),
+                ("x-request-id".into(), "req_42".into()),
+            ],
+            body: br#"{"error":{"message":"slow down"}}"#.to_vec(),
+        },
+        _ => MockResp::json(
+            400,
+            serde_json::json!({"error": {"code": "context_length_exceeded"}}),
+        ),
+    });
+    let raw = raw_endpoint(&srv.base_url, 1024);
+    let ctx = CallContext::pinned("local", "m");
+
+    let resp = raw.send_raw_stream(&ctx, raw_get("/v1/x")).await.unwrap();
+    assert_eq!(resp.status, 429);
+    let header = |name: &str| {
+        resp.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(header("retry-after"), Some("7"));
+    assert_eq!(header("x-request-id"), Some("req_42"));
+    assert_eq!(header("content-type"), Some("application/json"));
+    let body: Vec<u8> = resp
+        .stream
+        .map(|c| c.unwrap().to_vec())
+        .concat()
+        .await;
+    assert_eq!(body, br#"{"error":{"message":"slow down"}}"#);
+
+    let resp = raw.send_raw_stream(&ctx, raw_get("/v1/x")).await.unwrap();
+    assert_eq!(resp.status, 400);
+    let body: Vec<u8> = resp
+        .stream
+        .map(|c| c.unwrap().to_vec())
+        .concat()
+        .await;
+    assert!(String::from_utf8(body).unwrap().contains("context_length_exceeded"));
+}
+
+/// An error body past `max_response_bytes` is not buffered: the call fails.
+#[tokio::test]
+async fn raw_stream_bounds_an_error_body() {
+    use super::common::{MockHttpServer, MockResp};
+    let srv = MockHttpServer::start(|_, _| MockResp::text(500, "text/plain", vec![b'x'; 4096]));
+    let raw = raw_endpoint(&srv.base_url, 1024);
+    let ctx = CallContext::pinned("local", "m");
+    let err = raw
+        .send_raw_stream(&ctx, raw_get("/v1/x"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LlmError::Transient { .. }), "{err:?}");
+}

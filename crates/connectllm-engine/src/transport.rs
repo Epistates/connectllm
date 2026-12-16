@@ -646,6 +646,76 @@ impl HttpTransport {
         ),
         LlmError,
     > {
+        self.send_stream_inner(
+            ctx,
+            signer,
+            endpoint,
+            model,
+            url,
+            method,
+            extra_headers,
+            body,
+            false,
+        )
+        .await
+    }
+
+    /// Like [`send_stream`](Self::send_stream), except that a non-2xx status is returned with
+    /// its headers and its body (read up to `max_response_bytes`) as a one-chunk stream, so a
+    /// pass-through proxy can relay it unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_stream_passing_errors(
+        &self,
+        ctx: &CallContext,
+        signer: &dyn AuthSigner,
+        endpoint: &str,
+        model: Option<&str>,
+        url: &str,
+        method: Method,
+        extra_headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+    ) -> Result<
+        (
+            StatusCode,
+            HeaderMap,
+            BoxStream<'static, Result<Bytes, LlmError>>,
+        ),
+        LlmError,
+    > {
+        self.send_stream_inner(
+            ctx,
+            signer,
+            endpoint,
+            model,
+            url,
+            method,
+            extra_headers,
+            body,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_stream_inner(
+        &self,
+        ctx: &CallContext,
+        signer: &dyn AuthSigner,
+        endpoint: &str,
+        model: Option<&str>,
+        url: &str,
+        method: Method,
+        extra_headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+        pass_errors: bool,
+    ) -> Result<
+        (
+            StatusCode,
+            HeaderMap,
+            BoxStream<'static, Result<Bytes, LlmError>>,
+        ),
+        LlmError,
+    > {
         let mut headers = Vec::with_capacity(extra_headers.len() + 2);
         if body.is_some()
             && !extra_headers
@@ -687,6 +757,14 @@ impl HttpTransport {
 
         let status = resp.status();
         let resp_headers = resp.headers().clone();
+
+        if !status.is_success() && pass_errors {
+            let bytes = self
+                .read_bounded_body(ctx, resp, endpoint, model, status)
+                .await?;
+            let once = futures_util::stream::once(async move { Ok(bytes) });
+            return Ok((status, resp_headers, Box::pin(once)));
+        }
 
         if !status.is_success() {
             let bytes = self
@@ -998,7 +1076,7 @@ impl RawTransport for RawHttpEndpoint {
             let body_vec = req.body.map(|b| b.to_vec());
             let (status_code, resp_headers, stream) = self
                 .transport
-                .send_stream(
+                .send_stream_passing_errors(
                     ctx,
                     self.signer.as_ref(),
                     &self.endpoint_id,

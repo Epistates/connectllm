@@ -1999,9 +1999,40 @@ async fn passthrough_unary(
         http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
+    relay_upstream_headers(&raw_resp.headers, !success, resp.headers_mut());
     resp.headers_mut()
         .insert("x-connectllm-passthrough", HeaderValue::from_static("true"));
     Ok(resp)
+}
+
+/// Copies the upstream response headers a client of a pass-through needs onto `out`: the
+/// retry hint, the rate-limit state and the request id, and for an error also its content
+/// type. Everything else (length, encoding, cookies, hop-by-hop headers) is the gateway's own.
+fn relay_upstream_headers(upstream: &[(String, String)], error: bool, out: &mut HeaderMap) {
+    for (name, value) in upstream {
+        let lower = name.to_ascii_lowercase();
+        let relay = matches!(
+            lower.as_str(),
+            "retry-after"
+                | "retry-after-ms"
+                | "request-id"
+                | "x-request-id"
+                | "x-goog-request-id"
+                | "x-amzn-requestid"
+                | "openai-organization"
+        ) || lower.starts_with("x-ratelimit-")
+            || lower.starts_with("anthropic-ratelimit-")
+            || (error && lower == "content-type");
+        if !relay {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            http::header::HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            out.insert(name, value);
+        }
+    }
 }
 
 /// Observe completion separately from the HTTP status already sent to the client.
@@ -2114,6 +2145,7 @@ async fn passthrough_stream(
     let status = StatusCode::from_u16(raw_resp.status).unwrap_or(StatusCode::OK);
     let cancel_token = route.ctx.cancel.clone();
     let shutdown = state.shutdown.clone();
+    let upstream_headers = raw_resp.headers;
     let mut upstream = raw_resp.stream;
     let first = tokio::select! {
         biased;
@@ -2223,6 +2255,7 @@ async fn passthrough_stream(
         http::header::CONTENT_TYPE,
         HeaderValue::from_static("text/event-stream"),
     );
+    relay_upstream_headers(&upstream_headers, !sse, resp.headers_mut());
     resp.headers_mut()
         .insert("x-connectllm-passthrough", HeaderValue::from_static("true"));
     Ok(resp)
