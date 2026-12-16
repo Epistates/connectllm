@@ -261,21 +261,17 @@ async fn raw_stream_returns_an_error_status_with_its_headers_and_body() {
     assert_eq!(header("retry-after"), Some("7"));
     assert_eq!(header("x-request-id"), Some("req_42"));
     assert_eq!(header("content-type"), Some("application/json"));
-    let body: Vec<u8> = resp
-        .stream
-        .map(|c| c.unwrap().to_vec())
-        .concat()
-        .await;
+    let body: Vec<u8> = resp.stream.map(|c| c.unwrap().to_vec()).concat().await;
     assert_eq!(body, br#"{"error":{"message":"slow down"}}"#);
 
     let resp = raw.send_raw_stream(&ctx, raw_get("/v1/x")).await.unwrap();
     assert_eq!(resp.status, 400);
-    let body: Vec<u8> = resp
-        .stream
-        .map(|c| c.unwrap().to_vec())
-        .concat()
-        .await;
-    assert!(String::from_utf8(body).unwrap().contains("context_length_exceeded"));
+    let body: Vec<u8> = resp.stream.map(|c| c.unwrap().to_vec()).concat().await;
+    assert!(
+        String::from_utf8(body)
+            .unwrap()
+            .contains("context_length_exceeded")
+    );
 }
 
 /// An error body past `max_response_bytes` is not buffered: the call fails.

@@ -671,11 +671,92 @@ pub trait ProviderPlugin: Send + Sync {
     fn register(&self, id: String, transport: &HttpTransport) -> Result<EndpointEntry, LlmError>;
 }
 
+/// The smallest context window a provider's error can teach the client. A smaller figure is
+/// more likely a different limit that the error text names than a model's window.
+const MIN_OBSERVED_WINDOW: u64 = 1_024;
+
+/// Context windows providers have reported for models, by endpoint id and canonical model id.
+/// A window is only ever lowered. The catalog is not touched, so a refresh or rediscovery of it
+/// cannot raise a window the provider has refused. A model served by several endpoints keeps a
+/// window for each.
+struct ObservedWindows {
+    learn: bool,
+    by_route: Mutex<HashMap<(String, String), u64>>,
+}
+
+impl ObservedWindows {
+    fn new(learn: bool) -> Self {
+        Self {
+            learn,
+            by_route: Mutex::default(),
+        }
+    }
+
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), u64>> {
+        self.by_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn key(catalog: &Catalog, endpoint: &str, model: &str) -> (String, String) {
+        let model = model.strip_prefix("models/").unwrap_or(model);
+        let id = catalog
+            .resolve(model)
+            .map_or_else(|| model.to_string(), |entry| entry.id.clone());
+        (endpoint.to_string(), id)
+    }
+
+    fn get(&self, catalog: &Catalog, endpoint: &str, model: &str) -> Option<u64> {
+        self.map()
+            .get(&Self::key(catalog, endpoint, model))
+            .copied()
+    }
+
+    /// `reported` (a window from the catalog or a listing) lowered to the observed window.
+    fn cap(
+        &self,
+        catalog: &Catalog,
+        endpoint: &str,
+        model: &str,
+        reported: Option<u64>,
+    ) -> Option<u64> {
+        match (
+            reported.filter(|w| *w > 0),
+            self.get(catalog, endpoint, model),
+        ) {
+            (Some(w), Some(o)) => Some(w.min(o)),
+            (w, o) => w.or(o),
+        }
+    }
+
+    fn observe(&self, catalog: &Catalog, endpoint: &str, model: &str, window: u64) -> bool {
+        if window < MIN_OBSERVED_WINDOW {
+            return false;
+        }
+        let known = catalog
+            .resolve(model)
+            .map(|e| e.capabilities.context_window)
+            .filter(|w| *w > 0);
+        let key = Self::key(catalog, endpoint, model);
+        let mut map = self.map();
+        let current = match (known, map.get(&key).copied()) {
+            (Some(k), Some(o)) => Some(k.min(o)),
+            (k, o) => k.or(o),
+        };
+        if current.is_some_and(|c| window >= c) {
+            return false;
+        }
+        map.insert(key, window);
+        true
+    }
+}
+
 struct EndpointRouter {
     endpoints: Arc<BTreeMap<String, EndpointEntry>>,
     pii_policy: PiiPolicy,
     local_thresholds: LocalRoutingThresholds,
     catalog: Arc<Catalog>,
+    windows: Arc<ObservedWindows>,
     ewma: Arc<EwmaTracker>,
     discovery: DiscoveryCache,
     fallback_price: Option<connectllm_core::ModelPricing>,
@@ -1130,8 +1211,9 @@ impl EndpointRouter {
             .any(|inst| {
                 (!self.local_thresholds.require_loaded || inst.loaded)
                     && inst.queue_depth.unwrap_or(0) <= self.local_thresholds.max_queue_depth
-                    && inst
-                        .active_context_window
+                    && self
+                        .windows
+                        .cap(&self.catalog, &ep.id, &inst.id, inst.active_context_window)
                         .is_none_or(|ctx_win| est_tokens <= ctx_win)
             })
     }
@@ -2089,6 +2171,8 @@ pub struct Client {
     interceptors: Arc<Vec<Arc<dyn Interceptor>>>,
     router: Arc<EndpointRouter>,
     catalog: Arc<Catalog>,
+    /// Context windows learned from the providers, shared with the router.
+    windows: Arc<ObservedWindows>,
     ewma: Arc<EwmaTracker>,
     /// The chain's cancellation, budget and concurrency stages, applied to non-chat calls too.
     guard: CallGuard,
@@ -2345,11 +2429,114 @@ impl Client {
 
     /// What `endpoint`'s chat adapter reports for `model`, or `None` if the endpoint is
     /// unknown, has no chat, or does not know the model.
+    ///
+    /// The context window is lowered to the one the client has observed for the model on this
+    /// endpoint, see
+    /// [`observe_context_window`](Self::observe_context_window).
     pub fn capabilities(&self, endpoint: &str, model: &str) -> Option<ModelCapabilities> {
         self.endpoints
             .get(endpoint)
             .and_then(|e| e.chat.as_ref())
             .and_then(|c| c.capabilities(model))
+            .map(|caps| self.with_observed_window(endpoint, model, caps))
+    }
+
+    fn with_observed_window(
+        &self,
+        endpoint: &str,
+        model: &str,
+        mut caps: ModelCapabilities,
+    ) -> ModelCapabilities {
+        caps.context_window = self
+            .windows
+            .cap(&self.catalog, endpoint, model, Some(caps.context_window))
+            .unwrap_or(caps.context_window);
+        caps
+    }
+
+    /// The context window of `model` on `endpoint` in tokens: the catalog's, lowered to any
+    /// window observed for it there, or `None` when neither is known.
+    pub fn context_window(&self, endpoint: &str, model: &str) -> Option<u64> {
+        let catalog = self
+            .catalog
+            .resolve(model)
+            .map(|e| e.capabilities.context_window);
+        self.windows.cap(&self.catalog, endpoint, model, catalog)
+    }
+
+    /// Records that `model` has a context window of `window` tokens on `endpoint`, as a
+    /// provider reported. A window is only ever lowered: a figure at or above the one in force
+    /// (the catalog's, or an earlier observation) changes nothing, and neither does one under
+    /// 1,024 tokens. Returns whether the window changed.
+    ///
+    /// The observation is for that endpoint only: the same model on another endpoint keeps its
+    /// own window. It lasts as long as this client and its clones. It survives a refresh or
+    /// rediscovery of the catalog and of endpoint listings: it is applied on top of them, in
+    /// [`context_window`](Self::context_window), [`capabilities`](Self::capabilities), the
+    /// listings of [`list_models`](Self::list_models) and
+    /// [`list_local_models`](Self::list_local_models), local routing and the gateway's model
+    /// list. The model is keyed by the catalog's canonical id, so an alias shares its window.
+    ///
+    /// The client calls this itself when a chat call fails with a
+    /// [`LlmError::ContextOverflow`] that carries a limit and names its endpoint, unless
+    /// [`ClientBuilder::with_context_window_learning`] turned that off.
+    pub fn observe_context_window(&self, endpoint: &str, model: &str, window: u64) -> bool {
+        self.windows.observe(&self.catalog, endpoint, model, window)
+    }
+
+    /// The window observed for `model` on `endpoint`, if any. See
+    /// [`observe_context_window`](Self::observe_context_window).
+    pub fn observed_context_window(&self, endpoint: &str, model: &str) -> Option<u64> {
+        self.windows.get(&self.catalog, endpoint, model)
+    }
+
+    /// Every observed window as `(endpoint id, model id, tokens)`, in id order.
+    pub fn observed_context_windows(&self) -> Vec<(String, String, u64)> {
+        let mut all: Vec<_> = self
+            .windows
+            .map()
+            .iter()
+            .map(|((endpoint, model), v)| (endpoint.clone(), model.clone(), *v))
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// Forgets the window observed for `model` on `endpoint`. Returns whether there was one.
+    pub fn clear_observed_context_window(&self, endpoint: &str, model: &str) -> bool {
+        self.windows
+            .map()
+            .remove(&ObservedWindows::key(&self.catalog, endpoint, model))
+            .is_some()
+    }
+
+    /// Forgets every observed window.
+    pub fn clear_observed_context_windows(&self) {
+        self.windows.map().clear();
+    }
+
+    /// Learns the window from a context-overflow error that reports one and names the endpoint
+    /// that refused. An error without an endpoint is not learned from, rather than guessed at.
+    fn learn_window(&self, requested_model: &str, err: &LlmError) {
+        if !self.windows.learn {
+            return;
+        }
+        let LlmError::ContextOverflow {
+            limit: Some(limit),
+            provenance,
+            ..
+        } = err
+        else {
+            return;
+        };
+        let Some(endpoint) = provenance.endpoint.as_deref() else {
+            return;
+        };
+        // A route (`route:cheapest`) names no model; the error's own model does.
+        let model = provenance.model.as_deref().unwrap_or(requested_model);
+        if !model.starts_with("route:") {
+            self.observe_context_window(endpoint, model, *limit);
+        }
     }
 
     /// What `endpoint`'s batch adapter supports for `model`, or `None` if the endpoint is
@@ -2387,7 +2574,8 @@ impl Client {
         ctx: &CallContext,
         req: ChatRequest,
     ) -> Result<ChatResponse, LlmError> {
-        guarded(ctx, "chat", async {
+        let model = req.model.clone();
+        let result = guarded(ctx, "chat", async {
             reject_background(&req)?;
             let next = Next::new(&self.interceptors, self.router.as_ref());
             crate::accounting::scope(
@@ -2397,7 +2585,11 @@ impl Client {
             )
             .await
         })
-        .await
+        .await;
+        if let Err(err) = &result {
+            self.learn_window(&model, err);
+        }
+        result
     }
 
     /// Runs a streaming chat call, routed like [`chat`](Self::chat).
@@ -2410,7 +2602,8 @@ impl Client {
         ctx: &CallContext,
         req: ChatRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError> {
-        guarded(ctx, "chat_stream", async {
+        let model = req.model.clone();
+        let result = guarded(ctx, "chat_stream", async {
             reject_background(&req)?;
             let next = Next::new(&self.interceptors, self.router.as_ref());
             // Outermost guard: covers streams produced or replaced by interceptors (VCR replay)
@@ -2423,8 +2616,11 @@ impl Client {
             .await
             .map(ensure_terminal_event)
         })
-        .await
-        .map(|inner| bounded_stream(ctx, inner))
+        .await;
+        if let Err(err) = &result {
+            self.learn_window(&model, err);
+        }
+        result.map(|inner| bounded_stream(ctx, inner))
     }
 
     /// Embeds `req.inputs` on one endpoint: the pinned one, or under smart routing the first
@@ -3298,12 +3494,21 @@ impl Client {
         endpoint: &str,
     ) -> Result<Vec<LocalModelInstance>, LlmError> {
         guarded(ctx, "list_local_models", async {
-            self.lifecycle(endpoint)?.list_models(ctx).await
+            let mut instances = self.lifecycle(endpoint)?.list_models(ctx).await?;
+            for inst in &mut instances {
+                inst.active_context_window = self.windows.cap(
+                    &self.catalog,
+                    endpoint,
+                    &inst.id,
+                    inst.active_context_window,
+                );
+            }
+            Ok(instances)
         })
         .await
     }
 
-    fn enrich_discovered_models(&self, models: &mut [DiscoveredModel]) {
+    fn enrich_discovered_models(&self, endpoint: &str, models: &mut [DiscoveredModel]) {
         for model in models {
             if let Some(spec) = self.catalog.resolve(&model.id) {
                 if model.context_window.is_none() && spec.capabilities.context_window > 0 {
@@ -3317,6 +3522,9 @@ impl Client {
                         Some(spec.capabilities.tools != CapabilityLevel::Unsupported);
                 }
             }
+            model.context_window =
+                self.windows
+                    .cap(&self.catalog, endpoint, &model.id, model.context_window);
         }
     }
 
@@ -3351,7 +3559,7 @@ impl Client {
                         "",
                     ));
                 };
-                self.enrich_discovered_models(&mut models);
+                self.enrich_discovered_models(endpoint, &mut models);
                 Ok(models)
             };
             tokio::select! {
@@ -3523,9 +3731,10 @@ impl Client {
 
 impl ChatModel for Client {
     fn capabilities(&self, model: &str) -> Option<ModelCapabilities> {
-        self.endpoints
-            .values()
-            .find_map(|e| e.chat.as_ref().and_then(|c| c.capabilities(model)))
+        self.endpoints.iter().find_map(|(id, e)| {
+            let caps = e.chat.as_ref().and_then(|c| c.capabilities(model))?;
+            Some(self.with_observed_window(id, model, caps))
+        })
     }
 
     fn chat<'a>(
@@ -3567,6 +3776,7 @@ pub struct ClientBuilder {
     pii_policy: PiiPolicy,
     local_thresholds: LocalRoutingThresholds,
     catalog: Option<Arc<Catalog>>,
+    learn_windows: bool,
     ewma: Option<Arc<EwmaTracker>>,
     discovery_ttl: Duration,
     defaults: bool,
@@ -3604,6 +3814,7 @@ impl ClientBuilder {
             pii_policy: PiiPolicy::Disabled,
             local_thresholds: LocalRoutingThresholds::default(),
             catalog: None,
+            learn_windows: true,
             ewma: None,
             discovery_ttl: DEFAULT_DISCOVERY_TTL,
             defaults: true,
@@ -3629,6 +3840,13 @@ impl ClientBuilder {
     /// endpoint reports the model missing or its local resources exhausted.
     pub fn with_discovery_ttl(mut self, ttl: Duration) -> Self {
         self.discovery_ttl = ttl;
+        self
+    }
+
+    /// Whether the client records the context window from a [`LlmError::ContextOverflow`]
+    /// that reports one, see [`Client::observe_context_window`]. On by default.
+    pub fn with_context_window_learning(mut self, on: bool) -> Self {
+        self.learn_windows = on;
         self
     }
 
@@ -4551,11 +4769,13 @@ impl ClientBuilder {
             .ewma
             .unwrap_or_else(|| Arc::new(EwmaTracker::default()));
 
+        let windows = Arc::new(ObservedWindows::new(self.learn_windows));
         let router = Arc::new(EndpointRouter {
             endpoints: endpoints.clone(),
             pii_policy: self.pii_policy,
             local_thresholds: self.local_thresholds,
             catalog: catalog.clone(),
+            windows: windows.clone(),
             ewma: ewma.clone(),
             discovery: DiscoveryCache::new(self.discovery_ttl),
             fallback_price: self.budget.as_ref().and_then(|b| b.fallback()),
@@ -4609,6 +4829,7 @@ impl ClientBuilder {
             interceptors: Arc::new(chain),
             router,
             catalog,
+            windows,
             ewma,
             guard,
             background: Arc::default(),

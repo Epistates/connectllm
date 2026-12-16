@@ -2249,7 +2249,8 @@ impl RawTransport for Firehose {
 struct RateLimited;
 
 impl RateLimited {
-    const BODY: &'static str = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+    const BODY: &'static str =
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
     const HEADERS: [(&'static str, &'static str); 3] = [
         ("content-type", "application/json"),
         ("retry-after", "9"),
@@ -2281,8 +2282,9 @@ impl RawTransport for RateLimited {
         _req: RawHttpRequest,
     ) -> BoxFuture<'a, Result<RawHttpStreamResponse, LlmError>> {
         Box::pin(async {
-            let stream: BoxStream<'static, Result<Bytes, LlmError>> =
-                Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(Self::BODY))]));
+            let stream: BoxStream<'static, Result<Bytes, LlmError>> = Box::pin(
+                futures_util::stream::iter(vec![Ok(Bytes::from(Self::BODY))]),
+            );
             Ok(RawHttpStreamResponse {
                 status: 429,
                 headers: Self::HEADERS
@@ -2321,7 +2323,11 @@ async fn passthrough_relays_an_upstream_error_with_its_headers_and_body() {
             ))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "stream={stream}");
+        assert_eq!(
+            resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "stream={stream}"
+        );
         assert_eq!(resp.headers()["retry-after"], "9");
         assert_eq!(resp.headers()["request-id"], "req_upstream_1");
         assert_eq!(resp.headers()["content-type"], "application/json");

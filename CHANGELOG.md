@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Observed context windows, kept per endpoint and model. `Client::observe_context_window(endpoint,
+  model, window)` records the window a provider reported for a model on an endpoint, only ever
+  lowering it. `observed_context_window(endpoint, model)`, `observed_context_windows` (as
+  endpoint, model and tokens), `clear_observed_context_window(endpoint, model)` and
+  `clear_observed_context_windows` read and clear them, and `Client::context_window(endpoint,
+  model)` gives the catalog window lowered to the observed one. The same model on another
+  endpoint keeps its own window. The observation lasts for the client's lifetime and is applied
+  on top of the catalog and endpoint listings, so a refresh or rediscovery cannot raise it
+  again. It shows in `Client::capabilities`, `ChatModel::capabilities` for the client,
+  `list_models`, `list_local_models`, local routing's fit check and the gateway's model list for
+  live endpoints.
+- The client learns a window by itself when a chat or stream call fails with
+  `LlmError::ContextOverflow` carrying a limit and the endpoint that refused (limits under 1,024 tokens are ignored; an
+  overflow with no endpoint is not learned from). Turn it off with `ClientBuilder::with_context_window_learning(false)`.
+
 ### Changed
 
 - `RawTransport::send_raw_stream` and `Client::send_raw_stream` return a non-2xx upstream
