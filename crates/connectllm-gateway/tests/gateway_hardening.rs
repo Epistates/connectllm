@@ -1467,8 +1467,10 @@ async fn passthrough_forwards_traceparent_and_refuses_betas_outside_the_allowlis
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let seen = raw.seen.lock().unwrap();
-    let headers = seen.headers[0].clone();
+    let (headers, traceparent) = {
+        let seen = raw.seen.lock().unwrap();
+        (seen.headers[0].clone(), seen.traceparents[0].clone())
+    };
     let get = |name: &str| {
         headers
             .iter()
@@ -1481,13 +1483,12 @@ async fn passthrough_forwards_traceparent_and_refuses_betas_outside_the_allowlis
     );
     // The client's own traceparent is not copied; the context carries the gateway's.
     assert_eq!(get("traceparent"), None);
-    let tp = seen.traceparents[0].clone().unwrap();
+    let tp = traceparent.unwrap();
     assert!(tp.starts_with(&format!("00-{parent_trace}-")), "{tp}");
     assert!(
         !tp.contains("00f067aa0ba902b7"),
         "upstream must see the gateway span as parent: {tp}"
     );
-    drop(seen);
 
     // A beta outside the list is refused and named, not quietly dropped from the header while
     // the body keeps the field it unlocks. The upstream is not called.
@@ -2859,45 +2860,364 @@ async fn passthrough_streams_cut_off_mid_way_end_in_the_dialects_error_frames() 
     }
 }
 
-/// `background: true` is refused with a Responses-shaped 400 before any upstream call, even when
-/// the request could be passed through: the gateway serves neither retrieving nor cancelling
-/// the response, and the queued reply carries no usage to bill.
+/// `background: true` is refused with a Responses-shaped 400 before any upstream call when the
+/// route cannot pass it through natively: only the provider can run, fetch and cancel it.
 #[tokio::test]
-async fn background_responses_are_refused_before_reaching_the_upstream() {
-    let mut ep = EndpointEntry::new("ep", WireProtocol::OpenResponses);
-    ep.raw = Some(Arc::new(BrokenStream {
-        chunks: vec![],
-        fail: true,
-    }));
-    let chat = Arc::new(SlowChat {
-        delay: Duration::ZERO,
-        cost: 0,
-        calls: AtomicUsize::new(0),
-    });
-    ep.chat = Some(chat.clone());
+async fn background_responses_are_refused_where_they_cannot_pass_through() {
+    for (with_raw, passthrough) in [(false, true), (true, false)] {
+        let mut ep = EndpointEntry::new("ep", WireProtocol::OpenResponses);
+        if with_raw {
+            ep.raw = Some(Arc::new(BrokenStream {
+                chunks: vec![],
+                fail: true,
+            }));
+        }
+        let chat = Arc::new(SlowChat {
+            delay: Duration::ZERO,
+            cost: 0,
+            calls: AtomicUsize::new(0),
+        });
+        ep.chat = Some(chat.clone());
+        let client = Client::builder().register_endpoint(ep).build();
+        let mut state = keyed_state(client, vec![]);
+        state.enable_passthrough = passthrough;
+        let app = build_router(Arc::new(state));
+        for stream in [false, true] {
+            let body = json!({"model": "gpt-5.4-mini", "input": "hi", "background": true,
+                              "stream": stream});
+            let res = app
+                .clone()
+                .oneshot(post_json("/v1/responses", body.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let error = read_body_json(res).await;
+            assert_eq!(error["error"]["type"], "invalid_request_error", "{error}");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("`background`"),
+                "{error}"
+            );
+        }
+        assert_eq!(chat.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A native OpenAI Responses upstream that keeps one background response.
+struct BackgroundUpstream {
+    calls: Mutex<Vec<(String, String)>>,
+}
+
+impl BackgroundUpstream {
+    const ID: &'static str = "resp_bg1";
+
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<(String, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn response(status: &str, with_usage: bool) -> Value {
+        json!({"id": Self::ID, "object": "response", "status": status, "background": true,
+               "model": "gpt-5.4-mini", "output": [],
+               "usage": if with_usage {
+                   json!({"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500})
+               } else { Value::Null }})
+    }
+
+    fn answer(&self, req: &RawHttpRequest) -> (u16, Value) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((req.method.to_string(), req.relative_path.clone()));
+        let path = req.relative_path.split('?').next().unwrap();
+        match (req.method.as_str(), path) {
+            ("POST", "/responses") => (200, Self::response("queued", false)),
+            ("GET", p) if p == format!("/responses/{}", Self::ID) => {
+                (200, Self::response("completed", true))
+            }
+            ("POST", p) if p == format!("/responses/{}/cancel", Self::ID) => {
+                (200, Self::response("cancelled", true))
+            }
+            _ => (404, json!({"error": {"message": "not found"}})),
+        }
+    }
+}
+
+impl RawTransport for BackgroundUpstream {
+    fn send_raw<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        req: RawHttpRequest,
+    ) -> BoxFuture<'a, Result<RawHttpResponse, LlmError>> {
+        let (status, body) = self.answer(&req);
+        Box::pin(async move {
+            Ok(RawHttpResponse {
+                status,
+                headers: vec![],
+                body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+            })
+        })
+    }
+
+    fn send_raw_stream<'a>(
+        &'a self,
+        _ctx: &'a CallContext,
+        req: RawHttpRequest,
+    ) -> BoxFuture<'a, Result<RawHttpStreamResponse, LlmError>> {
+        let (status, body) = self.answer(&req);
+        let frames: Vec<Bytes> = if status != 200 {
+            vec![Bytes::from(serde_json::to_vec(&body).unwrap())]
+        } else if req.relative_path.contains("starting_after") {
+            vec![Bytes::from(format!(
+                "event: response.completed\ndata: {}\n\n",
+                json!({"type": "response.completed", "sequence_number": 7,
+                       "response": Self::response("completed", true)})
+            ))]
+        } else {
+            // A submission with `stream: true`: created, then still running.
+            vec![
+                Bytes::from(format!(
+                    "event: response.created\ndata: {}\n\n",
+                    json!({"type": "response.created", "sequence_number": 0,
+                           "response": Self::response("queued", false)})
+                )),
+                Bytes::from(format!(
+                    "event: response.in_progress\ndata: {}\n\n",
+                    json!({"type": "response.in_progress", "sequence_number": 1,
+                           "response": Self::response("in_progress", false)})
+                )),
+            ]
+        };
+        Box::pin(async move {
+            Ok(RawHttpStreamResponse {
+                status,
+                headers: vec![],
+                stream: Box::pin(futures_util::stream::iter(frames.into_iter().map(Ok))),
+            })
+        })
+    }
+}
+
+fn background_state(upstream: Arc<BackgroundUpstream>, zdr: bool) -> Arc<GatewayState> {
+    let mut ep = EndpointEntry::new("oai", WireProtocol::OpenResponses);
+    ep.raw = Some(upstream);
+    ep.zdr = zdr;
     let client = Client::builder().register_endpoint(ep).build();
-    let state = Arc::new(keyed_state(client, vec![]));
-    let app = build_router(state);
-    for stream in [false, true] {
-        let body = json!({"model": "gpt-5.4-mini", "input": "hi", "background": true,
-                          "stream": stream});
+    Arc::new(keyed_state(
+        client,
+        vec![
+            VirtualKeyConfig::from_plaintext("alice", "vk_alice"),
+            VirtualKeyConfig::from_plaintext("bob", "vk_bob"),
+        ],
+    ))
+}
+
+fn authed(method: Method, uri: &str, key: &str, body: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .header("x-connectllm-endpoint", "oai")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// A background Responses request passes through; its owner can retrieve and cancel it on the
+/// same endpoint, the final usage is billed once, and nobody else can reach it.
+#[tokio::test]
+async fn background_responses_are_submitted_retrieved_and_cancelled_through_the_gateway() {
+    let upstream = BackgroundUpstream::new();
+    let state = background_state(upstream.clone(), false);
+    let app = build_router(state.clone());
+    let submit = r#"{"model":"gpt-5.4-mini","input":"hi","background":true}"#;
+    let res = app
+        .clone()
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-connectllm-passthrough"], "true");
+    let queued = read_body_json(res).await;
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(upstream.calls()[0], ("POST".into(), "/responses".into()));
+
+    let spent = |state: Arc<GatewayState>, key: &'static str| async move {
+        state
+            .ledger
+            .summary_by_key()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.key_id == key)
+            .map_or(0, |s| s.spent_microdollars)
+    };
+    let after_submit = spent(state.clone(), "alice").await;
+    assert!(
+        after_submit < 10,
+        "queued submission bills only its input estimate: {after_submit}"
+    );
+
+    // Another key cannot see it, and a made-up path never reaches the upstream.
+    for (key, id) in [
+        ("vk_bob", "resp_bg1"),
+        ("vk_alice", "resp_other"),
+        ("vk_alice", "resp_bg1%2F..%2Fadmin"),
+    ] {
         let res = app
             .clone()
-            .oneshot(post_json("/v1/responses", body.to_string()))
+            .oneshot(authed(Method::GET, &format!("/v1/responses/{id}"), key, ""))
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
-        let error = read_body_json(res).await;
-        assert_eq!(error["error"]["type"], "invalid_request_error", "{error}");
-        assert!(
-            error["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("`background`"),
-            "{error}"
-        );
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{key} {id}");
     }
-    assert_eq!(chat.calls.load(Ordering::SeqCst), 0);
+    let res = app
+        .clone()
+        .oneshot(authed(
+            Method::POST,
+            "/v1/responses/resp_bg1/cancel",
+            "vk_bob",
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(upstream.calls().len(), 1);
+
+    // The owner retrieves it; the completed usage is billed, once.
+    for _ in 0..2 {
+        let res = app
+            .clone()
+            .oneshot(authed(
+                Method::GET,
+                "/v1/responses/resp_bg1",
+                "vk_alice",
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(read_body_json(res).await["status"], "completed");
+    }
+    assert_eq!(
+        upstream.calls()[1..],
+        [
+            ("GET".into(), "/responses/resp_bg1".into()),
+            ("GET".into(), "/responses/resp_bg1".into())
+        ]
+    );
+    let total = spent(state.clone(), "alice").await;
+    // 1000 input at $0.75/M plus 500 output at $4.50/M is 3000; the input billed at
+    // submission is not billed twice.
+    assert!((2990..=3005).contains(&total), "{total}");
+    assert_eq!(state.ledger.event_count().await.unwrap(), 2);
+    assert_eq!(spent(state.clone(), "bob").await, 0);
+
+    // Cancelling forwards to the same endpoint and relays the answer; usage is not billed twice.
+    let res = app
+        .clone()
+        .oneshot(authed(
+            Method::POST,
+            "/v1/responses/resp_bg1/cancel",
+            "vk_alice",
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_body_json(res).await["status"], "cancelled");
+    assert_eq!(
+        upstream.calls().last().unwrap(),
+        &("POST".to_string(), "/responses/resp_bg1/cancel".to_string())
+    );
+    assert_eq!(spent(state.clone(), "alice").await, total);
+}
+
+/// A background stream cut off early is resumed with `starting_after`; only the documented query
+/// parameters reach the upstream.
+#[tokio::test]
+async fn background_streams_resume_after_a_sequence_number() {
+    let upstream = BackgroundUpstream::new();
+    let state = background_state(upstream.clone(), false);
+    let app = build_router(state.clone());
+    let submit = r#"{"model":"gpt-5.4-mini","input":"hi","background":true,"stream":true}"#;
+    let res = app
+        .clone()
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let text = read_body_text(res).await;
+    assert!(text.contains("response.created"), "{text}");
+
+    let res = app
+        .clone()
+        .oneshot(authed(
+            Method::GET,
+            "/v1/responses/resp_bg1?stream=true&starting_after=1",
+            "vk_alice",
+            "",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "text/event-stream");
+    let text = read_body_text(res).await;
+    assert!(text.contains("response.completed"), "{text}");
+    assert_eq!(
+        upstream.calls().last().unwrap(),
+        &(
+            "GET".to_string(),
+            "/responses/resp_bg1?stream=true&starting_after=1".to_string()
+        )
+    );
+    // The resumed stream's completion was billed.
+    let spent = state.ledger.summary_by_key().await.unwrap()[0].spent_microdollars;
+    assert!((2990..=3005).contains(&spent), "{spent}");
+
+    for bad in [
+        "stream=maybe",
+        "starting_after=-1",
+        "starting_after=1;x",
+        "api-version=1",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(authed(
+                Method::GET,
+                &format!("/v1/responses/resp_bg1?{bad}"),
+                "vk_alice",
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+/// The provider keeps a background response while it runs, so a zero-retention endpoint refuses it.
+#[tokio::test]
+async fn background_responses_are_refused_on_a_zero_retention_endpoint() {
+    let upstream = BackgroundUpstream::new();
+    let state = background_state(upstream.clone(), true);
+    let res = build_router(state)
+        .oneshot(authed(
+            Method::POST,
+            "/v1/responses",
+            "vk_alice",
+            r#"{"model":"gpt-5.4-mini","input":"hi","background":true}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert!(upstream.calls().is_empty());
 }
 
 /// `gemini_stream_resume` on a `gemini_generate` endpoint resumes a stream that drops after a

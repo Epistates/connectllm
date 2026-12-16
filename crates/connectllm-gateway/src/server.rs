@@ -6,6 +6,7 @@ use crate::dialects::{
     anthropic_messages_value, envelope, gemini_generate_value, open_responses_value,
     openai_chat_value, render_response,
 };
+mod background;
 use crate::error::{ErrorDialect, ErrorShape, GatewayError};
 use crate::ledger::{AuditLedger, LedgerError, VerifyMode};
 use crate::metering::{
@@ -20,6 +21,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use background::{BackgroundRegistry, BackgroundSubmit};
 use bytes::Bytes;
 use connectllm_core::{
     CallContext, CancellationToken, ChatRequest, EmbeddingRequest, ModelPricing, RawHttpRequest,
@@ -100,6 +102,7 @@ pub struct GatewayState {
     /// the header as sent. See [`GatewayConfig::anthropic_beta_allowlist`](crate::GatewayConfig).
     pub anthropic_beta_allowlist: Vec<String>,
     pub(crate) budgets: BudgetBook,
+    pub(crate) background: BackgroundRegistry,
     pub(crate) endpoint_telemetry: HashMap<String, EndpointTelemetry>,
     /// Cancelled when in-flight work must stop for shutdown; every call's context is a child.
     pub(crate) shutdown: CancellationToken,
@@ -131,6 +134,7 @@ impl GatewayState {
             fallback_pricing: None,
             anthropic_beta_allowlist: Vec::new(),
             budgets: BudgetBook::default(),
+            background: BackgroundRegistry::default(),
             endpoint_telemetry: HashMap::new(),
             shutdown: CancellationToken::new(),
             body_budget: Arc::new(Semaphore::new(128 * 1024 * 1024)),
@@ -179,6 +183,11 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/v1/embeddings", post(post_embeddings))
         .route("/v1/rerank", post(post_rerank))
         .route("/v1/responses", post(post_open_responses))
+        .route("/v1/responses/{id}", get(background::get_response))
+        .route(
+            "/v1/responses/{id}/cancel",
+            post(background::cancel_response),
+        )
         .route(
             "/v1/responses/input_tokens",
             post(post_open_responses_input_tokens),
@@ -905,6 +914,10 @@ struct Route {
     trace: TraceContext,
     endpoint_hint: String,
     all_free: bool,
+    /// The route must not retain data: the key, a virtual route or the PII policy asked for ZDR.
+    require_zdr: bool,
+    /// Set for a background Responses submission.
+    background: Option<BackgroundSubmit>,
 }
 
 /// Applies the key's model and endpoint allowlists and the local/ZDR requirements, and builds
@@ -1024,6 +1037,8 @@ fn resolve_route(
         trace,
         endpoint_hint,
         all_free,
+        require_zdr: pii.force_zdr,
+        background: None,
     })
 }
 
@@ -1812,6 +1827,21 @@ async fn dispatch_chat(
     if let (None, Some(reason)) = (&passthrough_ep, parsed.native_only) {
         return Err(GatewayError::BadRequest(reason));
     }
+    if dialect == IngressDialect::OpenResponses
+        && raw.get("background") == Some(&Value::Bool(true))
+        && let Some(ep_id) = &passthrough_ep
+    {
+        // The provider keeps a background response's data while it runs, so it cannot serve a
+        // route that asks for zero retention or an endpoint declared zero-retention.
+        if route.require_zdr || state.client.endpoints().get(ep_id).is_some_and(|ep| ep.zdr) {
+            return Err(GatewayError::Forbidden(format!(
+                "`background` responses are kept by the provider while they run, so they cannot be sent to endpoint `{ep_id}` under a zero-data-retention requirement"
+            )));
+        }
+        route.background = Some(BackgroundSubmit {
+            owner: key.as_ref().map(|k| k.id.clone()),
+        });
+    }
     let multiple = ["/n", "/best_of", "/generationConfig/candidateCount"]
         .iter()
         .any(|p| raw.pointer(p).is_some_and(|v| v.as_u64() != Some(1)));
@@ -1980,6 +2010,8 @@ async fn passthrough_unary(
             &mut finish_reasons,
         );
     }
+    let billed_input = meter.input_estimate();
+    let endpoint = pt_ep.clone();
     meter
         .settle(Outcome {
             endpoint: pt_ep,
@@ -1992,6 +2024,24 @@ async fn passthrough_unary(
             ..Default::default()
         })
         .await?;
+    if let (Some(submit), true, Some(v)) = (&route.background, success, &value)
+        && let Some(id) = v.get("id").and_then(Value::as_str)
+    {
+        let stopped = v
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(background::is_stopped)
+            && v.get("usage").is_some_and(Value::is_object);
+        background::remember(
+            &state,
+            submit,
+            id,
+            &endpoint,
+            &route.effective_model,
+            billed_input,
+            stopped,
+        );
+    }
 
     let status = StatusCode::from_u16(raw_resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut resp = Response::new(Body::from(raw_resp.body));
@@ -2153,6 +2203,11 @@ async fn passthrough_stream(
         () = shutdown.cancelled() => None,
         chunk = upstream.next() => Some(chunk),
     };
+    let billed_input = meter.input_estimate();
+    let background = route
+        .background
+        .clone()
+        .map(|submit| (submit, route.effective_model.clone()));
     let mut stream_meter = StreamMeter::new(meter, pt_ep, raw_resp.status);
     // Only a successful stream is SSE; an error status relays the upstream's error body as is.
     let sse = (200..300).contains(&raw_resp.status);
@@ -2166,6 +2221,9 @@ async fn passthrough_stream(
         let mut failed = false;
         // The client has seen an event that ends the stream: the upstream's error or ours.
         let mut ended = false;
+        // A background submission, until the stream has shown the response id to remember it by.
+        let mut background = background.filter(|_| sse);
+        let mut remembered: Option<String> = None;
         loop {
             let next = match first.take() {
                 Some(chunk) => Ok(chunk),
@@ -2219,6 +2277,11 @@ async fn passthrough_stream(
                             }
                         }
                     }
+                    if let (Some((submit, model)), Some(id)) = (&background, &stream_meter.response_id) {
+                        background::remember(&state, submit, id, &stream_meter.endpoint, model, billed_input, false);
+                        remembered = Some(id.clone());
+                        background = None;
+                    }
                     if !reframe {
                         yield Ok::<Bytes, std::io::Error>(bytes);
                     } else if !relayed.is_empty() {
@@ -2247,6 +2310,12 @@ async fn passthrough_stream(
             yield Ok::<Bytes, std::io::Error>(joined(tail.render_error(&err)));
         }
         complete &= !failed;
+        if let Some(id) = remembered.as_deref()
+            && complete
+            && stream_meter.usage_final
+        {
+            background::mark_settled(&state, id);
+        }
         stream_meter.finish(complete).await;
     };
 

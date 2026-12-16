@@ -198,11 +198,24 @@ the shared format cannot carry is a 400 (`invalid_request_error`), never silentl
   are kept as opaque blocks and replayed only to an upstream of the same API.
 - Requests that name state stored on the upstream (Responses `item_reference` and
   `conversation`, Gemini `cachedContent`) are 400s unless they are passed through natively.
-- Responses `background: true` is a 400 on every path, pass-through included. The gateway
-  serves neither retrieving nor cancelling a response (`GET /v1/responses/{id}`,
-  `POST /v1/responses/{id}/cancel`), so a client could not reach a queued response, and the
-  queued reply carries no usage to bill. Applications that need background responses use the
-  engine's `Client::submit_background`.
+- Responses `background: true` is served only by native pass-through to an OpenAI Responses
+  endpoint (protocol `open_responses`). On any other route
+  (translated, a different upstream API, pass-through off, a model rewrite) it is a 400 that
+  says so, before anything is sent. Because the provider keeps a background response's data
+  while it runs, a route that requires zero data retention, or an endpoint declared `zdr`,
+  refuses it with a 403. The gateway remembers the key and endpoint of each background response
+  it submits (the last 10,000, in memory), and forwards these to that endpoint with the
+  upstream's own credentials: `GET /v1/responses/{id}` (retrieve; `stream=true` with
+  `starting_after=N` resumes the event stream; `include` and `include_obfuscation` pass), and
+  `POST /v1/responses/{id}/cancel`. Another key gets 404 for the id, and so does any id the
+  gateway did not submit since it started, so a restart ends access to responses still running
+  at the provider. Other query parameters are 400s. Billing: the queued reply has no usage, so
+  the submission is billed at the input estimate; the first retrieve, cancel or resumed stream
+  that shows the response stopped is billed once more for the provider's usage less that
+  estimate, with a second ledger entry. A response never fetched again is billed only at the
+  estimate. Completion windows (`background_options`) pass through, but the provider's
+  discount for `2h` and `8h` is not applied to the gateway's price. Retrievals count against
+  the concurrency limits, not a key's request or token rates.
 - Mapped request fields include `store`, `service_tier`, `parallel_tool_calls`,
   `safety_identifier` (or `user`), Chat `verbosity` and Responses `text.verbosity`,
   `prompt_cache_key` and `prompt_cache_options`; Anthropic `speed`, `inference_geo`,

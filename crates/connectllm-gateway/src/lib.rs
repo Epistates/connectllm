@@ -7,7 +7,8 @@
 //! - **Ingress dialects**: `/v1/responses` (OpenAI Responses), `/v1/chat/completions` (OpenAI
 //!   Chat), `/v1/messages` (Anthropic Messages), `/v1beta/models/{model}:{action}` (Gemini
 //!   `generateContent`, `streamGenerateContent`, `countTokens`, `embedContent`),
-//!   `/v1/messages/count_tokens`, `/v1/responses/input_tokens`, `/v1/embeddings`, `/v1/rerank`,
+//!   `/v1/messages/count_tokens`, `/v1/responses/input_tokens`, `/v1/responses/{id}` and
+//!   `/v1/responses/{id}/cancel` (background responses on a native upstream), `/v1/embeddings`, `/v1/rerank`,
 //!   `/v1/models`, plus `/v1/admin/ledger`, `/metrics`, `/healthz` and `/readyz`.
 //! - **Same-dialect pass-through** requires one eligible native raw target, an unchanged
 //!   model and enabled pass-through. The gateway filters headers and can request streaming

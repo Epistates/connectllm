@@ -154,9 +154,9 @@ pub(crate) fn open_responses_value(val: &Value) -> Result<ParsedIngressRequest, 
         }
     }
     if val.get("background").and_then(Value::as_bool) == Some(true) {
-        // Even passed through, the client could neither poll nor cancel the response here, and
-        // the queued reply carries no usage to bill.
-        return Err("`background` responses are not supported by this gateway: it does not serve retrieving or cancelling a response, so send the request without `background`".into());
+        // The provider runs the response after the call returns, and the gateway can only fetch,
+        // cancel or resume it on the endpoint that holds it.
+        native_only = Some("`background` responses run on the provider, so only native pass-through to an OpenAI Responses endpoint can serve them (and the follow-up `GET /v1/responses/{id}` and `POST /v1/responses/{id}/cancel`); send the request without `background`, or route it to such an endpoint".into());
     }
     if val.get("conversation").is_some_and(|c| !c.is_null()) {
         native_only = Some("`conversation` names state stored on the upstream, so only native pass-through to an OpenAI Responses endpoint can serve it; send the conversation items inline instead".into());

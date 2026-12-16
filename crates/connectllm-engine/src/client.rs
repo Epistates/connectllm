@@ -287,8 +287,8 @@ impl EndpointEntry {
     /// [`GeminiAdapter::with_stream_resume`] or [`GeminiAdapter::with_max_continuations`];
     /// [`ClientBuilder::with_gemini`] builds one with the defaults.
     #[cfg(feature = "gemini")]
-    pub fn gemini(id: impl Into<String>, adapter: Arc<GeminiAdapter>) -> Self {
-        let entry = Self::new(id.into(), WireProtocol::GeminiGenerate)
+    pub fn gemini(id: String, adapter: Arc<GeminiAdapter>) -> Self {
+        let entry = Self::new(id, WireProtocol::GeminiGenerate)
             .with_chat(adapter.clone())
             .with_transport_chat()
             .with_embeddings(adapter.clone())

@@ -258,6 +258,41 @@ impl Meter {
         Ok(meter)
     }
 
+    /// A meter for usage the provider reports after the call was billed at its estimate, such as
+    /// the end of a background response. It reserves nothing and checks no limits; it only
+    /// needs the ledger to take the entry, and adds the cost to the key's spend.
+    pub(crate) async fn begin_completion(
+        state: &Arc<GatewayState>,
+        key: Option<VirtualKeyConfig>,
+        req_id: String,
+        trace: TraceContext,
+        plan: MeterPlan,
+    ) -> Result<Self, GatewayError> {
+        state.ledger.writable()?;
+        if let Some(key) = &key
+            && key.max_budget_microdollars.is_some()
+            && !state.budgets.is_loaded(&key.id)
+        {
+            let spent = state.ledger.key_spent_microdollars(&key.id).await?;
+            state.budgets.load(&key.id, spent);
+        }
+        Ok(Self {
+            state: state.clone(),
+            key,
+            req_id,
+            started: Instant::now(),
+            trace,
+            plan,
+            reserved: 0,
+            rate_ticket: None,
+            settlement: None,
+            dispatched: false,
+            done: false,
+            stream_http_status: None,
+            _in_flight: None,
+        })
+    }
+
     pub(crate) fn req_id(&self) -> &str {
         &self.req_id
     }

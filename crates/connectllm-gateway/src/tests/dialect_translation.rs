@@ -489,9 +489,10 @@ fn requests_that_need_upstream_state_are_marked_native_only_or_refused() {
             .is_some()
     );
     let background = json!({"model":"m","input":"hi","background":true});
-    let Err(refused) = open_responses_value(&background) else {
-        panic!("background accepted");
-    };
+    let refused = open_responses_value(&background)
+        .unwrap()
+        .native_only
+        .expect("background needs a native pass-through");
     assert!(refused.contains("`background`"), "{refused}");
     let foreground = json!({"model":"m","input":"hi","background":false});
     assert!(
