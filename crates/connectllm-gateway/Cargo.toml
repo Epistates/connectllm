@@ -15,8 +15,8 @@ description = "Hardened single-binary multi-dialect LLM gateway and local develo
 all-features = true
 
 [dependencies]
-connectllm-core = { version = "=0.1.0", path = "../connectllm-core" }
-connectllm-engine = { version = "=0.1.0", path = "../connectllm-engine", default-features = false, features = [
+connectllm-core = { version = "=0.2.0", path = "../connectllm-core" }
+connectllm-engine = { version = "=0.2.0", path = "../connectllm-engine", default-features = false, features = [
     "anthropic",
     "batch",
     "bedrock",

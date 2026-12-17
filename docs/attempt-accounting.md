@@ -13,7 +13,7 @@ restart test with `cargo test -p connectllm --example attempt_ledger`.
 ## Compatibility
 
 The unreleased workspace uses Rust 1.89, edition 2024, and exact matching versions of
-`connectllm-core`, `connectllm-engine` and `connectllm` (0.1.0). The facade re-exports
+`connectllm-core`, `connectllm-engine` and `connectllm` (0.2.0). The facade re-exports
 records in `connectllm::core` and the channel in `connectllm::engine::accounting`.
 Accounting requires no additional feature. SQLite is an example dependency only.
 

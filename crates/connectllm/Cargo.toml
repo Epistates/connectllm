@@ -34,8 +34,8 @@ vcr = ["connectllm-engine/vcr"]
 tower = ["connectllm-engine/tower"]
 
 [dependencies]
-connectllm-core = { version = "=0.1.0", path = "../connectllm-core" }
-connectllm-engine = { version = "=0.1.0", path = "../connectllm-engine", default-features = false }
+connectllm-core = { version = "=0.2.0", path = "../connectllm-core" }
+connectllm-engine = { version = "=0.2.0", path = "../connectllm-engine", default-features = false }
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["bundled"] }

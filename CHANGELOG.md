@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 ### Added
 
 - Observed context windows, kept per endpoint and model. `Client::observe_context_window(endpoint,
@@ -523,4 +525,5 @@ MSRV 1.89, edition 2024.
   loopback and requires JSON POSTs. `/metrics` and `/v1/models` require a key when keys exist.
 - `unsafe` code is forbidden in every crate; OpenSSL and `native-tls` are banned.
 
+[0.2.0]: https://github.com/Epistates/connectllm/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Epistates/connectllm/releases/tag/v0.1.0

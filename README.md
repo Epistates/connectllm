@@ -95,7 +95,7 @@ covers setup for each.
 
 ```toml
 [dependencies]
-connectllm = "0.1"
+connectllm = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"  # for StreamExt when streaming
 ```
@@ -104,7 +104,7 @@ The default features are `openai`, `anthropic`, `gemini` and `local`. To build o
 
 ```toml
 [dependencies]
-connectllm = { version = "0.1", default-features = false, features = ["openai"] }
+connectllm = { version = "0.2", default-features = false, features = ["openai"] }
 ```
 
 ### Chat
