@@ -1194,12 +1194,14 @@ pub(crate) fn extract_request_id(headers: &HeaderMap) -> Option<String> {
 
 /// The longest wait a rate-limit reset time is reported as: a day, since daily limits reset
 /// hours away.
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "local"))]
 const MAX_RATE_LIMIT_RESET_MS: u64 = 86_400_000;
 
 /// Reads the rate-limit state a provider reports in its response headers: Anthropic's
 /// `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-{limit,remaining,reset}`
 /// and the `x-ratelimit-{limit,remaining,reset}-{requests,tokens}` headers of OpenAI and
 /// compatible endpoints. `None` when the response carried none.
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "local"))]
 pub(crate) fn extract_rate_limits(headers: &HeaderMap) -> Option<connectllm_core::RateLimits> {
     use connectllm_core::{RateLimitWindow, RateLimits};
     let get = |name: String| {
@@ -1237,6 +1239,7 @@ pub(crate) fn extract_rate_limits(headers: &HeaderMap) -> Option<connectllm_core
 /// Milliseconds from `now` until an RFC 3339 timestamp (`2026-12-17T20:00:00Z`, fractional
 /// seconds and `+hh:mm` offsets allowed); zero for a time already past. `None` when the text
 /// is not a timestamp. Clamped to [`MAX_RATE_LIMIT_RESET_MS`].
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "local"))]
 fn parse_rfc3339_wait(text: &str, now: std::time::SystemTime) -> Option<u64> {
     let (date, rest) = text.split_once(['T', 't', ' '])?;
     let mut ymd = date.splitn(3, '-');
@@ -1283,6 +1286,7 @@ fn parse_rfc3339_wait(text: &str, now: std::time::SystemTime) -> Option<u64> {
 
 /// Milliseconds in a compact duration such as `20ms`, `1s`, `6m0s` or `1h2m3.5s`, as OpenAI
 /// sends in `x-ratelimit-reset-*`. A bare number counts as seconds. `None` when it is neither.
+#[cfg(any(feature = "openai", feature = "anthropic", feature = "local"))]
 fn parse_compact_duration_ms(text: &str) -> Option<u64> {
     if text.is_empty() {
         return None;
@@ -1713,6 +1717,7 @@ mod tests {
         map
     }
 
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "local"))]
     #[test]
     fn anthropic_rate_limit_headers_become_windows() {
         let soon = std::time::SystemTime::now() + Duration::from_secs(30);
@@ -1755,6 +1760,7 @@ mod tests {
         assert!(limits.tokens.is_none() && limits.input_tokens.is_none());
     }
 
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "local"))]
     #[test]
     fn openai_rate_limit_headers_use_compact_durations() {
         let limits = extract_rate_limits(&headers(&[
@@ -1783,6 +1789,7 @@ mod tests {
         assert_eq!(parse_compact_duration_ms(""), None);
     }
 
+    #[cfg(any(feature = "openai", feature = "anthropic", feature = "local"))]
     #[test]
     fn no_rate_limit_headers_means_no_limits_and_bad_values_are_ignored() {
         assert!(extract_rate_limits(&headers(&[("content-type", "x")])).is_none());

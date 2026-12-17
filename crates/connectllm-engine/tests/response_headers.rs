@@ -1,6 +1,8 @@
 //! What the provider's response headers add to `ResponseMeta`, end to end through the
 //! adapters against a loopback server, and the checks that run before a request is sent.
 
+#![cfg(all(feature = "openai", feature = "anthropic"))]
+
 mod common;
 
 use common::{MockResp, spawn_mock_server};
