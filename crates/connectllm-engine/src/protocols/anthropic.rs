@@ -13,7 +13,9 @@ use crate::protocols::{
 };
 use crate::schema::{SchemaPlan, preflight_response_format};
 use crate::time::parse_rfc3339_epoch_secs;
-use crate::transport::{HttpTransport, RawHttpEndpoint, extract_request_id, forward_raw_transport};
+use crate::transport::{
+    HttpTransport, RawHttpEndpoint, extract_rate_limits, extract_request_id, forward_raw_transport,
+};
 use connectllm_core::{
     AuthSigner, BoxFuture, BoxStream, BuiltinTool, CacheControl, CacheTtl, CallContext,
     CapabilityLevel, ChatModel, ChatRequest, ChatResponse, Citation, ClearAt, ContentBlock,
@@ -807,6 +809,7 @@ impl AnthropicAdapter {
                 tools.push(encoded);
             }
         }
+        reject_duplicate_tool_names(&tools)?;
 
         let mut mcp_servers: Vec<Value> = Vec::with_capacity(req.mcp_servers.len());
         for server in &req.mcp_servers {
@@ -1597,6 +1600,39 @@ pub(crate) fn parse_usage(u: &Value) -> Usage {
     usage
 }
 
+/// Fails a request whose tools share a name, before the provider does with a bare "Tool names
+/// must be unique". The usual cause is a function tool named like a provider-run one (a
+/// function `web_search` next to `BuiltinTool::WebSearch`), which says what to change.
+fn reject_duplicate_tool_names(tools: &[Value]) -> Result<(), LlmError> {
+    let mut seen: HashMap<&str, bool> = HashMap::new();
+    for tool in tools {
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let provider_run = tool
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind != "custom");
+        match seen.insert(name, provider_run) {
+            None => {}
+            Some(earlier_provider_run) if earlier_provider_run || provider_run => {
+                return Err(LlmError::invalid_request(format!(
+                    "the request has a function tool and a provider-run tool both named \
+                     `{name}`; Anthropic requires unique tool names. Rename the function, or \
+                     leave the function out and let the provider-run tool answer"
+                )));
+            }
+            Some(_) => {
+                return Err(LlmError::invalid_request(format!(
+                    "two function tools are both named `{name}`; Anthropic requires unique \
+                     tool names"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) struct AnthropicStreamDecoder {
     meta: StreamMeta,
     /// The `usage` object from `message_start`, overlaid with each `message_delta` usage
@@ -1625,6 +1661,11 @@ pub(crate) struct AnthropicStreamDecoder {
 }
 
 impl AnthropicStreamDecoder {
+    pub(crate) fn with_rate_limits(mut self, limits: Option<connectllm_core::RateLimits>) -> Self {
+        self.meta.rate_limits = limits;
+        self
+    }
+
     pub(crate) fn new(
         endpoint_id: String,
         model: String,
@@ -2087,6 +2128,7 @@ impl ChatModel for AnthropicAdapter {
                 )
                 .await?;
             let req_id = extract_request_id(&headers);
+            let rate_limits = extract_rate_limits(&headers);
             self.parse_response(
                 &resp_bytes,
                 req_id,
@@ -2094,6 +2136,10 @@ impl ChatModel for AnthropicAdapter {
                 emulated_tool_name.as_deref(),
                 warnings,
             )
+            .map(|mut resp| {
+                resp.meta.rate_limits = rate_limits;
+                resp
+            })
             .map_err(|err| {
                 super::chat_decode_failure(
                     err,
@@ -2136,7 +2182,8 @@ impl ChatModel for AnthropicAdapter {
                 req_id,
                 warnings,
             )
-            .with_emulated_tool(emulated);
+            .with_emulated_tool(emulated)
+            .with_rate_limits(extract_rate_limits(&headers));
             let stream = async_stream::stream! {
                 while let Some(chunk_res) = byte_stream.next().await {
                     match chunk_res {

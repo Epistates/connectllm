@@ -1192,6 +1192,135 @@ pub(crate) fn extract_request_id(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+/// The longest wait a rate-limit reset time is reported as: a day, since daily limits reset
+/// hours away.
+const MAX_RATE_LIMIT_RESET_MS: u64 = 86_400_000;
+
+/// Reads the rate-limit state a provider reports in its response headers: Anthropic's
+/// `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-{limit,remaining,reset}`
+/// and the `x-ratelimit-{limit,remaining,reset}-{requests,tokens}` headers of OpenAI and
+/// compatible endpoints. `None` when the response carried none.
+pub(crate) fn extract_rate_limits(headers: &HeaderMap) -> Option<connectllm_core::RateLimits> {
+    use connectllm_core::{RateLimitWindow, RateLimits};
+    let get = |name: String| {
+        headers
+            .get(name.as_str())
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+    };
+    let count = |name: String| get(name).and_then(|v| v.parse::<u64>().ok());
+    let now = std::time::SystemTime::now();
+    let anthropic = |bucket: &str| {
+        let mut window = RateLimitWindow::default();
+        window.limit = count(format!("anthropic-ratelimit-{bucket}-limit"));
+        window.remaining = count(format!("anthropic-ratelimit-{bucket}-remaining"));
+        window.resets_in_ms = get(format!("anthropic-ratelimit-{bucket}-reset"))
+            .and_then(|v| parse_rfc3339_wait(v, now));
+        (!window.is_empty()).then_some(window)
+    };
+    let openai = |bucket: &str| {
+        let mut window = RateLimitWindow::default();
+        window.limit = count(format!("x-ratelimit-limit-{bucket}"));
+        window.remaining = count(format!("x-ratelimit-remaining-{bucket}"));
+        window.resets_in_ms =
+            get(format!("x-ratelimit-reset-{bucket}")).and_then(parse_compact_duration_ms);
+        (!window.is_empty()).then_some(window)
+    };
+    let mut limits = RateLimits::default();
+    limits.requests = anthropic("requests").or_else(|| openai("requests"));
+    limits.tokens = anthropic("tokens").or_else(|| openai("tokens"));
+    limits.input_tokens = anthropic("input-tokens");
+    limits.output_tokens = anthropic("output-tokens");
+    (!limits.is_empty()).then_some(limits)
+}
+
+/// Milliseconds from `now` until an RFC 3339 timestamp (`2026-12-17T20:00:00Z`, fractional
+/// seconds and `+hh:mm` offsets allowed); zero for a time already past. `None` when the text
+/// is not a timestamp. Clamped to [`MAX_RATE_LIMIT_RESET_MS`].
+fn parse_rfc3339_wait(text: &str, now: std::time::SystemTime) -> Option<u64> {
+    let (date, rest) = text.split_once(['T', 't', ' '])?;
+    let mut ymd = date.splitn(3, '-');
+    let year: i64 = ymd.next()?.parse().ok()?;
+    let month: i64 = ymd.next()?.parse().ok()?;
+    let day: i64 = ymd.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let split = rest.find(['Z', 'z', '+', '-'])?;
+    let (clock, zone) = rest.split_at(split);
+    let mut hms = clock.splitn(3, ':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let seconds: f64 = hms.next()?.parse().ok()?;
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0.0..61.0).contains(&seconds) {
+        return None;
+    }
+    let offset_secs: i64 = match zone {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = if zone.starts_with('-') { -1 } else { 1 };
+            let (h, m) = zone[1..].split_once(':')?;
+            sign * (h.parse::<i64>().ok()? * 3600 + m.parse::<i64>().ok()? * 60)
+        }
+    };
+    // Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let target_ms =
+        (((days * 24 + hour) * 60 + minute) * 60 - offset_secs) as f64 * 1000.0 + seconds * 1000.0;
+    let now_ms = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64()
+        * 1000.0;
+    let wait = (target_ms - now_ms).max(0.0);
+    Some((wait as u64).min(MAX_RATE_LIMIT_RESET_MS))
+}
+
+/// Milliseconds in a compact duration such as `20ms`, `1s`, `6m0s` or `1h2m3.5s`, as OpenAI
+/// sends in `x-ratelimit-reset-*`. A bare number counts as seconds. `None` when it is neither.
+fn parse_compact_duration_ms(text: &str) -> Option<u64> {
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = text.parse::<f64>() {
+        if secs.is_nan() || secs < 0.0 {
+            return None;
+        }
+        return Some(((secs * 1000.0) as u64).min(MAX_RATE_LIMIT_RESET_MS));
+    }
+    let mut total_ms = 0.0_f64;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let value: f64 = rest[..digits].parse().ok()?;
+        rest = &rest[digits..];
+        let (factor, used) = if rest.starts_with("ms") {
+            (1.0, 2)
+        } else if rest.starts_with('h') {
+            (3_600_000.0, 1)
+        } else if rest.starts_with('m') {
+            (60_000.0, 1)
+        } else if rest.starts_with('s') {
+            (1_000.0, 1)
+        } else {
+            return None;
+        };
+        total_ms += value * factor;
+        rest = &rest[used..];
+    }
+    if !total_ms.is_finite() || total_ms < 0.0 {
+        return None;
+    }
+    Some((total_ms as u64).min(MAX_RATE_LIMIT_RESET_MS))
+}
+
 /// Upper bound applied to any upstream retry hint. Larger values are clamped to it; the retry
 /// layer then refuses to wait that long when it exceeds its own `max_backoff`.
 pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(3_600);
@@ -1582,6 +1711,106 @@ mod tests {
             map.insert(*k, HeaderValue::from_str(v).unwrap());
         }
         map
+    }
+
+    #[test]
+    fn anthropic_rate_limit_headers_become_windows() {
+        let soon = std::time::SystemTime::now() + Duration::from_secs(30);
+        let secs = soon
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        // Format `secs` as RFC 3339 UTC by hand so the test needs no date crate.
+        let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        let stamp = format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+            rem / 3_600,
+            rem % 3_600 / 60,
+            rem % 60
+        );
+        let limits = extract_rate_limits(&headers(&[
+            ("anthropic-ratelimit-requests-limit", "50"),
+            ("anthropic-ratelimit-requests-remaining", "49"),
+            ("anthropic-ratelimit-requests-reset", &stamp),
+            ("anthropic-ratelimit-output-tokens-limit", "8000"),
+            ("anthropic-ratelimit-output-tokens-remaining", "7000"),
+        ]))
+        .expect("limits");
+        let requests = limits.requests.expect("requests");
+        assert_eq!((requests.limit, requests.remaining), (Some(50), Some(49)));
+        let wait = requests.resets_in_ms.expect("reset");
+        assert!((20_000..=31_000).contains(&wait), "{wait}");
+        let output = limits.output_tokens.expect("output tokens");
+        assert_eq!((output.limit, output.remaining), (Some(8_000), Some(7_000)));
+        assert_eq!(output.resets_in_ms, None);
+        assert!(limits.tokens.is_none() && limits.input_tokens.is_none());
+    }
+
+    #[test]
+    fn openai_rate_limit_headers_use_compact_durations() {
+        let limits = extract_rate_limits(&headers(&[
+            ("x-ratelimit-limit-requests", "60"),
+            ("x-ratelimit-remaining-requests", "59"),
+            ("x-ratelimit-reset-requests", "1s"),
+            ("x-ratelimit-limit-tokens", "150000"),
+            ("x-ratelimit-remaining-tokens", "149984"),
+            ("x-ratelimit-reset-tokens", "6m0s"),
+        ]))
+        .expect("limits");
+        assert_eq!(limits.requests.unwrap().resets_in_ms, Some(1_000));
+        let tokens = limits.tokens.unwrap();
+        assert_eq!(tokens.remaining, Some(149_984));
+        assert_eq!(tokens.resets_in_ms, Some(360_000));
+        assert_eq!(parse_compact_duration_ms("20ms"), Some(20));
+        assert_eq!(parse_compact_duration_ms("1h2m3.5s"), Some(3_723_500));
+        assert_eq!(
+            parse_compact_duration_ms("999h"),
+            Some(MAX_RATE_LIMIT_RESET_MS)
+        );
+        assert_eq!(parse_compact_duration_ms("-1"), None);
+        assert_eq!(parse_compact_duration_ms("2"), Some(2_000));
+        assert_eq!(parse_compact_duration_ms("soon"), None);
+        assert_eq!(parse_compact_duration_ms("5x"), None);
+        assert_eq!(parse_compact_duration_ms(""), None);
+    }
+
+    #[test]
+    fn no_rate_limit_headers_means_no_limits_and_bad_values_are_ignored() {
+        assert!(extract_rate_limits(&headers(&[("content-type", "x")])).is_none());
+        assert!(
+            extract_rate_limits(&headers(&[("anthropic-ratelimit-requests-limit", "lots")]))
+                .is_none()
+        );
+        let now = std::time::SystemTime::now();
+        for bad in [
+            "",
+            "tomorrow",
+            "2026-13-01T00:00:00Z",
+            "2026-12-17",
+            "2026-12-17T25:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_wait(bad, now), None, "{bad}");
+        }
+        // A time already past is no wait; one far out is clamped to a day.
+        assert_eq!(parse_rfc3339_wait("2001-01-01T00:00:00Z", now), Some(0));
+        assert_eq!(
+            parse_rfc3339_wait("2999-01-01T00:00:00+00:00", now),
+            Some(MAX_RATE_LIMIT_RESET_MS)
+        );
+        // An offset is honoured: 02:00+02:00 is midnight UTC.
+        assert_eq!(
+            parse_rfc3339_wait("2999-01-01T02:00:00+02:00", now),
+            parse_rfc3339_wait("2999-01-01T00:00:00Z", now)
+        );
     }
 
     #[test]

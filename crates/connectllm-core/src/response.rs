@@ -989,6 +989,12 @@ pub struct ResponseMeta {
     /// stream it is set on the final [`StreamEvent::MessageEnd`](crate::StreamEvent::MessageEnd).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_transformations: Vec<InputTransformation>,
+    /// The rate-limit state the provider reported in this response's headers, when it sent
+    /// any (Anthropic, OpenAI and compatible endpoints). Use it to slow down before the
+    /// provider answers `429`. On a stream it is set on the final
+    /// [`StreamEvent::MessageEnd`](crate::StreamEvent::MessageEnd).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limits: Option<crate::RateLimits>,
 }
 
 /// One change the provider made to the input of a request, or an input it let through

@@ -251,6 +251,8 @@ fn llm_error_code(err: &LlmError) -> &'static str {
     match err {
         LlmError::AuthExpired { .. } => "upstream_auth_failed",
         LlmError::RateLimited { .. } => "upstream_rate_limited",
+        // The engine's own budget guard refused the call; the provider was never asked.
+        err @ LlmError::QuotaExceeded { .. } if err.is_budget_refusal() => "budget_exceeded",
         LlmError::QuotaExceeded { .. } => "upstream_quota_exceeded",
         LlmError::ContentFiltered { .. } => "content_filter",
         LlmError::InvalidRequest { .. } => "upstream_invalid_request",

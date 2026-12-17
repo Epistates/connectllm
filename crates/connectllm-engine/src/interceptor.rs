@@ -893,25 +893,21 @@ impl BudgetGuardInterceptor {
         if let Some(call_cap) = ctx.budget_cap_microdollars
             && amount > call_cap
         {
-            return Err(LlmError::QuotaExceeded {
-                message: format!(
-                    "this call is estimated at {amount} microdollars, over its cap of \
+            return Err(LlmError::budget_exceeded(format!(
+                "this call is estimated at {amount} microdollars, over its cap of \
                          {call_cap}"
-                ),
-                provenance: Default::default(),
-            });
+            )));
         }
         match self.global_cap_microdollars {
             Some(cap) => {
                 update_if(&self.ledger.committed, |committed| {
                     committed.checked_add(amount).filter(|next| *next <= cap)
                 })
-                .map_err(|committed| LlmError::QuotaExceeded {
-                    message: format!(
+                .map_err(|committed| {
+                    LlmError::budget_exceeded(format!(
                         "global budget exhausted ({committed} committed + up to {amount} for \
                              this call > {cap} microdollars)"
-                    ),
-                    provenance: Default::default(),
+                    ))
                 })?;
             }
             None => saturating_update(&self.ledger.committed, |c| c.saturating_add(amount)),
@@ -1219,6 +1215,25 @@ mod tests {
         quote = quote.for_request(&req);
         let err = guard.reserve(&ctx, &quote).err().unwrap();
         assert!(matches!(err, LlmError::QuotaExceeded { .. }), "{err:?}");
+        // The refusal is ConnectLLM's own, not the provider's account running dry.
+        assert!(err.is_budget_refusal(), "{err:?}");
+    }
+
+    #[test]
+    fn a_global_cap_refusal_is_a_budget_refusal_and_a_provider_quota_error_is_not() {
+        let guard = BudgetGuardInterceptor::new(Some(10));
+        let quote = BudgetQuote::new(CallPrice::Priced(pricing()), 1_000, 1_000);
+        let err = guard
+            .reserve(&CallContext::pinned("ep", "m"), &quote)
+            .err()
+            .unwrap();
+        assert!(err.is_budget_refusal(), "{err:?}");
+        let provider = LlmError::QuotaExceeded {
+            message: "billing".into(),
+            provenance: Box::new(connectllm_core::ErrorProvenance::for_endpoint("anthropic")),
+        };
+        assert!(!provider.is_budget_refusal());
+        assert!(!LlmError::Cancelled.is_budget_refusal());
     }
 
     #[test]

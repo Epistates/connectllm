@@ -11,6 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rate-limit state from response headers: `ResponseMeta::rate_limits` (a `RateLimits` with
+  `requests`, `tokens`, `input_tokens` and `output_tokens` windows, each a `RateLimitWindow` of
+  `limit`, `remaining` and `resets_in_ms`) is set from Anthropic's `anthropic-ratelimit-*`
+  headers and the `x-ratelimit-*` headers of OpenAI and compatible endpoints, on a chat
+  response and on a stream's final `MessageEnd`. `RateLimits::tightest` names the bucket
+  closest to its limit and `RateLimitWindow::used_fraction` says how full it is. Providers
+  that send no such headers leave it `None`.
+- `LlmError::is_budget_refusal` and `LlmError::budget_exceeded` tell a call that ConnectLLM's own
+  budget cap refused (a per-call cap, the global cap, or an accounting sink saying no) from a
+  provider's quota or billing error, which is also `QuotaExceeded`. `ErrorProvenance` gains
+  `budget_refusal` for it. The gateway reports such a refusal as `budget_exceeded` instead of
+  `upstream_quota_exceeded`, since the provider was never asked.
+- An Anthropic request whose tools share a name is refused before it is sent, with a message
+  naming the clash. The usual cause is a function tool named `web_search` or `web_fetch` next
+  to the provider-run tool of that name, which Anthropic otherwise rejects with only "Tool
+  names must be unique".
 - Observed context windows, kept per endpoint and model. `Client::observe_context_window(endpoint,
   model, window)` records the window a provider reported for a model on an endpoint, only ever
   lowering it. `observed_context_window(endpoint, model)`, `observed_context_windows` (as

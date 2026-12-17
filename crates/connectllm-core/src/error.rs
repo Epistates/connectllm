@@ -36,6 +36,11 @@ pub struct ErrorProvenance {
     /// delay in [`LlmError::disposition`] for [`LlmError::Transient`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// True when ConnectLLM itself refused the call before sending it, because a budget cap
+    /// (per call, or the client's global one) would be exceeded. The provider never saw the
+    /// call, so its account is not out of quota. See [`LlmError::is_budget_refusal`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub budget_refusal: bool,
 }
 
 impl ErrorProvenance {
@@ -344,6 +349,28 @@ impl LlmError {
             | Self::UnsupportedCapability { .. } => ErrorDisposition::HaltPipeline,
             Self::Cancelled => ErrorDisposition::Cancelled,
         }
+    }
+
+    /// A [`QuotaExceeded`](Self::QuotaExceeded) error for a call that a ConnectLLM budget cap
+    /// refused before it was sent. [`is_budget_refusal`](Self::is_budget_refusal) is true for
+    /// it.
+    pub fn budget_exceeded(message: impl Into<String>) -> Self {
+        Self::QuotaExceeded {
+            message: message.into(),
+            provenance: Box::new(ErrorProvenance {
+                budget_refusal: true,
+                ..ErrorProvenance::default()
+            }),
+        }
+    }
+
+    /// True when ConnectLLM refused the call locally because a budget cap would be exceeded
+    /// (a per-call cap, the client's global cap, or an accounting sink that rejected the
+    /// attempt). False for a provider's own quota or billing error, which is a
+    /// [`QuotaExceeded`](Self::QuotaExceeded) too: tell the two apart before telling someone
+    /// to check their provider account.
+    pub fn is_budget_refusal(&self) -> bool {
+        matches!(self, Self::QuotaExceeded { provenance, .. } if provenance.budget_refusal)
     }
 
     /// Where the error came from, for variants that carry an [`ErrorProvenance`].

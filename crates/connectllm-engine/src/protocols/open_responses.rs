@@ -6,7 +6,9 @@ use crate::protocols::openai_chat::{
 use crate::protocols::sse::{SseFrame, SseParser};
 use crate::protocols::{StreamMeta, json_body, parse_logprob_entry, unknown_input};
 use crate::schema::{SchemaPlan, preflight_response_format};
-use crate::transport::{HttpTransport, RawHttpEndpoint, extract_request_id, forward_raw_transport};
+use crate::transport::{
+    HttpTransport, RawHttpEndpoint, extract_rate_limits, extract_request_id, forward_raw_transport,
+};
 use connectllm_core::{
     AuthSigner, BackgroundEvent, BackgroundModel, BackgroundResponse, BackgroundState,
     BackgroundStream, BoxFuture, BoxStream, BuiltinTool, CacheControl, CallContext,
@@ -1309,6 +1311,11 @@ pub(crate) struct OpenResponsesStreamDecoder {
 }
 
 impl OpenResponsesStreamDecoder {
+    pub(crate) fn with_rate_limits(mut self, limits: Option<connectllm_core::RateLimits>) -> Self {
+        self.meta.rate_limits = limits;
+        self
+    }
+
     pub(crate) fn new(
         endpoint_id: String,
         model: String,
@@ -1799,12 +1806,17 @@ impl ChatModel for OpenResponsesAdapter {
                 )
                 .await?;
             let req_id = extract_request_id(&headers);
+            let rate_limits = extract_rate_limits(&headers);
             self.parse_response(
                 &resp_bytes,
                 req_id,
                 started.elapsed().as_millis() as u64,
                 warnings,
             )
+            .map(|mut resp| {
+                resp.meta.rate_limits = rate_limits;
+                resp
+            })
             .map_err(|err| {
                 super::chat_decode_failure(
                     err,
@@ -1846,7 +1858,8 @@ impl ChatModel for OpenResponsesAdapter {
                 req.model.clone(),
                 req_id,
                 warnings,
-            );
+            )
+            .with_rate_limits(extract_rate_limits(&headers));
             let stream = async_stream::stream! {
                 while let Some(chunk_res) = byte_stream.next().await {
                     match chunk_res {

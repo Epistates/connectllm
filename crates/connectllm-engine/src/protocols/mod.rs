@@ -623,6 +623,8 @@ pub(crate) struct StreamMeta {
     started: Instant,
     ttft_ms: Option<u64>,
     warnings: Vec<String>,
+    /// Rate-limit headers of the response, for the final `MessageEnd`.
+    pub rate_limits: Option<connectllm_core::RateLimits>,
     emitted_start: bool,
     finished: bool,
 }
@@ -652,6 +654,7 @@ impl StreamMeta {
             started: Instant::now(),
             ttft_ms: None,
             warnings,
+            rate_limits: None,
             emitted_start: false,
             finished: false,
         }
@@ -715,6 +718,7 @@ impl StreamMeta {
                 meta.total_latency_ms = self.elapsed_ms();
                 meta.attempt_count = 1;
                 meta.warnings = std::mem::take(&mut self.warnings);
+                meta.rate_limits = self.rate_limits.take();
                 meta
             },
         }));

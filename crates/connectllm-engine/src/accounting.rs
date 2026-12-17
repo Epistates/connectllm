@@ -363,10 +363,7 @@ impl Attempt {
             other => {
                 attempt.receipt.outcome = Outcome::Rejected;
                 return Err(if matches!(other, Ok(Ok(false))) {
-                    LlmError::QuotaExceeded {
-                        message: "attempt rejected by accounting sink".into(),
-                        provenance: Default::default(),
-                    }
+                    LlmError::budget_exceeded("attempt rejected by accounting sink")
                 } else {
                     unavailable()
                 });
