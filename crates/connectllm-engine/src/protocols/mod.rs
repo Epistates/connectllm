@@ -76,6 +76,8 @@ pub use gemini_interactions::GeminiInteractionsAdapter;
 pub use in_process::{InProcessBackend, InProcessModelAdapter};
 #[cfg(feature = "local")]
 pub use local::{LlamaCppLifecycle, LmStudioLifecycle, OllamaLifecycle, VllmLifecycle};
+#[cfg(feature = "local")]
+pub(crate) use local::{ReasoningPick, pick_lmstudio_reasoning};
 #[cfg(feature = "openai")]
 pub use open_responses::{OpenResponsesAdapter, compaction_token, reasoning_token};
 #[cfg(any(feature = "openai", feature = "local"))]

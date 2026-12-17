@@ -4590,10 +4590,11 @@ impl ClientBuilder {
             transport,
             signer,
         ));
-        let chat = Arc::new(LmStudioRoutingChat {
-            native: lifecycle.clone(),
-            openai_compat: compat.clone(),
-        });
+        let chat = Arc::new(LmStudioRoutingChat::new(
+            id.clone(),
+            lifecycle.clone(),
+            compat.clone(),
+        ));
         Ok(self.register_endpoint(
             EndpointEntry::local_runtime(id, WireProtocol::LmStudioNative, local, lifecycle)
                 .with_chat(chat)
@@ -5140,17 +5141,143 @@ impl ChatModel for OllamaChat {
     }
 }
 
+/// How long the reasoning settings LM Studio lists for a model are kept before they are asked
+/// for again, and how long an unanswered ask is not repeated.
+#[cfg(feature = "local")]
+const LMSTUDIO_LEVELS_TTL: Duration = Duration::from_secs(300);
+#[cfg(feature = "local")]
+const LMSTUDIO_LEVELS_RETRY: Duration = Duration::from_secs(30);
+
+/// The reasoning settings a model lists, and when the entry stops being used.
+#[cfg(feature = "local")]
+type ListedLevels = (Instant, Arc<Vec<String>>);
+
 #[cfg(feature = "local")]
 struct LmStudioRoutingChat {
+    endpoint_id: String,
     native: Arc<LmStudioLifecycle>,
     openai_compat: Arc<OpenAiChatAdapter>,
+    levels: Mutex<HashMap<String, ListedLevels>>,
 }
 
 #[cfg(feature = "local")]
 impl LmStudioRoutingChat {
+    fn new(
+        endpoint_id: String,
+        native: Arc<LmStudioLifecycle>,
+        openai_compat: Arc<OpenAiChatAdapter>,
+    ) -> Self {
+        Self {
+            endpoint_id,
+            native,
+            openai_compat,
+            levels: Mutex::default(),
+        }
+    }
+
     fn needs_openai_compat(req: &ChatRequest) -> bool {
         !req.tools.is_empty()
             || matches!(req.response_format, Some(ResponseFormat::JsonSchema { .. }))
+    }
+
+    /// The reasoning settings LM Studio lists for `model`, from `/api/v1/models`. Empty when it
+    /// does not list any or cannot be asked; a failed ask is not repeated for a short while, and
+    /// never fails the chat.
+    async fn reasoning_levels(&self, ctx: &CallContext, model: &str) -> Arc<Vec<String>> {
+        let cached = {
+            let map = self.levels.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(model)
+                .filter(|(until, _)| *until > Instant::now())
+                .map(|(_, levels)| Arc::clone(levels))
+        };
+        if let Some(levels) = cached {
+            return levels;
+        }
+        let listed = ModelLifecycle::list_models(&*self.native, ctx).await;
+        let (ttl, levels) = match &listed {
+            Ok(models) => (
+                LMSTUDIO_LEVELS_TTL,
+                models
+                    .iter()
+                    .find(|m| m.id == model)
+                    .map(|m| m.reasoning_levels.clone())
+                    .unwrap_or_default(),
+            ),
+            Err(_) => (LMSTUDIO_LEVELS_RETRY, Vec::new()),
+        };
+        let levels = Arc::new(levels);
+        self.levels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                model.to_string(),
+                (Instant::now() + ttl, Arc::clone(&levels)),
+            );
+        levels
+    }
+
+    /// Sends the reasoning setting the model lists that is nearest to the effort asked for.
+    /// LM Studio models list their own settings (one has no `medium`, another only `on` and
+    /// `off`); a setting outside the list makes LM Studio fall back to `on` and log a warning.
+    /// Returns the warnings to report. A raw `reasoning` or `reasoning_effort` in
+    /// `extra_params` is left alone.
+    async fn fit_reasoning(
+        &self,
+        ctx: &CallContext,
+        req: &mut ChatRequest,
+    ) -> Result<Vec<String>, LlmError> {
+        let Some(effort) = req.reasoning.as_ref().and_then(|r| r.effort) else {
+            return Ok(Vec::new());
+        };
+        if req.extra_params.contains_key("reasoning")
+            || req.extra_params.contains_key("reasoning_effort")
+        {
+            return Ok(Vec::new());
+        }
+        let levels = self.reasoning_levels(ctx, &req.model).await;
+        let listed = || levels.join(", ");
+        match crate::protocols::pick_lmstudio_reasoning(effort, &levels) {
+            crate::protocols::ReasoningPick::Unchanged => Ok(Vec::new()),
+            crate::protocols::ReasoningPick::Send { level, exact } => {
+                let mut warnings = Vec::new();
+                if !exact {
+                    if matches!(ctx.degradation, connectllm_core::DegradationPolicy::Strict) {
+                        return Err(LlmError::unsupported(
+                            format!("reasoning effort `{}`", effort.as_str()),
+                            self.endpoint_id.clone(),
+                            req.model.clone(),
+                        ));
+                    }
+                    warnings.push(format!(
+                        "LM Studio model `{}` has no `{}` reasoning setting (it lists {}); sent `{level}`",
+                        req.model,
+                        effort.as_str(),
+                        listed(),
+                    ));
+                }
+                // The native chat reads `reasoning`; the OpenAI-compatible chat reads
+                // `reasoning_effort`. Either replaces what the adapter would have built.
+                let key = if Self::needs_openai_compat(req) {
+                    "reasoning_effort"
+                } else {
+                    "reasoning"
+                };
+                req.extra_params
+                    .insert(key.into(), serde_json::Value::String(level.into()));
+                Ok(warnings)
+            }
+            crate::protocols::ReasoningPick::ModelDefault => {
+                if let Some(reasoning) = req.reasoning.as_mut() {
+                    reasoning.effort = None;
+                }
+                Ok(vec![format!(
+                    "LM Studio model `{}` lists only {}, so reasoning effort `{}` was not sent and the model's own setting applies",
+                    req.model,
+                    listed(),
+                    effort.as_str(),
+                )])
+            }
+        }
     }
 }
 
@@ -5165,24 +5292,42 @@ impl ChatModel for LmStudioRoutingChat {
     fn chat<'a>(
         &'a self,
         ctx: &'a CallContext,
-        req: ChatRequest,
+        mut req: ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, LlmError>> {
-        if Self::needs_openai_compat(&req) {
-            self.openai_compat.chat(ctx, req)
-        } else {
-            self.native.chat(ctx, req)
-        }
+        Box::pin(async move {
+            let warnings = self.fit_reasoning(ctx, &mut req).await?;
+            let mut resp = if Self::needs_openai_compat(&req) {
+                self.openai_compat.chat(ctx, req).await?
+            } else {
+                self.native.chat(ctx, req).await?
+            };
+            resp.meta.warnings.splice(0..0, warnings);
+            Ok(resp)
+        })
     }
 
     fn chat_stream<'a>(
         &'a self,
         ctx: &'a CallContext,
-        req: ChatRequest,
+        mut req: ChatRequest,
     ) -> BoxFuture<'a, Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError>> {
-        if Self::needs_openai_compat(&req) {
-            self.openai_compat.chat_stream(ctx, req)
-        } else {
-            self.native.chat_stream(ctx, req)
-        }
+        Box::pin(async move {
+            let warnings = self.fit_reasoning(ctx, &mut req).await?;
+            let stream = if Self::needs_openai_compat(&req) {
+                self.openai_compat.chat_stream(ctx, req).await?
+            } else {
+                self.native.chat_stream(ctx, req).await?
+            };
+            if warnings.is_empty() {
+                return Ok(stream);
+            }
+            let stream = stream.map(move |mut item| {
+                if let Ok(StreamEvent::MessageEnd { meta, .. }) = &mut item {
+                    meta.warnings.splice(0..0, warnings.iter().cloned());
+                }
+                item
+            });
+            Ok(Box::pin(stream) as BoxStream<'static, Result<StreamEvent, LlmError>>)
+        })
     }
 }

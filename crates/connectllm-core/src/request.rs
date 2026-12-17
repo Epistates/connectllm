@@ -1679,6 +1679,14 @@ pub struct LocalModelInstance {
     pub vram_used_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_depth: Option<u32>,
+    /// The reasoning settings the runtime accepts for this model, in the runtime's own words
+    /// (LM Studio: some of `off`, `on`, `low`, `medium`, `high`, `xhigh`). Empty when the
+    /// runtime does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<String>,
+    /// The reasoning setting the runtime uses when a request names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_default: Option<String>,
 }
 
 impl LocalModelInstance {
@@ -1723,6 +1731,24 @@ impl LocalModelInstance {
     #[must_use]
     pub fn with_queue_depth(mut self, queue_depth: u32) -> Self {
         self.queue_depth = Some(queue_depth);
+        self
+    }
+
+    /// Sets [`reasoning_levels`](Self::reasoning_levels).
+    #[must_use]
+    pub fn with_reasoning_levels<I, S>(mut self, levels: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.reasoning_levels = levels.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets [`reasoning_default`](Self::reasoning_default).
+    #[must_use]
+    pub fn with_reasoning_default(mut self, level: impl Into<String>) -> Self {
+        self.reasoning_default = Some(level.into());
         self
     }
 }

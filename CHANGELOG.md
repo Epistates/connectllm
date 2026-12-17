@@ -27,6 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming the clash. The usual cause is a function tool named `web_search` or `web_fetch` next
   to the provider-run tool of that name, which Anthropic otherwise rejects with only "Tool
   names must be unique".
+- LM Studio reasoning settings: `LocalModelInstance` gains `reasoning_levels` and
+  `reasoning_default`, read from the `capabilities.reasoning` that LM Studio's model list gives
+  (some of `off`, `on`, `low`, `medium`, `high`, `xhigh`). A chat with a reasoning effort now
+  sends the nearest setting the model lists, on both the native and the OpenAI-compatible
+  endpoint, and reports it in `meta.warnings`, so a model with no `medium` no longer makes LM
+  Studio fall back to `on` and log a warning. `Minimal` and `Max` are the lowest and highest
+  setting the model has, `xhigh` is reachable on the native endpoint, a model that lists only
+  `on` and `off` is sent no effort, and a `Strict` call is refused instead of changed. A raw
+  `reasoning` or `reasoning_effort` in `extra_params` is left alone. The list is asked for once
+  per model every five minutes.
 - Observed context windows, kept per endpoint and model. `Client::observe_context_window(endpoint,
   model, window)` records the window a provider reported for a model on an endpoint, only ever
   lowering it. `observed_context_window(endpoint, model)`, `observed_context_windows` (as

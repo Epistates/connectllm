@@ -313,6 +313,73 @@ impl OllamaLifecycle {
 
 forward_raw_transport!(OllamaLifecycle);
 
+/// What to send for a reasoning effort, given the settings an LM Studio model lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReasoningPick {
+    /// The list says nothing that changes what the adapter would send.
+    Unchanged,
+    /// Send this setting. `exact` is false when the model has no setting for the effort asked
+    /// for and this is the nearest one.
+    Send { level: &'static str, exact: bool },
+    /// The model lists only `on` and `off`: send no effort, so its own default applies.
+    ModelDefault,
+}
+
+/// Chooses the setting for `effort` from the ones `levels` lists (`off`, `on`, `low`, `medium`,
+/// `high`, `xhigh`). `Minimal` is the lowest setting the model has and `Max` the highest. For
+/// an effort the model lacks, the nearest setting is used, and the higher one when two are
+/// equally near. A model that lists only `on` and `off` gets no effort.
+pub(crate) fn pick_lmstudio_reasoning(effort: ReasoningEffort, levels: &[String]) -> ReasoningPick {
+    const LADDER: [&str; 4] = ["low", "medium", "high", "xhigh"];
+    if levels.is_empty() {
+        return ReasoningPick::Unchanged;
+    }
+    let has = |name: &str| levels.iter().any(|l| l == name);
+    let target = match effort {
+        ReasoningEffort::None => {
+            return if has("off") {
+                ReasoningPick::Send {
+                    level: "off",
+                    exact: true,
+                }
+            } else {
+                ReasoningPick::Unchanged
+            };
+        }
+        ReasoningEffort::Minimal | ReasoningEffort::Low => 0,
+        ReasoningEffort::Medium => 1,
+        ReasoningEffort::High => 2,
+        ReasoningEffort::XHigh | ReasoningEffort::Max => 3,
+        // A newer effort level is left to the adapter.
+        _ => return ReasoningPick::Unchanged,
+    };
+    let present: Vec<usize> = (0..LADDER.len()).filter(|i| has(LADDER[*i])).collect();
+    let (Some(&lowest), Some(&highest)) = (present.first(), present.last()) else {
+        return if has("on") {
+            ReasoningPick::ModelDefault
+        } else {
+            ReasoningPick::Unchanged
+        };
+    };
+    let (rank, exact) = match effort {
+        ReasoningEffort::Minimal => (lowest, true),
+        ReasoningEffort::Max => (highest, true),
+        _ if present.contains(&target) => (target, true),
+        // The distance picks the nearest; a tie goes to the higher setting.
+        _ => (
+            *present
+                .iter()
+                .min_by_key(|r| (r.abs_diff(target), usize::MAX - **r))
+                .unwrap_or(&target),
+            false,
+        ),
+    };
+    ReasoningPick::Send {
+        level: LADDER[rank],
+        exact,
+    }
+}
+
 /// LM Studio native adapter (`/api/v1/models`, `/api/v1/models/load`, `/api/v1/models/unload`,
 /// `/api/v1/models/download`, `/api/v1/models/download/status/:job_id`, and `/api/v1/chat`).
 #[derive(Clone)]
@@ -378,12 +445,31 @@ impl LmStudioLifecycle {
                 .and_then(|c| c.get("context_length"))
                 .and_then(Value::as_u64);
 
+            let reasoning = m.get("capabilities").and_then(|c| c.get("reasoning"));
+            let reasoning_levels: Vec<String> = reasoning
+                .and_then(|r| r.get("allowed_options"))
+                .and_then(Value::as_array)
+                .map(|options| {
+                    options
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let reasoning_default = reasoning
+                .and_then(|r| r.get("default"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+
             out.push({
                 let mut instance = LocalModelInstance::default();
                 instance.id = id;
                 instance.loaded = loaded;
                 instance.quantization = quant;
                 instance.active_context_window = active_ctx;
+                instance.reasoning_levels = reasoning_levels;
+                instance.reasoning_default = reasoning_default;
                 instance
             });
         }
@@ -2272,3 +2358,88 @@ impl_local_model_discovery!(
     LlamaCppLifecycle,
     VllmLifecycle,
 );
+
+#[cfg(test)]
+mod reasoning_pick_tests {
+    use super::*;
+
+    fn levels(of: &[&str]) -> Vec<String> {
+        of.iter().map(|l| (*l).to_string()).collect()
+    }
+
+    fn pick(effort: ReasoningEffort, of: &[&str]) -> ReasoningPick {
+        pick_lmstudio_reasoning(effort, &levels(of))
+    }
+
+    fn send(level: &'static str, exact: bool) -> ReasoningPick {
+        ReasoningPick::Send { level, exact }
+    }
+
+    #[test]
+    fn a_missing_setting_gets_the_nearest_one_and_ties_go_up() {
+        // The list LM Studio gave for qwen/qwen4-35b-a3b.
+        let qwen = ["off", "low", "high", "xhigh", "on"];
+        assert_eq!(pick(ReasoningEffort::Medium, &qwen), send("high", false));
+        assert_eq!(pick(ReasoningEffort::Low, &qwen), send("low", true));
+        assert_eq!(pick(ReasoningEffort::High, &qwen), send("high", true));
+        assert_eq!(pick(ReasoningEffort::XHigh, &qwen), send("xhigh", true));
+        assert_eq!(pick(ReasoningEffort::Max, &qwen), send("xhigh", true));
+        assert_eq!(pick(ReasoningEffort::Minimal, &qwen), send("low", true));
+        assert_eq!(pick(ReasoningEffort::None, &qwen), send("off", true));
+    }
+
+    #[test]
+    fn the_highest_setting_stands_in_for_one_above_it() {
+        let lmh = ["low", "medium", "high"];
+        assert_eq!(pick(ReasoningEffort::XHigh, &lmh), send("high", false));
+        assert_eq!(pick(ReasoningEffort::Max, &lmh), send("high", true));
+        assert_eq!(pick(ReasoningEffort::Minimal, &lmh), send("low", true));
+    }
+
+    #[test]
+    fn a_model_with_only_on_and_off_gets_no_effort() {
+        for effort in [
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Max,
+        ] {
+            assert_eq!(pick(effort, &["off", "on"]), ReasoningPick::ModelDefault);
+        }
+        assert_eq!(
+            pick(ReasoningEffort::None, &["off", "on"]),
+            send("off", true)
+        );
+    }
+
+    #[test]
+    fn nothing_listed_or_nothing_usable_changes_nothing() {
+        assert_eq!(pick(ReasoningEffort::Medium, &[]), ReasoningPick::Unchanged);
+        assert_eq!(
+            pick(ReasoningEffort::Medium, &["on"]),
+            ReasoningPick::ModelDefault
+        );
+        // A model that always reasons has no `off`: the adapter's own choice stands.
+        assert_eq!(
+            pick(ReasoningEffort::None, &["low", "high"]),
+            ReasoningPick::Unchanged
+        );
+    }
+
+    #[test]
+    fn the_models_reply_lists_its_reasoning_settings() {
+        let body = serde_json::json!({"models": [
+            {"key": "qwen/qwen4-35b-a3b", "loaded_instances": [],
+             "capabilities": {"reasoning": {"allowed_options": ["off", "low", "high", "xhigh", "on"], "default": "high"}}},
+            {"key": "plain", "capabilities": {"vision": false}}
+        ]});
+        let models = LmStudioLifecycle::parse_models_response(body.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            models[0].reasoning_levels,
+            levels(&["off", "low", "high", "xhigh", "on"])
+        );
+        assert_eq!(models[0].reasoning_default.as_deref(), Some("high"));
+        assert!(models[1].reasoning_levels.is_empty());
+        assert_eq!(models[1].reasoning_default, None);
+    }
+}
