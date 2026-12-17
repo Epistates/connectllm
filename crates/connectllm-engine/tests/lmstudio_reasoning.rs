@@ -134,6 +134,36 @@ async fn a_missing_setting_is_replaced_by_the_nearest_one_the_model_lists() {
 }
 
 #[tokio::test]
+async fn no_reasoning_is_spelled_the_way_each_endpoint_takes_it() {
+    let (client, captured) = server();
+    let ctx = lenient("qwen/qwen4-35b-a3b");
+
+    // The OpenAI-compatible endpoint rejects `off` and takes `none`.
+    let resp = client
+        .chat(
+            &ctx,
+            request("qwen/qwen4-35b-a3b", ReasoningEffort::None, true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        body_of(&captured, "/v1/chat/completions")["reasoning_effort"],
+        "none"
+    );
+    assert!(resp.meta.warnings.is_empty(), "{:?}", resp.meta.warnings);
+
+    // The native endpoint takes `off`, as the model lists it.
+    client
+        .chat(
+            &ctx,
+            request("qwen/qwen4-35b-a3b", ReasoningEffort::None, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(body_of(&captured, "/api/v1/chat")["reasoning"], "off");
+}
+
+#[tokio::test]
 async fn a_model_with_only_on_and_off_gets_no_effort() {
     let (client, captured) = server();
     let resp = client

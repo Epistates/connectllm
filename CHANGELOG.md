@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A chat to an LM Studio model with reasoning effort `None` sent `off` on the OpenAI-compatible
+  endpoint, which rejects it (HTTP 400, "Invalid 'reasoning_effort' value: 'off'"). That endpoint
+  now gets `none`; the native endpoint still gets `off`.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

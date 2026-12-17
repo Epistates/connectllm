@@ -5257,10 +5257,16 @@ impl LmStudioRoutingChat {
                 }
                 // The native chat reads `reasoning`; the OpenAI-compatible chat reads
                 // `reasoning_effort`. Either replaces what the adapter would have built.
-                let key = if Self::needs_openai_compat(req) {
-                    "reasoning_effort"
+                // The two endpoints do not spell "no reasoning" alike: the native one takes
+                // `off`, as the model lists it, and the OpenAI-compatible one rejects that and
+                // takes `none`.
+                let (key, level) = if Self::needs_openai_compat(req) {
+                    (
+                        "reasoning_effort",
+                        if level == "off" { "none" } else { level },
+                    )
                 } else {
-                    "reasoning"
+                    ("reasoning", level)
                 };
                 req.extra_params
                     .insert(key.into(), serde_json::Value::String(level.into()));
