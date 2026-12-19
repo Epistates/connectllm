@@ -789,6 +789,29 @@ impl ObservedWindows {
     }
 }
 
+/// One SDK route considered before dispatch. No prompt or credential material is included.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ChatRoutePreview {
+    /// Configured endpoint identifier.
+    pub endpoint: String,
+    /// Actual model sent to the adapter.
+    pub model: String,
+    /// Wire protocol used by the candidate.
+    pub protocol: WireProtocol,
+    /// Where this attempt's price came from.
+    pub price_source: connectllm_core::PriceSource,
+    /// Conservative single-attempt quote, absent for unknown rates.
+    pub reservation_microdollars: Option<u64>,
+    /// Whether this endpoint runs locally.
+    pub local: bool,
+    /// Whether the operator declared zero retention.
+    pub zdr: bool,
+    /// Recent route history, if any.
+    pub metrics: Option<crate::ewma::RouteMetrics>,
+}
+
+#[derive(Clone)]
 struct EndpointRouter {
     endpoints: Arc<BTreeMap<String, EndpointEntry>>,
     pii_policy: PiiPolicy,
@@ -796,10 +819,10 @@ struct EndpointRouter {
     catalog: Arc<Catalog>,
     windows: Arc<ObservedWindows>,
     ewma: Arc<EwmaTracker>,
-    discovery: DiscoveryCache,
+    discovery: Arc<DiscoveryCache>,
     fallback_price: Option<connectllm_core::ModelPricing>,
     /// `(endpoint, model)` pairs that answered with a Retry-After hint, and when it expires.
-    cooldowns: std::sync::Mutex<HashMap<(String, String), Instant>>,
+    cooldowns: Arc<std::sync::Mutex<HashMap<(String, String), Instant>>>,
 }
 
 struct ChatCandidates {
@@ -1080,6 +1103,7 @@ impl EndpointRouter {
         &self,
         ctx: &CallContext,
         req: &ChatRequest,
+        preview: bool,
     ) -> Result<Vec<(String, String)>, LlmError> {
         let ChatCandidates {
             targets: mut raw_candidates,
@@ -1116,7 +1140,8 @@ impl EndpointRouter {
             ));
         }
 
-        self.rank(ctx, req, eff_strategy, raw_candidates).await
+        self.rank(ctx, req, eff_strategy, raw_candidates, preview)
+            .await
     }
 
     async fn rank(
@@ -1125,11 +1150,11 @@ impl EndpointRouter {
         req: &ChatRequest,
         strategy: SmartStrategy,
         mut candidates: Vec<(String, String)>,
+        preview: bool,
     ) -> Result<Vec<(String, String)>, LlmError> {
         match strategy {
             SmartStrategy::LocalFirst => {
-                let mut scored = Vec::with_capacity(candidates.len());
-                for (ep_id, model) in candidates {
+                let checks = candidates.into_iter().map(|(ep_id, model)| async move {
                     let ep = &self.endpoints[&ep_id];
                     let rank: u8 = if !ep.local {
                         1
@@ -1138,19 +1163,42 @@ impl EndpointRouter {
                     } else {
                         2
                     };
-                    scored.push((rank, ep_id, model));
-                }
+                    (rank, ep_id, model)
+                });
+                let mut scored = futures_util::stream::iter(checks.collect::<Vec<_>>())
+                    .buffered(8)
+                    .collect::<Vec<_>>()
+                    .await;
                 scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
                 Ok(scored.into_iter().map(|(_, e, m)| (e, m)).collect())
             }
-            SmartStrategy::Fastest => {
+            SmartStrategy::Fastest | SmartStrategy::FirstToken | SmartStrategy::Completion => {
                 let mut scored = Vec::with_capacity(candidates.len());
                 for (ep_id, model) in candidates {
-                    let score = self.ewma.latency_score(&ep_id, &model).await;
+                    let score = if strategy == SmartStrategy::Fastest {
+                        self.ewma.latency_score(&ep_id, &model).await
+                    } else {
+                        self.ewma
+                            .metrics(&ep_id, &model)
+                            .await
+                            .map_or(f64::INFINITY, |m| {
+                                // Recorded TPS already includes startup time.
+                                let duration = if strategy == SmartStrategy::FirstToken {
+                                    m.ewma_ttft_ms
+                                } else {
+                                    m.ewma_ttft_ms.max(
+                                        1000.0 * f64::from(req.max_output_tokens.unwrap_or(512))
+                                            / m.ewma_tps.max(1.0),
+                                    )
+                                };
+                                duration + m.ewma_error_rate * 10_000.0
+                            })
+                    };
                     scored.push((score, ep_id, model));
                 }
                 scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
                 if scored.len() > 1
+                    && !preview
                     && self.ewma.probe_due()
                     && let Some(i) = scored.iter().position(|(score, _, _)| !score.is_finite())
                 {
@@ -1159,13 +1207,34 @@ impl EndpointRouter {
                 }
                 Ok(scored.into_iter().map(|(_, e, m)| (e, m)).collect())
             }
-            SmartStrategy::Cheapest => {
+            SmartStrategy::Cheapest | SmartStrategy::EstimatedCost => {
+                let estimate =
+                    (strategy == SmartStrategy::EstimatedCost).then(|| estimate_chat_tokens(req));
                 // Ties on price go to the faster route (EWMA), then to the endpoint id.
                 let mut scored = Vec::with_capacity(candidates.len());
                 for (ep_id, model) in candidates {
                     let ep = &self.endpoints[&ep_id];
                     let cost = if !ep.billable() {
                         0
+                    } else if let Some(input) = estimate {
+                        let mut usage = Usage::default();
+                        usage.input_tokens = input;
+                        usage.output_tokens = u64::from(req.max_output_tokens.unwrap_or(512));
+                        usage.speed.clone_from(&req.speed);
+                        usage.service_tier.clone_from(&req.service_tier);
+                        usage.inference_geo =
+                            req.inference_geo.clone().or_else(|| ep.billing_geo.clone());
+                        if req.cache_affinity_key.is_some()
+                            && let Some(metrics) = self.ewma.metrics(&ep_id, &model).await
+                        {
+                            usage.cached_input_tokens = Some(
+                                (metrics.ewma_cache_hit_rate.clamp(0., 1.) * input as f64) as u64,
+                            );
+                        }
+                        self.catalog
+                            .billable_price(&model)
+                            .or(self.fallback_price.as_ref())
+                            .map_or(u64::MAX, |p| usage.estimate_cost_microdollars(p))
                     } else {
                         self.catalog
                             .billable_price(&model)
@@ -1187,11 +1256,12 @@ impl EndpointRouter {
             SmartStrategy::CacheSticky => {
                 candidates.sort_by(|a, b| a.0.cmp(&b.0));
                 if let Some(key) = &req.cache_affinity_key {
-                    let digest = sha256(key.as_bytes());
-                    let idx = (u64::from_be_bytes(digest[..8].try_into().unwrap_or([0; 8]))
-                        as usize)
-                        % candidates.len();
-                    candidates.rotate_left(idx);
+                    // Rendezvous hashing preserves relative order when a target joins or leaves.
+                    candidates.sort_by_cached_key(|(ep, model)| {
+                        std::cmp::Reverse(sha256(
+                            format!("{}:{key}{}:{ep}{model}", key.len(), ep.len()).as_bytes(),
+                        ))
+                    });
                 }
                 Ok(candidates)
             }
@@ -1226,7 +1296,8 @@ impl EndpointRouter {
     }
 
     /// A local endpoint is ready when its runtime lists an instance of exactly this model that
-    /// is loaded (if required), under the queue-depth threshold, and has room for the prompt.
+    /// is loaded (if required), under the queue-depth threshold, and has room for the prompt
+    /// and any requested output allowance.
     /// Listings come from a short-lived cache, so routing and retries do not call the runtime
     /// on every request.
     async fn local_endpoint_ready(
@@ -1242,7 +1313,8 @@ impl EndpointRouter {
         let Some(instances) = self.discovery.instances(ctx, ep).await else {
             return false;
         };
-        let est_tokens = estimate_chat_tokens(req);
+        let est_tokens =
+            estimate_chat_tokens(req).saturating_add(u64::from(req.max_output_tokens.unwrap_or(0)));
         instances
             .iter()
             .filter(|inst| self.same_model(&inst.id, model))
@@ -1305,7 +1377,9 @@ impl EndpointRouter {
             self.cooldowns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert((ep_id.to_string(), model.to_string()), until);
+                .entry((ep_id.to_string(), model.to_string()))
+                .and_modify(|at| *at = (*at).max(until))
+                .or_insert(until);
         }
         if is_model_unavailable(err) || err.disposition() == ErrorDisposition::FailoverAllowed {
             self.discovery.invalidate(ep_id);
@@ -1342,7 +1416,9 @@ fn fill_cost_from_catalog(
     {
         // Each iteration (a compaction pass, a fallback model's attempt) at its model's rates.
         usage.cost_microdollars =
-            Some(usage.estimate_cost_by_model(pricing, |m| catalog.billable_price(m).cloned()));
+            Some(usage.estimate_cost_by_model(pricing, |m| {
+                catalog.billable_price(m).or(fallback).cloned()
+            }));
     }
 }
 
@@ -1648,7 +1724,16 @@ fn chat_quote(
             }
         }
     }
-    quote.price = price;
+    quote.price = if !matches!(price, CallPrice::Free)
+        && router.fallback_price.is_none()
+        && req
+            .fallback_models()
+            .any(|m| catalog.billable_price(m).is_none())
+    {
+        CallPrice::Unknown
+    } else {
+        price
+    };
     quote.inference_geo = geo.or(quote.inference_geo);
     Ok(quote)
 }
@@ -1793,6 +1878,15 @@ impl EndpointRouter {
         if quote.inference_geo.is_none() {
             quote.inference_geo.clone_from(&entry.billing_geo);
         }
+        if !matches!(source, PriceSource::Free)
+            && self.fallback_price.is_none()
+            && req
+                .fallback_models()
+                .any(|m| self.catalog.billable_price(m).is_none())
+        {
+            quote.price = CallPrice::Unknown;
+            return (PriceSource::Unknown, quote);
+        }
         let quote = if matches!(source, PriceSource::Free) {
             quote
         } else {
@@ -1811,12 +1905,13 @@ impl EndpointRouter {
             self.attempt_quote(entry, req)
         })
         .await?;
+        Ok(attempt.map(|attempt| attempt.with_model_prices(self.model_prices())))
+    }
+
+    fn model_prices(&self) -> crate::accounting::ModelPrices {
         let catalog = self.catalog.clone();
-        Ok(attempt.map(|attempt| {
-            attempt.with_model_prices(Arc::new(move |model: &str| {
-                catalog.billable_price(model).cloned()
-            }))
-        }))
+        let fallback = self.fallback_price.clone();
+        Arc::new(move |model| catalog.billable_price(model).or(fallback.as_ref()).cloned())
     }
 }
 
@@ -1831,7 +1926,7 @@ impl ChatModel for EndpointRouter {
         req: ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, LlmError>> {
         Box::pin(async move {
-            let mut targets = self.skip_cooling(self.resolve_targets(ctx, &req).await?)?;
+            let mut targets = self.skip_cooling(self.resolve_targets(ctx, &req, false).await?)?;
             if !ctx.allow_retries {
                 targets.truncate(1);
             }
@@ -1911,7 +2006,7 @@ impl ChatModel for EndpointRouter {
         req: ChatRequest,
     ) -> BoxFuture<'a, Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError>> {
         Box::pin(async move {
-            let mut targets = self.skip_cooling(self.resolve_targets(ctx, &req).await?)?;
+            let mut targets = self.skip_cooling(self.resolve_targets(ctx, &req, false).await?)?;
             if !ctx.allow_retries {
                 targets.truncate(1);
             }
@@ -1978,7 +2073,7 @@ impl ChatModel for EndpointRouter {
                     }
                 }
                 let attempt = attempt.and_then(Attempt::watch);
-                let ewma = self.ewma.clone();
+                let router = self.clone();
                 let catalog = self.catalog.clone();
                 let fallback = self.fallback_price.clone();
                 let ep_id_owned = ep_id.clone();
@@ -2019,7 +2114,7 @@ impl ChatModel for EndpointRouter {
                                     &meta.resolved_model,
                                     &model_owned,
                                 );
-                                ewma.record_success(
+                                router.ewma.record_success(
                                     &ep_id_owned,
                                     &model_owned,
                                     meta.ttft_ms,
@@ -2032,7 +2127,7 @@ impl ChatModel for EndpointRouter {
                                 yield Ok(StreamEvent::MessageEnd { finish_reason, usage, meta });
                             }
                             Err(err) => {
-                                ewma.record_failure(&ep_id_owned, &model_owned, &err).await;
+                                router.note_failure(&ep_id_owned, &model_owned, &err).await;
                                 yield Err(err);
                             }
                             other => yield other,
@@ -2649,6 +2744,55 @@ impl Client {
             self.learn_window(&model, err);
         }
         result
+    }
+
+    /// Describe the eligible targets, in order, with their current prices and health.
+    /// Uses the same discovery and placement policy as [`Self::preview_chat_targets`].
+    /// Quotes do not imply admission and cannot predict adapter-specific degradation.
+    pub async fn explain_chat(
+        &self,
+        ctx: &CallContext,
+        req: &ChatRequest,
+    ) -> Result<Vec<ChatRoutePreview>, LlmError> {
+        let targets = self.preview_chat_targets(ctx, req).await?;
+        let mut routed = req.clone();
+        let mut report = Vec::with_capacity(targets.len());
+        for (endpoint, model) in targets {
+            let ep = &self.router.endpoints[&endpoint];
+            routed.model.clone_from(&model);
+            let (price_source, quote) = self.router.attempt_quote(ep, &routed);
+            let reservation_microdollars = match &quote.price {
+                CallPrice::Free => Some(0),
+                CallPrice::Unknown => None,
+                CallPrice::Priced(price) => Some(quote.upper_amount(price)),
+            };
+            report.push(ChatRoutePreview {
+                metrics: self.router.ewma.metrics(&endpoint, &model).await,
+                endpoint,
+                model,
+                protocol: ep.protocol,
+                price_source,
+                reservation_microdollars,
+                local: ep.local,
+                zdr: ep.zdr,
+            });
+        }
+        Ok(report)
+    }
+
+    /// Preview eligible SDK chat targets in dispatch order, after discovery and cooldowns.
+    /// Excludes occasional exploration of unmeasured routes. May refresh inventory. Does not invoke interceptors, reserve funds or send a prompt.
+    pub async fn preview_chat_targets(
+        &self,
+        ctx: &CallContext,
+        req: &ChatRequest,
+    ) -> Result<Vec<(String, String)>, LlmError> {
+        guarded(ctx, "route preview", async {
+            reject_background(req)?;
+            let targets = self.router.resolve_targets(ctx, req, true).await?;
+            self.router.skip_cooling(targets)
+        })
+        .await
     }
 
     /// Runs a streaming chat call, routed like [`chat`](Self::chat).
@@ -3369,12 +3513,8 @@ impl Client {
                         || self.router.attempt_quote(entry, req),
                     )
                     .await?;
-                    let catalog = self.catalog.clone();
-                    let attempt = attempt.map(|attempt| {
-                        attempt.with_model_prices(Arc::new(move |model: &str| {
-                            catalog.billable_price(model).cloned()
-                        }))
-                    });
+                    let attempt = attempt
+                        .map(|attempt| attempt.with_model_prices(self.router.model_prices()));
                     let _permit = match &self.guard.concurrency {
                         Some(limit) => Some(limit.acquire(ctx).await?),
                         None => None,
@@ -4966,7 +5106,7 @@ impl ClientBuilder {
             catalog: catalog.clone(),
             windows: windows.clone(),
             ewma: ewma.clone(),
-            discovery: DiscoveryCache::new(self.discovery_ttl),
+            discovery: Arc::new(DiscoveryCache::new(self.discovery_ttl)),
             fallback_price: self.budget.as_ref().and_then(|b| b.fallback()),
             cooldowns: Default::default(),
         });

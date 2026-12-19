@@ -1713,6 +1713,7 @@ impl ChatModel for GeminiInteractionsAdapter {
             let body_bytes = json_body(&body, "Gemini Interactions stream request")?;
             let model = normalize_gemini_model(&req.model).to_string();
             let url = HttpTransport::join_endpoint_url(&self.base_url, "/interactions")?;
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, mut byte_stream) = self
                 .transport
                 .send_stream(
@@ -1733,6 +1734,7 @@ impl ChatModel for GeminiInteractionsAdapter {
                 req_id,
                 warnings,
             );
+            decoder.meta.started = dispatch_started;
             let adapter = self.clone();
             let ctx = ctx.clone();
             let stream = async_stream::stream! {
@@ -1998,6 +2000,7 @@ impl BackgroundModel for GeminiInteractionsAdapter {
             let body_bytes = json_body(&body, "Gemini background interaction stream")?;
             let model = normalize_gemini_model(&req.model).to_string();
             let url = HttpTransport::join_endpoint_url(&self.base_url, "/interactions")?;
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, mut byte_stream) = self
                 .transport
                 .send_stream(
@@ -2017,6 +2020,7 @@ impl BackgroundModel for GeminiInteractionsAdapter {
                 extract_request_id(&headers),
                 warnings,
             );
+            decoder.meta.started = dispatch_started;
             // Read until `interaction.created` names the interaction, so the caller can poll,
             // cancel or re-read it whatever happens to this connection.
             let mut first = Vec::new();
@@ -2093,6 +2097,7 @@ impl BackgroundModel for GeminiInteractionsAdapter {
                 None => "stream=true".into(),
             };
             let url = self.interaction_url(id, "", &query)?;
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, byte_stream) = self
                 .transport
                 .send_stream(
@@ -2112,6 +2117,7 @@ impl BackgroundModel for GeminiInteractionsAdapter {
                 extract_request_id(&headers),
                 Vec::new(),
             );
+            decoder.meta.started = dispatch_started;
             decoder.meta.provider_response_id = Some(id.to_string());
             let first = if starting_after.is_some() {
                 decoder.start()

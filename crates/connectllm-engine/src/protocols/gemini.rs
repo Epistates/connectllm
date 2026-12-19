@@ -2549,6 +2549,7 @@ impl ChatModel for GeminiAdapter {
             );
             let url = HttpTransport::join_endpoint_url(&self.base_url, &path)?;
             let extra_headers = self.request_headers(&req);
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, mut byte_stream) = self
                 .transport
                 .send_stream(
@@ -2566,6 +2567,7 @@ impl ChatModel for GeminiAdapter {
             let mut decoder =
                 GeminiStreamDecoder::new(self.endpoint_id.clone(), model.clone(), req_id, warnings)
                     .with_checkpoints(self.resume_streams);
+            decoder.meta.started = dispatch_started;
             let adapter = self.clone();
             let ctx = ctx.clone();
             let stream = async_stream::stream! {

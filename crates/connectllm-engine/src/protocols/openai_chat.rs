@@ -1716,6 +1716,7 @@ impl ChatModel for OpenAiChatAdapter {
             let (body, warnings) = self.build_request_body(ctx, &req, true)?;
             let body_bytes = json_body(&body, "OpenAI Chat stream request")?;
             let url = self.endpoint_url("/chat/completions")?;
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, mut byte_stream) = self
                 .transport
                 .send_stream(
@@ -1737,6 +1738,7 @@ impl ChatModel for OpenAiChatAdapter {
                 warnings,
             )
             .with_rate_limits(extract_rate_limits(&headers));
+            decoder.meta.started = dispatch_started;
             let stream = async_stream::stream! {
                 while let Some(chunk_res) = byte_stream.next().await {
                     match chunk_res {

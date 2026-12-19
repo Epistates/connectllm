@@ -1555,6 +1555,7 @@ impl ChatModel for BedrockConverseAdapter {
                 "accept".to_string(),
                 "application/vnd.amazon.eventstream".to_string(),
             )];
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, mut byte_stream) = self
                 .transport
                 .send_stream(
@@ -1576,6 +1577,7 @@ impl ChatModel for BedrockConverseAdapter {
                 warnings,
             )
             .with_emulated_tool(emulated_tool_name);
+            decoder.meta.started = dispatch_started;
             let stream = async_stream::stream! {
                 while let Some(chunk_res) = byte_stream.next().await {
                     match chunk_res {

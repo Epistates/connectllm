@@ -482,10 +482,13 @@ pub struct VirtualRoute {
 
 /// Reads a routing name from a request's model, or returns `None` for an ordinary model id.
 ///
-/// - `route:fastest`, `route:cheapest`, `route:local-first` and `route:cache-sticky` pick
+/// - `route:fastest`, `route:cheapest`, `route:estimated-cost`, `route:local-first` and `route:cache-sticky` pick
 ///   that strategy; `route:zdr` is local-first restricted to ZDR or local endpoints.
 /// - `<model>:nitro` (fastest), `<model>:floor` (cheapest), `<model>:local` (local endpoints
 ///   only) and `<model>:zdr` (ZDR or local endpoints only) apply to `<model>`.
+///
+/// - `:ttft`, `:completion`, `:estimate` and `:sticky` select first-token time, completion
+///   time, estimated request cost and cache affinity on a concrete model.
 ///
 /// Only the last `:` is split on, so `qwen3:8b:local` routes `qwen3:8b`, while a model id
 /// such as `qwen3:8b` with no known suffix is not a route.
@@ -494,6 +497,14 @@ pub fn parse_virtual_route(raw_model: &str) -> Option<VirtualRoute> {
         "route:fastest" => {
             return Some(VirtualRoute {
                 strategy: SmartStrategy::Fastest,
+                require_zdr: false,
+                require_local: false,
+                base_model: None,
+            });
+        }
+        "route:estimated-cost" => {
+            return Some(VirtualRoute {
+                strategy: SmartStrategy::EstimatedCost,
                 require_zdr: false,
                 require_local: false,
                 base_model: None,
@@ -542,6 +553,26 @@ pub fn parse_virtual_route(raw_model: &str) -> Option<VirtualRoute> {
             "nitro" => {
                 return Some(VirtualRoute {
                     strategy: SmartStrategy::Fastest,
+                    require_zdr: false,
+                    require_local: false,
+                    base_model: Some(base.to_string()),
+                });
+            }
+            "ttft" | "completion" | "sticky" => {
+                return Some(VirtualRoute {
+                    strategy: match suffix {
+                        "ttft" => SmartStrategy::FirstToken,
+                        "completion" => SmartStrategy::Completion,
+                        _ => SmartStrategy::CacheSticky,
+                    },
+                    require_zdr: false,
+                    require_local: false,
+                    base_model: Some(base.to_string()),
+                });
+            }
+            "estimate" => {
+                return Some(VirtualRoute {
+                    strategy: SmartStrategy::EstimatedCost,
                     require_zdr: false,
                     require_local: false,
                     base_model: Some(base.to_string()),

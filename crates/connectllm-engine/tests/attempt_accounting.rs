@@ -557,6 +557,36 @@ mod refusal_fallbacks {
     }
 
     #[tokio::test]
+    async fn unlisted_iteration_uses_the_operator_rate_on_response_and_receipt() {
+        const ALTERNATE: &str = "claude-private-deployment";
+        let server = MockHttpServer::start(|_, _| {
+            let mut reply = served_by_opus();
+            reply["model"] = json!(ALTERNATE);
+            reply["content"][0]["to"]["model"] = json!(ALTERNATE);
+            reply["usage"]["iterations"][1]["model"] = json!(ALTERNATE);
+            MockResp::json(200, reply)
+        });
+        let (sink, ledger) = sink();
+        let guard = BudgetGuardInterceptor::new(None)
+            .with_fallback_price(connectllm_core::ModelPricing::new(10_000_000, 50_000_000));
+        let client = client(&server.base_url, sink, guard);
+        let request =
+            ask(false).with_refusal_fallbacks(RefusalFallbacks::Models(vec![FallbackModel::new(
+                ALTERNATE,
+            )]));
+        let response = client
+            .chat(&CallContext::pinned("ep", FABLE), request)
+            .await
+            .unwrap();
+        let billed = 535 * 8 + 412 * 10 + 264 * 50;
+        assert_eq!(response.usage.cost_microdollars, Some(billed));
+        settled(&ledger, 1).await;
+        let ledger = ledger.lock().unwrap();
+        assert_eq!(ledger.receipts[0].estimated_microdollars, Some(billed));
+        assert_eq!(ledger.receipts[0].retained_microdollars, Some(billed));
+    }
+
+    #[tokio::test]
     async fn a_fallback_chain_reserves_for_every_attempt() {
         let single = upper(false).await;
         assert_eq!(upper(true).await, single * 2);
@@ -614,4 +644,34 @@ async fn receipts_keep_cache_write_lifetimes() {
     usage.cache_write_30m_tokens = Some(200);
     usage.cache_write_12h_tokens = Some(800);
     check_receipt("gpt-6.2-sol", usage).await;
+}
+
+#[tokio::test]
+async fn stream_timing_includes_header_delay() {
+    use connectllm_core::StreamEvent;
+    use futures_util::StreamExt;
+    let server = MockHttpServer::start(|_, _| {
+        std::thread::sleep(Duration::from_millis(80));
+        MockResp::text(200,"text/event-stream",b"data: {\"model\":\"gpt-5.4\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_vec())
+    });
+    let client = Client::builder()
+        .with_openai_chat("ep", &server.base_url, Arc::new(NoAuthSigner::localhost()))
+        .unwrap()
+        .build();
+
+    let mut s = client
+        .chat_stream(
+            &CallContext::pinned("ep", "gpt-5.4"),
+            ChatRequest::new("gpt-5.4", vec![Message::user("hi")]),
+        )
+        .await
+        .unwrap();
+    while let Some(e) = s.next().await {
+        if let StreamEvent::MessageEnd { meta, .. } = e.unwrap() {
+            assert!(meta.ttft_ms.unwrap() >= 80);
+            assert!(meta.total_latency_ms >= 80);
+            return;
+        }
+    }
+    panic!("missing end");
 }

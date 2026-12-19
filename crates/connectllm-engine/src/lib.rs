@@ -99,8 +99,8 @@ pub mod vcr;
 mod tests;
 
 pub use client::{
-    Client, ClientBuilder, DEFAULT_DISCOVERY_TTL, EndpointEntry, LocalRoutingThresholds,
-    ProviderPlugin, estimate_chat_input_tokens, estimate_text_tokens,
+    ChatRoutePreview, Client, ClientBuilder, DEFAULT_DISCOVERY_TTL, EndpointEntry,
+    LocalRoutingThresholds, ProviderPlugin, estimate_chat_input_tokens, estimate_text_tokens,
 };
 #[cfg(any(feature = "openai", feature = "anthropic", feature = "gemini"))]
 pub use provider::Provider;

@@ -220,6 +220,7 @@ impl ChatModel for BedrockInvokeAdapter {
                 "accept".to_string(),
                 "application/vnd.amazon.eventstream".to_string(),
             )];
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, mut byte_stream) = self
                 .converse
                 .transport()
@@ -242,6 +243,7 @@ impl ChatModel for BedrockInvokeAdapter {
                 warnings,
                 emulated,
             );
+            decoder.inner.meta.started = dispatch_started;
             let stream = async_stream::stream! {
                 while let Some(chunk_res) = byte_stream.next().await {
                     match chunk_res {

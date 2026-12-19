@@ -1313,6 +1313,7 @@ impl ChatModel for LmStudioLifecycle {
             let (body, warnings) = self.build_chat_request_body(ctx, &req, true)?;
             let body_bytes = json_body(&body, "LM Studio /api/v1/chat stream request")?;
             let url = HttpTransport::join_endpoint_url(&self.base_url, "/api/v1/chat")?;
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, mut byte_stream) = self
                 .transport
                 .send_stream(
@@ -1333,6 +1334,7 @@ impl ChatModel for LmStudioLifecycle {
                 req_id,
                 warnings,
             );
+            decoder.meta.started = dispatch_started;
             let stream = async_stream::stream! {
                 while let Some(chunk_res) = byte_stream.next().await {
                     match chunk_res {

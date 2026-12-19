@@ -9,9 +9,18 @@ pub use tokio_util::sync::CancellationToken;
 pub enum SmartStrategy {
     /// Lowest measured latency first. Routes never measured rank last.
     Fastest,
+    /// Minimize measured first-token latency and the route error penalty.
+    FirstToken,
+    /// Predict completion using effective throughput and the output allowance
+    /// (512 when unspecified), floored at first-token latency, plus error penalty.
+    Completion,
     /// Lowest blended token price first, with local endpoints counted as free. Ties go to the
     /// faster route.
     Cheapest,
+    /// Forecast request cost using input size, mode, geography, observed cache fraction
+    /// for affinity calls and the requested output allowance (512 when unspecified).
+    /// Budget admission remains conservative and separate.
+    EstimatedCost,
     /// Local endpoints that have the model ready first, then cloud endpoints, then local
     /// endpoints that would have to load it.
     LocalFirst,

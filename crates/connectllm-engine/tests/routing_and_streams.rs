@@ -24,6 +24,7 @@ enum Reply {
     StreamStartThenFail(LlmError),
     /// The stream sends some text and then stops without `MessageEnd`.
     StreamCut,
+    AfterContent(LlmError),
     /// A full stream followed by an event after `MessageEnd`.
     StreamWithTrailer,
 }
@@ -120,6 +121,7 @@ impl ChatModel for ScriptChat {
                 Reply::Fail(err) => return Err(err.clone()),
                 Reply::StreamFirstFail(err) => vec![Err(err.clone())],
                 Reply::StreamStartThenFail(err) => vec![Ok(start(m)), Err(err.clone())],
+                Reply::AfterContent(err) => vec![Ok(start(m)), Ok(text("hi")), Err(err.clone())],
                 Reply::StreamCut => vec![Ok(start(m)), Ok(text("partial"))],
                 Reply::StreamWithTrailer => {
                     vec![Ok(start(m)), Ok(text("hi")), Ok(end(m)), Ok(text("late"))]
@@ -574,6 +576,37 @@ async fn local_first_needs_the_requested_model_loaded_not_any_model() {
         .with_fallback_chain(chain(&[("a-local", "wanted"), ("b-cloud", "wanted")]));
     client.chat(&ctx, req("wanted")).await.unwrap();
     assert_eq!((local.calls(), cloud.calls()), (0, 1));
+}
+
+#[tokio::test]
+async fn local_first_leaves_room_for_the_requested_generation() {
+    let make = |id, window| {
+        let mut instance = LocalModelInstance::default();
+        instance.id = "wanted".into();
+        instance.loaded = true;
+        instance.active_context_window = Some(window);
+        endpoint(id, WireProtocol::OllamaNative, ScriptChat::new(Reply::Ok))
+            .with_local(true)
+            .with_lifecycle(Arc::new(FixedLifecycle {
+                instances: vec![instance],
+            }))
+    };
+    let client = Client::builder()
+        .register_endpoint(make("a-small", 8192))
+        .register_endpoint(make("b-large", 16384))
+        .build();
+    let ctx = CallContext::smart(SmartStrategy::LocalFirst)
+        .with_fallback_chain(chain(&[("a-small", "wanted"), ("b-large", "wanted")]));
+    let request = ChatRequest::new("wanted", vec![Message::user("x".repeat(28000))]);
+    assert_eq!(
+        client.explain_chat(&ctx, &request).await.unwrap()[0].endpoint,
+        "a-small"
+    );
+    let longer = request.with_max_output_tokens(2048);
+    assert_eq!(
+        client.explain_chat(&ctx, &longer).await.unwrap()[0].endpoint,
+        "b-large"
+    );
 }
 
 #[tokio::test]
@@ -1074,4 +1107,126 @@ async fn cancellation_after_message_end_is_silent() {
     }
     ctx.cancel.cancel();
     assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn midstream_rate_limit_cools_following_dispatch() {
+    let a = ScriptChat::new(Reply::AfterContent(LlmError::RateLimited {
+        message: "pause".into(),
+        retry_after: Some(Duration::from_secs(30)),
+        provenance: Default::default(),
+    }));
+    let client = Client::builder()
+        .register_endpoint(endpoint("a", WireProtocol::OpenAiChat, a.clone()))
+        .build();
+    let ctx = CallContext::pinned("a", "m").with_retries(false);
+    let first = client
+        .chat_stream(&ctx, req("m"))
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(
+        first.last(),
+        Some(Err(LlmError::RateLimited { .. }))
+    ));
+    let _ = client.chat(&ctx, req("m")).await;
+    assert_eq!(a.calls(), 1);
+}
+
+#[tokio::test]
+async fn preview_ranks_for_the_workload_without_dispatching() {
+    use connectllm_core::ModelPricing;
+    use connectllm_engine::catalog::{Catalog, CatalogModelEntry};
+    let mut catalog = Catalog::builtin().to_snapshot("2026-12-19");
+    let mut builder = Client::builder();
+    let chat = ScriptChat::new(Reply::Ok);
+    let ewma = Arc::new(EwmaTracker::default());
+    for (id, input, output, ttft, tokens) in [("a", 1, 10, 10, 10), ("b", 3, 5, 250, 100)] {
+        catalog.models.insert(
+            id.into(),
+            CatalogModelEntry::new(id, "openai", Default::default())
+                .with_pricing(ModelPricing::new(input * 1_000_000, output * 1_000_000)),
+        );
+        builder = builder.register_endpoint(endpoint(id, WireProtocol::OpenAiChat, chat.clone()));
+        ewma.record_success(id, id, Some(ttft), tokens, 1000, 0, 1)
+            .await;
+    }
+    let client = builder
+        .with_catalog(Arc::new(Catalog::from_snapshot(catalog)))
+        .with_ewma_tracker(ewma)
+        .build();
+    for (strategy, expected) in [
+        (SmartStrategy::FirstToken, "a"),
+        (SmartStrategy::Completion, "b"),
+        (SmartStrategy::Cheapest, "b"),
+        (SmartStrategy::EstimatedCost, "a"),
+    ] {
+        let ctx =
+            CallContext::smart(strategy).with_fallback_chain(chain(&[("a", "a"), ("b", "b")]));
+        let request = ChatRequest::new("work", vec![Message::user("x".repeat(40000))])
+            .with_max_output_tokens(100);
+        let ranked = client.preview_chat_targets(&ctx, &request).await.unwrap();
+        assert_eq!(ranked[0].0, expected);
+        let report = client.explain_chat(&ctx, &request).await.unwrap();
+        assert_eq!(report[0].endpoint, expected);
+        assert!(report[0].reservation_microdollars.unwrap() > 0);
+        assert!(report[0].metrics.is_some());
+    }
+    assert_eq!(chat.calls(), 0);
+}
+
+#[tokio::test]
+async fn sticky_target_removal_preserves_the_other_ranks() {
+    let mut builder = Client::builder();
+    for id in ["a", "b", "c"] {
+        builder = builder.register_endpoint(endpoint(
+            id,
+            WireProtocol::OpenAiChat,
+            ScriptChat::new(Reply::Ok),
+        ));
+    }
+    let client = builder.build();
+    for n in 0..50 {
+        let mut request = req("m");
+        request.cache_affinity_key = Some(n.to_string());
+        let ctx = CallContext::smart(SmartStrategy::CacheSticky);
+        let mut full = client
+            .preview_chat_targets(
+                &ctx.clone()
+                    .with_fallback_chain(chain(&[("a", "m"), ("b", "m"), ("c", "m")])),
+                &request,
+            )
+            .await
+            .unwrap();
+        full.retain(|(id, _)| id != "b");
+        assert_eq!(
+            client
+                .preview_chat_targets(
+                    &ctx.with_fallback_chain(chain(&[("a", "m"), ("c", "m")])),
+                    &request
+                )
+                .await
+                .unwrap(),
+            full
+        );
+    }
+}
+
+#[test]
+fn redaction_is_explicit_and_leaves_non_user_messages_intact() {
+    use connectllm_engine::pii::PiiScanner;
+    let mut request = ChatRequest::new(
+        "m",
+        vec![
+            Message::user("alice@example.com"),
+            Message::assistant("bob@example.com"),
+            Message::user("ok"),
+        ],
+    );
+    assert_eq!(PiiScanner::redact_user_text(&mut request), 1);
+    assert_eq!(request.messages[0], Message::user("[REDACTED]"));
+    assert_eq!(request.messages[1], Message::assistant("bob@example.com"));
+    assert_eq!(request.messages[2], Message::user("ok"));
+    assert!(!PiiScanner::scan_request(&request).is_empty());
 }

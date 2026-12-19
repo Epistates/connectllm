@@ -416,45 +416,7 @@ impl Attempt {
         if id.is_some() {
             r.provider_request_id.clone_from(id);
         }
-        let u = &mut r.usage;
-        if usage.reported || usage.total_tokens() > 0 {
-            let previous = u.reported || u.total_tokens() > 0;
-            if !usage.missing_input {
-                u.input_tokens = usage.input_tokens;
-            }
-            if !usage.missing_output {
-                u.output_tokens = usage.output_tokens;
-            }
-            u.missing_input = usage.missing_input && (!previous || u.missing_input);
-            u.missing_output = usage.missing_output && (!previous || u.missing_output);
-            u.reported |= usage.reported;
-            u.estimated = usage.estimated;
-        }
-        if !usage.iterations.is_empty() {
-            u.iterations.clone_from(&usage.iterations);
-        }
-        u.reasoning_tokens = usage.reasoning_tokens.or(u.reasoning_tokens);
-        u.cached_input_tokens = usage.cached_input_tokens.or(u.cached_input_tokens);
-        u.cache_write_tokens = usage.cache_write_tokens.or(u.cache_write_tokens);
-        u.cache_write_5m_tokens = usage.cache_write_5m_tokens.or(u.cache_write_5m_tokens);
-        u.cache_write_1h_tokens = usage.cache_write_1h_tokens.or(u.cache_write_1h_tokens);
-        u.cache_write_30m_tokens = usage.cache_write_30m_tokens.or(u.cache_write_30m_tokens);
-        u.cache_write_12h_tokens = usage.cache_write_12h_tokens.or(u.cache_write_12h_tokens);
-        // Updates are cumulative. Replace reported counts without losing omitted tools.
-        for (name, count) in &usage.server_tool_calls {
-            u.server_tool_calls.insert(name.clone(), *count);
-        }
-        // How the call ran selects the price multipliers the estimate applies.
-        for (slot, reported) in [
-            (&mut u.speed, &usage.speed),
-            (&mut u.service_tier, &usage.service_tier),
-            (&mut u.inference_geo, &usage.inference_geo),
-            (&mut u.completion_window, &usage.completion_window),
-        ] {
-            if reported.is_some() {
-                slot.clone_from(reported);
-            }
-        }
+        r.usage.merge_cumulative(usage);
         r.provider_microdollars = usage.cost_microdollars.or(r.provider_microdollars);
     }
 

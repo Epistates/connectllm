@@ -1839,6 +1839,7 @@ impl ChatModel for OpenResponsesAdapter {
             let (body, warnings) = self.build_request_body(ctx, &req, true)?;
             let body_bytes = json_body(&body, "OpenResponses stream request")?;
             let url = HttpTransport::join_endpoint_url(&self.base_url, "/responses")?;
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, mut byte_stream) = self
                 .transport
                 .send_stream(
@@ -1860,6 +1861,7 @@ impl ChatModel for OpenResponsesAdapter {
                 warnings,
             )
             .with_rate_limits(extract_rate_limits(&headers));
+            decoder.meta.started = dispatch_started;
             let stream = async_stream::stream! {
                 while let Some(chunk_res) = byte_stream.next().await {
                     match chunk_res {
@@ -2067,6 +2069,7 @@ impl BackgroundModel for OpenResponsesAdapter {
             let (body, warnings) = self.build_request_body(ctx, &req, true)?;
             let body_bytes = json_body(&body, "OpenResponses background stream request")?;
             let url = HttpTransport::join_endpoint_url(&self.base_url, "/responses")?;
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, mut byte_stream) = self
                 .transport
                 .send_stream(
@@ -2086,6 +2089,7 @@ impl BackgroundModel for OpenResponsesAdapter {
                 extract_request_id(&headers),
                 warnings,
             );
+            decoder.meta.started = dispatch_started;
             // Read until `response.created` names the response, so the caller can poll,
             // cancel or resume it whatever happens to this connection.
             let mut first = Vec::new();
@@ -2148,6 +2152,7 @@ impl BackgroundModel for OpenResponsesAdapter {
                 None => "stream=true".into(),
             };
             let url = self.response_url(id, "", &query)?;
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, byte_stream) = self
                 .transport
                 .send_stream(
@@ -2167,6 +2172,7 @@ impl BackgroundModel for OpenResponsesAdapter {
                 extract_request_id(&headers),
                 Vec::new(),
             );
+            decoder.meta.started = dispatch_started;
             decoder.meta.provider_response_id = Some(id.to_string());
             let first = if starting_after.is_some() {
                 decoder.start()

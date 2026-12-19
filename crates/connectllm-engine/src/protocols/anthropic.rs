@@ -1661,7 +1661,7 @@ fn reject_duplicate_tool_names(tools: &[Value]) -> Result<(), LlmError> {
 }
 
 pub(crate) struct AnthropicStreamDecoder {
-    meta: StreamMeta,
+    pub(super) meta: StreamMeta,
     /// The `usage` object from `message_start`, overlaid with each `message_delta` usage
     /// (whose counts are cumulative), so one parser handles both.
     raw_usage: Value,
@@ -2178,6 +2178,7 @@ impl ChatModel for AnthropicAdapter {
             let body_bytes = json_body(&body, "Anthropic stream request")?;
             let url = HttpTransport::join_endpoint_url(&self.base_url, "/v1/messages")?;
             let headers_in = self.request_headers(&req);
+            let dispatch_started = std::time::Instant::now();
             let (_, headers, mut byte_stream) = self
                 .transport
                 .send_stream(
@@ -2200,6 +2201,7 @@ impl ChatModel for AnthropicAdapter {
             )
             .with_emulated_tool(emulated)
             .with_rate_limits(extract_rate_limits(&headers));
+            decoder.meta.started = dispatch_started;
             let stream = async_stream::stream! {
                 while let Some(chunk_res) = byte_stream.next().await {
                     match chunk_res {
