@@ -317,6 +317,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "connectllm-conformance"
+version = "0.2.1"
+dependencies = [
+ "axum",
+ "connectllm-core",
+ "futures-util",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "connectllm-core"
 version = "0.2.1"
 dependencies = [
@@ -387,6 +398,14 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+]
+
+[[package]]
+name = "connectllm-provider-kit"
+version = "0.2.1"
+dependencies = [
+ "connectllm-core",
+ "connectllm-engine",
 ]
 
 [[package]]

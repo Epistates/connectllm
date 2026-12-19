@@ -1,0 +1,16 @@
+# Replace this loopback fixture URL and sample rates before deployment.
+[[endpoints]]
+id = "__NAME__"
+protocol = "openai_chat"
+base_url = "http://127.0.0.1:8081/v1"
+# auth_env = "PROVIDER_API_KEY"
+
+[endpoints.models.__NAME__-example]
+context_window = 8192
+max_output_tokens = 1024
+streaming = true
+tools = true
+
+[endpoints.models.__NAME__-example.pricing]
+input_micros_per_1m = 1000000
+output_micros_per_1m = 2000000

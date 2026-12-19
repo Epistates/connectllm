@@ -5,6 +5,8 @@ members = [
     "crates/connectllm",
     "crates/connectllm-gateway",
     "crates/connectllm-cli",
+    "crates/connectllm-provider-kit",
+    "crates/connectllm-conformance",
 ]
 resolver = "2"
 

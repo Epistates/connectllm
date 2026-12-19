@@ -35,7 +35,7 @@ jobs:
             exit 1
           fi
           # The crates depend on each other at exactly this version.
-          pins=$(grep -h '^connectllm-[a-z]* = { version = "=' crates/*/Cargo.toml | grep -vc "version = \"=$version\"" || true)
+          pins=$(grep -h '^connectllm-[a-z-]* = { version = "=' crates/*/Cargo.toml | grep -vc "version = \"=$version\"" || true)
           if [ "$pins" != "0" ]; then
             echo "::error::$pins internal dependency pins are not =$version"
             exit 1
@@ -75,7 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          for crate in connectllm-core connectllm-engine connectllm connectllm-gateway connectllm-cli; do
+          for crate in connectllm-core connectllm-engine connectllm connectllm-gateway connectllm-provider-kit connectllm-conformance connectllm-cli; do
             # A rerun after a partial failure skips what is already published.
             status=$(curl -s -o /dev/null -w '%{http_code}' \
               -H 'User-Agent: connectllm-release-workflow' \

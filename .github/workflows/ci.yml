@@ -69,6 +69,16 @@ jobs:
       - run: cargo test -p connectllm --no-default-features --doc --locked
       - run: cargo test -p connectllm --no-default-features --features openai --doc --locked
       - run: cargo run --locked -p connectllm-cli -- conformance
+      - name: Validate provider manifests and exercise the standalone SDK
+        if: runner.os == 'Linux'
+        run: |
+          cargo check --locked -p connectllm-provider-kit --no-default-features
+          cargo check --locked -p connectllm-cli --no-default-features
+          cli="$GITHUB_WORKSPACE/target/debug/connectllm"
+          for manifest in providers/*/provider.toml; do "$cli" provider check "$manifest"; done
+          cd "$RUNNER_TEMP"
+          "$cli" provider init example --workspace "$GITHUB_WORKSPACE"
+          "$cli" provider check example --test
       - name: Verify loopback spend, restart and backup recovery
         run: python3 scripts/gateway_recovery.py "$CARGO_TARGET_DIR/debug/connectllm"
         env:

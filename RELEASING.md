@@ -1,6 +1,6 @@
 # Releasing
 
-Maintainers only. A version tag publishes all five crates to crates.io from GitHub Actions, using
+Maintainers only. A version tag publishes all seven crates to crates.io from GitHub Actions, using
 crates.io Trusted Publishing. No API token is stored in the repository.
 
 ## One-time setup
@@ -17,8 +17,8 @@ then Add). You must be an owner of the crate. The crate must already exist, so a
 first release is published once by hand with a short-lived API token; afterwards revoke the
 token and use the workflow.
 
-Set it for all five crates: `connectllm-core`, `connectllm-engine`, `connectllm`,
-`connectllm-gateway` and `connectllm-cli`.
+Set it for all seven crates: `connectllm-core`, `connectllm-engine`, `connectllm`,
+`connectllm-gateway`, `connectllm-provider-kit`, `connectllm-conformance` and `connectllm-cli`.
 
 | Field | Value |
 | --- | --- |
@@ -46,7 +46,7 @@ also turn on "Require trusted publishing" for the crate, which refuses API token
    version, all internal pins match it, the CHANGELOG has a section for it and the commit is on
    `main`. It then runs the same checks as `ci.yml`, waits for approval of the `release`
    environment, and publishes in dependency order: `connectllm-core`, `connectllm-engine`,
-   `connectllm`, `connectllm-gateway`, `connectllm-cli`.
+   `connectllm`, `connectllm-gateway`, `connectllm-provider-kit`, `connectllm-conformance`, `connectllm-cli`.
 
 If a publish fails part-way, fix the cause and re-run the failed job. Crates already on
 crates.io at that version are skipped.

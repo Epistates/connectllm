@@ -1,0 +1,24 @@
+//! Replace the compatible adapter with your own ChatModel for a new wire protocol.
+use connectllm_provider_kit::*;
+use std::sync::Arc;
+
+pub struct Plugin {
+    pub base_url: String,
+    pub signer: Arc<dyn AuthSigner>,
+}
+
+impl ProviderPlugin for Plugin {
+    fn name(&self) -> &str {
+        "__NAME__"
+    }
+
+    fn register(&self, id: String, transport: &HttpTransport) -> Result<EndpointEntry, LlmError> {
+        let adapter = OpenAiChatAdapter::new(
+            id.clone(),
+            &self.base_url,
+            transport.clone(),
+            self.signer.clone(),
+        );
+        Ok(EndpointEntry::openai_chat(id, Arc::new(adapter)))
+    }
+}

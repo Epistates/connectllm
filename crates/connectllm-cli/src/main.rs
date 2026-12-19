@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod provider;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use clap::{Parser, Subcommand, ValueEnum};
 use connectllm_core::{CallContext, ModelLifecycle};
@@ -49,6 +50,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Scaffold and validate community providers.
+    Provider {
+        #[command(subcommand)]
+        command: provider::Command,
+    },
     /// Start the multi-dialect local daemon / enterprise gateway.
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
@@ -225,6 +231,7 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Commands::Provider { command } => provider::run(command),
         Commands::Serve {
             bind,
             config,

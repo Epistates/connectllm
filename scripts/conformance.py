@@ -37,6 +37,13 @@ ROWS = [
      "llamacpp_and_vllm_lifecycle_parsers", None),
 ]
 CONTRACTS = {
+    "Provider manifest": "sdk_plugin_and_manifest_enforce_declared_models_before_dispatch",
+    "Automatic prompt hints": "auto_keys_respect_existing_preferences_and_privacy",
+    "Billed cache writes": "explicit_writes_need_repeat_permission_and_savings",
+    "Concurrent reuse": "concurrent_misses_share_only_a_successful_settled_response",
+    "Native restart and invalidation": "native_cache_restarts_and_revision_changes_invalidate",
+    "Embedding cache": "embedding_cache_respects_retention_and_dimensions",
+    "Application equivalence": "semantic_reuse_requires_explicit_consent_and_separates_exact_entries",
     "Background budget": "queued_work_keeps_budget_until_completion_across_restart",
     "Fallback charge": "unlisted_iteration_uses_the_operator_rate_on_response_and_receipt",
     "Fallback quote": "a_budget_requires_a_quote_for_every_refusal_fallback",

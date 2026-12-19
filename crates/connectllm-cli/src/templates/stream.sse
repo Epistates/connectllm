@@ -1,0 +1,8 @@
+data: {"model":"__NAME__-example","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":1,"total_tokens":13}}
+
+data: [DONE]
+

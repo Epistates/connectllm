@@ -1,0 +1,50 @@
+use connectllm_conformance::{Fixture, ProviderConformance, check_tool, check_usage};
+use connectllm_provider___IDENT__::Plugin;
+use connectllm_provider_kit::core::{CallContext, Message, ToolDefinition};
+use connectllm_provider_kit::*;
+use serde_json::json;
+use std::sync::Arc;
+
+const MODEL: &str = "__NAME__-example";
+
+#[tokio::test]
+async fn offline_provider_contract() {
+    let text = include_str!("../fixtures/stream.sse");
+    let stream = "text/event-stream";
+    let json = "application/json";
+    let server = Fixture::start(
+        "/v1/chat/completions",
+        [
+            (200, json, include_str!("../fixtures/chat.json").into()),
+            (200, stream, text.into()),
+            (200, stream, include_str!("../fixtures/tool.sse").into()),
+            (200, stream, format!("{}\n\n", text.lines().next().unwrap())),
+            (429, json, r#"{"error":{"message":"slow down"}}"#.into()),
+        ],
+    )
+    .await
+    .unwrap();
+    let plugin = Plugin {
+        base_url: format!("{}/v1", server.url()),
+        signer: Arc::new(NoAuthSigner::localhost()),
+    };
+    let client = Client::builder().with_plugin("demo", &plugin).unwrap().try_build().unwrap();
+    let endpoint = &client.endpoints()["demo"];
+    let ctx = CallContext::pinned("demo", MODEL);
+    let suite = ProviderConformance::new(endpoint.chat.as_deref().unwrap(), ctx.clone());
+    let request = || ChatRequest::new(MODEL, vec![Message::user("hello")]);
+    let reply = suite.check_chat(request(), "hello", 12, 1).await;
+    assert_eq!(reply.usage.cached_input_tokens, Some(8));
+    let reply = suite.check_streaming(request()).await;
+    assert_eq!(reply.text(), "hello");
+    check_usage(&reply.usage, 12, 1);
+    let tool = ToolDefinition::new("lookup", json!({"type":"object","properties":{"id":{"type":"integer"}}}));
+    let reply = suite.check_streaming(request().with_tools(vec![tool])).await;
+    check_tool(&reply, "call_1", "lookup", &json!({"id":2}));
+    suite.check_failed_stream(request()).await;
+    suite.check_error(request(), ErrorDisposition::RetryAfter(None)).await;
+    ProviderConformance::new(&client, ctx).check_cancellation(request()).await;
+    let sent = server.verify(5);
+    assert_eq!(sent[0]["model"], MODEL);
+    assert_eq!(sent[1]["stream"], true);
+}
