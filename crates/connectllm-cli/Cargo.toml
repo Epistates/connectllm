@@ -19,6 +19,7 @@ doc = false
 [features]
 default = ["response-cache"]
 response-cache = ["connectllm-gateway/response-cache"]
+redis-cache = ["response-cache", "connectllm-gateway/redis-cache"]
 
 [dependencies]
 aws-lc-rs.workspace = true

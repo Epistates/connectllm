@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Share exact responses through optional Redis or Valkey storage with scoped keys, atomic expiry and bounded waits. Enable `redis-cache` on the gateway or CLI.
+
 - Add provider scaffolding, model declarations, a shared SDK and gateway plugin path, a provider kit and standalone contract tests. Plugins must return the requested endpoint ID.
 - Enable conservative provider hints and same-model LocalFirst affinity by default. Include response caching in default gateway builds with storage disabled until configured. Add revisioned automatic reuse, concurrent miss handling, SQLite persistence and application-defined equivalence.
 

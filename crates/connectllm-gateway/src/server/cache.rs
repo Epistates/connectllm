@@ -1,4 +1,6 @@
 //! Exact response reuse after authentication, placement and input validation.
+#[cfg(feature = "redis-cache")]
+mod shared;
 use super::{GatewayState, Route, VirtualKeyConfig};
 use crate::{
     GatewayError, ResponseCacheConfig, Reuse,
@@ -41,6 +43,8 @@ pub(super) struct Cache {
     config: ResponseCacheConfig,
     memory: Mutex<Memory>,
     disk: Option<Disk>,
+    #[cfg(feature = "redis-cache")]
+    shared: Option<shared::RedisStore>,
     semantic: Option<SemanticKey>,
     locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     hit: AtomicU64,
@@ -134,6 +138,10 @@ impl GatewayState {
         &mut self,
         key: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Result<(), String> {
+        #[cfg(feature = "redis-cache")]
+        if self.responses.shared.is_some() {
+            return Err("semantic reuse needs a revisioned in-memory cache".into());
+        }
         if self.responses.disk.is_some()
             || self.responses.config.mode == Reuse::Off
             || self.responses.config.revisions.is_empty()
@@ -174,6 +182,12 @@ impl GatewayState {
             .transpose()
             .map_err(|e| format!("cannot open response cache: {e}"))?;
         self.responses = Cache {
+            #[cfg(feature = "redis-cache")]
+            shared: config
+                .redis
+                .as_ref()
+                .map(shared::RedisStore::from_env)
+                .transpose()?,
             config,
             disk,
             ..Default::default()
@@ -380,6 +394,13 @@ impl Cache {
         }
     }
     async fn read(&self, id: &str) -> Option<Item> {
+        #[cfg(feature = "redis-cache")]
+        if let Some(redis) = &self.shared {
+            return redis.read(id).await.unwrap_or_else(|_| {
+                self.errors.fetch_add(1, Relaxed);
+                None
+            });
+        }
         if let Some(db) = self.disk.clone() {
             let id = id.to_owned();
             let result = tokio::task::spawn_blocking(move || read_disk(db, id)).await;
@@ -399,6 +420,17 @@ impl Cache {
             .map(|(_, _, item)| item.clone())
     }
     async fn write(&self, id: String, item: Item) {
+        #[cfg(feature = "redis-cache")]
+        if let Some(redis) = &self.shared {
+            if redis
+                .write(&id, item, self.config.ttl_seconds)
+                .await
+                .is_err()
+            {
+                self.errors.fetch_add(1, Relaxed);
+            }
+            return;
+        }
         let limit = self.config.max_memory_mb * 1024 * 1024;
         if let Some(db) = self.disk.clone() {
             let ttl = self.config.ttl_seconds * 1000;

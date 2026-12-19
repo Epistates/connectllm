@@ -17,6 +17,7 @@ all-features = true
 [features]
 default = ["response-cache"]
 response-cache = []
+redis-cache = ["response-cache", "dep:fred", "dep:url"]
 
 [dependencies]
 connectllm-core = { version = "=0.2.1", path = "../connectllm-core" }
@@ -35,6 +36,8 @@ aws-lc-rs.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
+fred = { version = "10.1", default-features = false, features = ["i-keys", "enable-rustls"], optional = true }
+url = { workspace = true, optional = true }
 futures-util.workspace = true
 http.workspace = true
 http-body.workspace = true

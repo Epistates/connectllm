@@ -84,6 +84,27 @@ jobs:
         env:
           CARGO_TARGET_DIR: target
 
+  shared-cache:
+    name: Shared response cache (${{ matrix.server }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        server: ["redis:7.2-alpine", "valkey/valkey:8-alpine"]
+    services:
+      cache:
+        image: ${{ matrix.server }}
+        ports:
+          - 6379/tcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked -p connectllm-gateway --features redis-cache --test gateway_hardening redis_shared -- --ignored
+        env:
+          CONNECTLLM_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.cache.ports[6379] }}/0
+
   features:
     name: Feature combinations
     runs-on: ubuntu-latest

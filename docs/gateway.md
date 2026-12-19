@@ -551,11 +551,40 @@ Use a distinct virtual key per privacy boundary. Keys, endpoint, revision, opera
 
 - Native and translated Chat Completions require identical body bytes, plain string user or system messages, zero temperature, `store: false` and no streaming. Only the model, messages, temperature, storage, streaming and output limit fields qualify. Only ordinary single-choice text stop replies qualify. Tools and provider beta options bypass reuse.
 - Embeddings and reranking require deployment revisions even in request mode. Keys include normalized request parameters. Enable only for stable deployments.
-- Up to 4096 entries, 64 KiB per request or response. TTL runs from insertion. The payload budget excludes allocator overhead and database pages. Memory is process-local. Optional SQLite stores plaintext outputs in a dedicated database. Provide a private existing parent directory and deployment revisions. Expiry prevents reuse immediately. Cleanup happens on later writes and does not securely erase file contents.
+- All backends limit each request and response to 64 KiB. Memory and SQLite each hold up to 4096 entries. TTL runs from insertion. The payload budget excludes allocator overhead and database pages. Memory is process-local. Optional SQLite stores plaintext outputs in a dedicated database. Provide a private existing parent directory and deployment revisions. Expiry prevents reuse immediately. Cleanup happens on later writes and does not securely erase file contents.
 - Concurrent misses within a process wait for the first settled successful result. Failure or cancellation releases the next caller. Hits still pass admission, consume a request slot and record a zero-cost `cache_hit` with no upstream tokens. Chat replays the original ID and usage. Look for `x-connectllm-cache: hit` on the response.
 - Prometheus counters under `connectllm_response_cache_` track hits, misses, bypasses, waits, evictions, storage errors, estimated savings in microdollars and cumulative original latency in milliseconds. Original latency is a proxy for work avoided.
 
 Embedded gateways can configure `GatewayState::set_semantic_key` after enabling revisioned memory storage. This local callback maps a single translated user message to an application-defined equivalence class. Return `None` to bypass. A caller must send `x-connectllm-cache: semantic`. Equal classes can replay an answer, so use a narrow, tested mapping. These entries stay separate from exact matches. No similarity model runs by default.
+
+### Shared Redis and Valkey storage
+
+Build with `cargo build --locked --release -p connectllm-cli --features redis-cache`. Embedded users enable the same feature on `connectllm-gateway`. This pulls in [Fred](https://docs.rs/crate/fred/10.1.0) with its key interface and Rustls. The library SDK and default gateway builds omit this dependency.
+
+Select a single trusted server and set the connection URL in the gateway process environment. Use `rediss://` for remote connections. Plain `redis://` is accepted for localhost and 127.0.0.1. For local testing with a disposable service, use `export CONNECTLLM_REDIS_URL=redis://127.0.0.1:6379/0`. Keep credentials out of TOML. Percent-encode special characters in user names and passwords. Omit URL query strings and fragments.
+
+```toml
+[cache.responses]
+mode = "request"
+ttl_seconds = 60
+
+[cache.responses.revisions]
+production = "deployment-42"
+
+[cache.responses.redis]
+url_env = "CONNECTLLM_REDIS_URL"
+namespace = "support-production"
+timeout_ms = 100
+```
+
+Replace `production` with an endpoint ID. Revisions are mandatory even in request mode. Omit `sqlite_path`. Send `x-connectllm-cache: allow` for eligible calls, or choose `mode = "auto"` to reuse eligible responses by default on listed endpoints. Use the same namespace, endpoint IDs, revisions, TTLs and virtual key identities on instances intended to share results. Give each environment a separate namespace of 1–64 ASCII letters, digits, underscores or hyphens.
+
+- Keys use `connectllm:<namespace>:responses:v1:<digest>`. Values include the original response, cost and latency. Treat the server, backups and all writers as trusted. Restrict access to this key prefix. The client uses GETRANGE and SET with expiry, plus connection setup commands. Consider persistence and backup policy before enabling this feature.
+- Redis enforces expiry and capacity. Configure the server memory budget and eviction policy independently of `max_memory_mb`. The gateway detects oversized entries with a bounded read. A hit does not refresh expiry.
+- Missing or invalid connection settings stop gateway configuration. Connections open lazily. Each operation has a deadline of 1–5000 ms, default 100 ms. If storage times out or fails, normal provider dispatch and accounting continue. Watch `connectllm_response_cache_storage_errors_total`. A cache outage may increase upstream spend.
+- Only completed results are shared. Simultaneous misses on different replicas can each dispatch. Ledger ownership, budgets, rate limits and in-flight request coordination remain separate. Cluster discovery, Sentinel and semantic matching are outside this backend.
+
+To run the real service test, point `CONNECTLLM_TEST_REDIS_URL` at a disposable instance and run `cargo test --locked -p connectllm-gateway --features redis-cache --test gateway_hardening redis_shared -- --ignored`. It writes short-lived entries under a unique test namespace.
 
 ### Latency and terminal delivery
 

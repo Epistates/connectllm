@@ -40,6 +40,25 @@ pub enum Reuse {
     /// Eligible requests on revisioned endpoints unless explicitly disabled.
     Auto,
 }
+/// Shared response storage on a single Redis or Valkey endpoint.
+#[cfg(feature = "redis-cache")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedisCacheConfig {
+    /// Environment variable containing a connection URL. Never put the URL here.
+    pub url_env: String,
+    /// Separate environments sharing the same database.
+    pub namespace: String,
+    /// Deadline per cache operation including the first connection.
+    #[serde(default = "redis_timeout")]
+    pub timeout_ms: u64,
+}
+
+#[cfg(feature = "redis-cache")]
+fn redis_timeout() -> u64 {
+    100
+}
+
 /// Bounded exact cache configuration.
 #[cfg(feature = "response-cache")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,12 +68,15 @@ pub struct ResponseCacheConfig {
     pub mode: Reuse,
     /// Seconds from insertion, never refreshed on a read.
     pub ttl_seconds: u64,
-    /// Budget for cached value bytes in MiB.
+    /// Budget for memory or SQLite payloads in MiB. Redis uses its server limit.
     pub max_memory_mb: usize,
     /// Operator-managed revision per endpoint. Bump to invalidate.
     pub revisions: BTreeMap<String, String>,
     /// Optional private, dedicated SQLite file. Stores plaintext outputs.
     pub sqlite_path: Option<String>,
+    /// Use shared Redis storage instead of process memory or SQLite.
+    #[cfg(feature = "redis-cache")]
+    pub redis: Option<RedisCacheConfig>,
 }
 #[cfg(feature = "response-cache")]
 impl Default for ResponseCacheConfig {
@@ -65,6 +87,8 @@ impl Default for ResponseCacheConfig {
             max_memory_mb: 8,
             revisions: BTreeMap::new(),
             sqlite_path: None,
+            #[cfg(feature = "redis-cache")]
+            redis: None,
         }
     }
 }
@@ -80,6 +104,27 @@ impl ResponseCacheConfig {
         }
         if self.revisions.values().any(|v| v.trim().is_empty()) {
             return Err("empty cache revision".into());
+        }
+        #[cfg(feature = "redis-cache")]
+        if let Some(r) = &self.redis {
+            if self.sqlite_path.is_some() || self.mode == Reuse::Off || self.revisions.is_empty() {
+                return Err("Redis requires enabled response caching, deployment revisions and no sqlite_path".into());
+            }
+            if r.namespace.is_empty()
+                || r.namespace.len() > 64
+                || !r
+                    .namespace
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || r.url_env.is_empty()
+                || !r
+                    .url_env
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || !(1..=5000).contains(&r.timeout_ms)
+            {
+                return Err("Redis requires a URL environment variable name, a 1..64 character alphanumeric namespace (also _ or -), and timeout_ms 1..5000".into());
+            }
         }
         if let Some(path) = &self.sqlite_path
             && (path.trim().is_empty() || self.mode == Reuse::Off || self.revisions.is_empty())

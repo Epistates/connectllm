@@ -193,6 +193,9 @@ impl ChatModel for SlowChat {
                 };
                 resp.meta = {
                     let mut meta = ResponseMeta::default();
+                    // Random hexadecimal IDs can contain a nine-digit run that
+                    // the retention scanner correctly treats as a possible SSN.
+                    meta.provider_response_id = Some("chatcmpl-fixture".into());
                     meta.resolved_endpoint = "slow".into();
                     meta.resolved_model = req.model;
                     meta
@@ -4553,4 +4556,69 @@ async fn sdk_plugin_and_manifest_enforce_declared_models_before_dispatch() {
         )).await.unwrap();
         assert_eq!(response.status(), status);
     }
+}
+
+#[cfg(feature = "redis-cache")]
+#[tokio::test]
+#[ignore = "requires a disposable CONNECTLLM_TEST_REDIS_URL"]
+async fn redis_shared_hits_preserve_isolation_accounting_and_expiry() {
+    use connectllm_gateway::{RedisCacheConfig, ResponseCacheConfig, Reuse};
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let mock = Arc::new(SlowChat {
+        delay: Duration::ZERO,
+        cost: 100,
+        calls: AtomicUsize::new(0),
+    });
+    for (i, (ns, rev, token, hit)) in [
+        ("one", "v1", "vk1", false),
+        ("one", "v1", "vk1", true),
+        ("two", "v1", "vk1", false),
+        ("one", "v2", "vk1", false),
+        ("one", "v1", "vk2", false),
+        ("one", "v1", "vk1", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 5 {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        let ep = EndpointEntry::new("a", WireProtocol::OpenAiChat).with_chat(mock.clone());
+        let client = Client::builder().register_endpoint(ep).build();
+        let mut state = keyed_state(client, vec![VirtualKeyConfig::from_plaintext("a", token)]);
+        state
+            .configure_response_cache(ResponseCacheConfig {
+                mode: Reuse::Auto,
+                ttl_seconds: 1,
+                revisions: [("a".into(), rev.into())].into(),
+                redis: Some(RedisCacheConfig {
+                    url_env: "CONNECTLLM_TEST_REDIS_URL".into(),
+                    namespace: format!("test-{run}-{ns}"),
+                    timeout_ms: 100,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(state.set_semantic_key(|_| Some("class".into())).is_err());
+        let state = Arc::new(state);
+        let response = build_router(state.clone()).oneshot(post_with(
+            "/v1/chat/completions", &[("x-api-key", token)],
+            r#"{"model":"gpt-5.4-mini","store":false,"temperature":0,"messages":[{"role":"user","content":"hi"}]}"#,
+        )).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response.headers().contains_key("x-connectllm-cache"),
+            hit,
+            "request {i}"
+        );
+        assert_eq!(
+            state.ledger.key_spent_microdollars("a").await.unwrap(),
+            if hit { 0 } else { 100 }
+        );
+        assert_eq!(state.ledger.event_count().await.unwrap(), 1);
+    }
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 5);
 }

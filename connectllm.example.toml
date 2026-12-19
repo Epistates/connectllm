@@ -81,6 +81,11 @@ live_models_min_interval_secs = 10
 # max_memory_mb = 8
 # [cache.responses.revisions]
 # production = "deployment-42"
+# Optional shared storage with --features redis-cache. Omit sqlite_path.
+# [cache.responses.redis]
+# url_env = "CONNECTLLM_REDIS_URL"
+# namespace = "production"
+# timeout_ms = 100
 
 [[endpoints]]
 id = "ollama"

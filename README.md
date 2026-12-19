@@ -338,6 +338,8 @@ in-process adapters are always built.
 
 The SDK automatically chooses supported prompt hints and keeps repeated prefixes on equally ranked replicas when possible. The gateway and CLI include the `response-cache` feature by default. **Storing completed responses is off by default.** Choose per-request consent or automatic reuse for specific deployment revisions. See [cache settings, accounting and privacy](https://github.com/Epistates/connectllm/blob/main/docs/gateway.md#prompt-caching-and-replica-affinity).
 
+For shared results across gateway instances, build the CLI with `--features redis-cache`. [Redis and Valkey configuration](https://github.com/Epistates/connectllm/blob/main/docs/gateway.md#shared-redis-and-valkey-storage) uses the MIT-licensed [Fred client](https://docs.rs/crate/fred/10.1.0). Default builds omit it.
+
 ## Add a provider
 
 Run `connectllm provider list` to find a compatible protocol. For a compatible endpoint, start with a [sample manifest](https://github.com/Epistates/connectllm/tree/main/providers) and run `connectllm provider check providers/loopback`. For a new protocol, scaffold a Rust plugin and run its offline contract tests.

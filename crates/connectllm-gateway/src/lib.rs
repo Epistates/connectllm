@@ -45,6 +45,8 @@ mod server;
 mod wire;
 
 pub use auth::{VirtualKeyConfig, VirtualKeyStore};
+#[cfg(feature = "redis-cache")]
+pub use config::RedisCacheConfig;
 pub use config::{
     Affinity, CacheConfig, EndpointConfig, GatewayConfig, ModelDeclaration, ServerLimits,
 };
