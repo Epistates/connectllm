@@ -1,0 +1,24 @@
+name: Scheduled engineering evidence
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - run: python3 scripts/conformance.py --age
+      - name: Release loopback measurements
+        run: |
+          python3 benchmarks/run.py --concurrency 4 --out "$RUNNER_TEMP/benchmark.json"
+          python3 benchmarks/run.py --skip-build --concurrency 16 --bytes 16384 --calls 250 --delay-ms 10 --out "$RUNNER_TEMP/long.json"
+          python3 -B benchmarks/report.py "$RUNNER_TEMP/benchmark.json" >> "$GITHUB_STEP_SUMMARY"
+          python3 -B benchmarks/report.py "$RUNNER_TEMP/long.json" >> "$GITHUB_STEP_SUMMARY"
+      - run: python3 scripts/gateway_recovery.py target/release/connectllm

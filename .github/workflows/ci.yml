@@ -50,7 +50,22 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --all-features --locked
+      - name: Verify offline protocol evidence
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --all-features --locked | tee "$RUNNER_TEMP/connected-tests.log"
+          python3 scripts/conformance.py --log "$RUNNER_TEMP/connected-tests.log"
+          python3 -B benchmarks/report.py benchmarks/short-macos-arm64.json.gz --check-readme
+          python3 -B benchmarks/report.py benchmarks/delayed-macos-arm64.json.gz
+          cargo test --locked -p connectllm --example attempt_ledger
+      - name: Test engine features in isolation
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked -p connectllm-engine
+          cargo test --locked -p connectllm-engine --no-default-features
+          cargo test --locked -p connectllm-engine --no-default-features --features openai
+          cargo test --locked -p connectllm-engine --no-default-features --features anthropic
       - run: cargo test -p connectllm --no-default-features --doc --locked
       - run: cargo test -p connectllm --no-default-features --features openai --doc --locked
       - run: cargo run --locked -p connectllm-cli -- conformance

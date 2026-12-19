@@ -1,10 +1,44 @@
-# ConnectLLM 0.2.1 support matrix
+# ConnectLLM development support matrix
 
-What each operation and provider path supports in 0.2.1, and how it is guarded. The test suite
+What each operation and provider path supports in this checkout, and how it is guarded. The test suite
 runs offline against recorded fixtures, loopback services and SQLite. Live provider round trips
 are opt-in [smoke tests](providers-and-auth.md#skippable-live-provider-smoke-tests) and are not
 part of CI. A model's advertised capabilities, account, region and deployment can further
 restrict the adapter. See [provider setup](providers-and-auth.md) and [HTTP routes](gateway.md).
+
+<!-- conformance -->
+## Protocol coverage and evidence
+
+All rows support chat and streaming. Each offline link names a representative test.
+Live links lead to opt-in smoke tests. A live result depends on the deployment and test date.
+A dash means the adapter has no such operation. See the detailed limits below.
+
+| Adapter | Fidelity example | Caching | Embeddings | Batch | Offline | Live |
+| --- | --- | --- | --- | --- | --- | --- |
+| OpenAI Chat | Tools and parallel deltas | Usage reads | Yes | Chat lines | [Test](../crates/connectllm-engine/src/tests/protocol_regressions.rs#L179) | [Smoke](../crates/connectllm-engine/tests/live_smoke.rs#L51) |
+| OpenAI Responses | Reasoning ID, compaction, logprobs | Prompt key | Via Chat | Responses lines | [Test](../crates/connectllm-engine/src/tests/protocol_regressions.rs#L1114) | [Smoke](../crates/connectllm-engine/tests/live_smoke.rs#L28) |
+| Anthropic | Signed, empty and redacted thinking | TTL breakpoints | — | Messages | [Test](../crates/connectllm-engine/src/tests/preserved_thinking.rs#L461) | [Smoke](../crates/connectllm-engine/tests/live_smoke.rs#L80) |
+| Gemini Generate | Thought signatures, tools | Usage reads | Yes | Inline | [Test](../crates/connectllm-gateway/tests/gateway_e2e.rs#L1085) | [Smoke](../crates/connectllm-engine/tests/live_smoke.rs#L108) |
+| Gemini Interactions | Thought parts, stored steps | Provider-managed | — | — | [Test](../crates/connectllm-engine/src/tests/gemini_interactions.rs#L275) | — |
+| Vertex | Gemini dialect | Usage reads | Yes | GCS | [Test](../crates/connectllm-engine/src/tests/cloud_adapters_and_batch.rs#L612) | [Smoke](../crates/connectllm-engine/tests/live_smoke.rs#L168) |
+| Bedrock Converse | Reasoning, binary stream tools | Cache points | Selected models | S3 | [Test](../crates/connectllm-engine/src/tests/cloud_adapters_and_batch.rs#L270) | [Smoke](../crates/connectllm-engine/tests/live_smoke.rs#L140) |
+| Azure OpenAI | Deployment-dependent | Deployment-dependent | Chat adapter | Check deployment | [Test](../crates/connectllm-engine/src/tests/cloud_adapters_and_batch.rs#L447) | [Smoke](../crates/connectllm-engine/tests/live_smoke.rs#L201) |
+| Bedrock InvokeModel | Claude Messages, binary stream | Claude breakpoints | Via Converse | Via Converse | [Test](../crates/connectllm-engine/src/tests/bedrock_invoke.rs#L287) | — |
+| Ollama | Tool selection warnings | Runtime-specific | Yes | Local spool | [Test](../crates/connectllm-engine/src/tests/google_and_local.rs#L1770) | [Smoke](../crates/connectllm-engine/tests/live_smoke.rs#L322) |
+| LM Studio | Native reasoning and tools | Runtime-specific | Via compatibility API | Local spool | [Test](../crates/connectllm-engine/src/tests/conformance_protocols.rs#L1713) | [Smoke](../crates/connectllm-engine/tests/live_smoke.rs#L373) |
+| llama.cpp | Chat adapter, slots and router | Runtime-specific | Model-dependent | Local spool | [Test](../crates/connectllm-engine/tests/api_coverage.rs#L424) | — |
+| vLLM | Chat adapter, lifecycle | Runtime-specific | Model-dependent | Local spool | [Test](../crates/connectllm-engine/src/tests/model_discovery.rs#L4) | — |
+
+[Background budget](../crates/connectllm-gateway/tests/gateway_hardening.rs#L4125) · [Fallback charge](../crates/connectllm-engine/tests/attempt_accounting.rs#L560) · [Fallback quote](../crates/connectllm-gateway/src/metering.rs#L1231) · [Local headroom](../crates/connectllm-engine/tests/routing_and_streams.rs#L582) · [Response cache](../crates/connectllm-gateway/tests/gateway_hardening.rs#L4196) · [Stream error usage](../crates/connectllm-gateway/tests/gateway_hardening.rs#L4294) · [Stream clock](../crates/connectllm-engine/tests/attempt_accounting.rs#L650) · [Cooldown](../crates/connectllm-engine/tests/routing_and_streams.rs#L1113) · [VCR](../crates/connectllm-engine/tests/pipeline_and_security.rs#L364) · [Strict translation](../crates/connectllm-engine/tests/lmstudio_reasoning.rs#L199) · [Cache TTL](../crates/connectllm-engine/src/tests/protocol_regressions.rs#L780) · [OpenAI MCP approvals](../crates/connectllm-engine/src/tests/openai_wire.rs#L555) · [Anthropic MCP](../crates/connectllm-gateway/tests/gateway_e2e.rs#L1272) · [Batch](../crates/connectllm-engine/src/tests/cloud_adapters_and_batch.rs#L185) · [Gemini batch](../crates/connectllm-engine/tests/api_coverage.rs#L19) · [Stream cancellation](../crates/connectllm-gateway/tests/gateway_e2e.rs#L506)
+
+Regenerate with `python3 scripts/conformance.py --write`. CI checks linked offline tests against the all-features run.
+<!-- /conformance -->
+
+Run one live check explicitly with `python3 scripts/conformance.py --live live_ollama_local_chat`
+after setting `OLLAMA_URL` and `CONNECTLLM_OLLAMA_MODEL`. See `--help` for other provider tests.
+The wrapper reports a dated result, treats a skip as an unsuccessful check and suppresses raw
+provider output. Hosted tests can incur charges. Use a dedicated test account with provider
+limits. CI uses the offline tests and does not need provider credentials.
 
 ## Operations and policy
 
@@ -47,14 +81,14 @@ before applying a configuration in an embedded server.
 
 | Family and feature | Implemented paths | Boundaries to validate before deployment |
 | --- | --- | --- |
-| OpenAI Responses, `openai` | Native Responses chat, SSE, input count, discovery and optional batch | Batches run `/v1/responses` lines. Embeddings use Chat compatibility. No gateway response retrieval or cancellation. |
+| OpenAI Responses, `openai` | Native Responses chat, SSE, input count, discovery and optional batch | Batches run `/v1/responses` lines. Embeddings use Chat compatibility. Gateway retrieval, resume and cancellation cover tracked native background submissions for the owning key. |
 | OpenAI Chat, Azure and compatible hosts, `openai` | Chat, SSE, embedding, discovery and optional batch | Hosts differ by operation. Gateway embedding accepts text and float vectors. Azure Entra is an SDK option. |
 | Anthropic, `anthropic` | Messages, SSE, thinking, caching, tools, count and optional batch | Check signed reasoning and tool continuations on the exact deployed model. Native server tools differ from client functions. |
 | Gemini, `gemini` | Generation, SSE, count, embeddings, discovery and optional batch | Gateway `embedContent` rejects unsupported multipart and task options. |
 | Gemini Interactions, `gemini-interactions` | Chat and SSE through `/interactions`, background interactions, discovery and pass-through | Opt-in; no embeddings, count or batch (use `gemini`). Not stored unless asked or run in the background. No completion windows. A dropped foreground stream is a retryable error rather than a resume; a background stream resumes after a numeric `event_id` only. |
 | Vertex, `vertex` | Gemini-compatible chat, count, embedding, discovery and optional batch | Staged files and results need GCS configuration. Verify retention separately for batch. |
 | Bedrock, `bedrock` | Converse, EventStream, embedding, rerank, count, discovery and optional batch | No native gateway ingress. Batch requires a role and staging for local input and result download. |
-| Local runtimes, `local` | Discovery, chat and runtime-dependent lifecycle, counts, embeddings and rerank | llama.cpp and vLLM do not provide load/unload here. Remote runtimes require explicit trust. |
+| Local runtimes, `local` | Discovery, chat and runtime-dependent lifecycle, counts, embeddings and rerank | llama.cpp router mode supports load/unload. vLLM does not. Remote runtimes require explicit trust. |
 | In-process and extensions | Custom adapters, schema parsing, optional Tower, HF cache and VCR | Tower wraps unary chat. MCP configuration alone does not execute tools. |
 
 Native chat relays provider frames while observing terminal events for accounting. A stream
@@ -71,8 +105,8 @@ request bytes or validate every vendor extension.
   resolved model. The SDK snapshots portable JSONL once with a 256 MiB input limit, reading it
   row by row into a private temporary copy; that copy, not the caller's file, is checked,
   priced and submitted. Vertex AI and Bedrock stream the copy into staging one row at a time;
-  other providers decode the rows and serialize the provider request, which needs additional
-  memory. Lower provider limits still apply.
+  OpenAI and Anthropic encode one file row at a time but keep the encoded upload and ID set
+  in memory. Other providers can still materialize all rows. Lower provider limits still apply.
   External URIs cannot be inspected for content or quantity. A capped submission rejects them.
 - Use a tenant-specific spool or storage prefix and a stable, tenant-scoped idempotency key.
   The local spool checks content and locks the runner. A reused job incurs no second settlement.
@@ -158,7 +192,7 @@ public holidays, also off-peak, are estimated at the peak rate). Budget holds us
 the current and announced prices. Negotiated prices require operator validation.
 A test fails once a current entry is more than 120 days older than `CATALOG_REVIEWED`.
 Signatures authenticate catalog contents, and `verify_catalog_update` refuses a signed snapshot
-older than the loaded one. There is no invoice reconciliation.
+older than the loaded one. A [read-only invoice comparison](gateway.md#background-reservations-and-invoice-comparison) accepts operator-provided CSV totals. Scheduled CI checks the UTC review age.
 
 ## Limitations
 
