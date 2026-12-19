@@ -132,6 +132,28 @@ pub(crate) fn preflight_batch_submit(
     Ok(())
 }
 
+/// Validate portable rows while encoding. Only the encoded upload, IDs and
+/// current row remain live, rather than a second copy of the entire request IR.
+#[cfg(any(feature = "openai", feature = "anthropic"))]
+async fn encode_file_rows(
+    path: &Path,
+    caps: &BatchCapabilities,
+    endpoint: &str,
+    model: &str,
+    mut encode: impl FnMut(&BatchItem) -> Result<(), LlmError>,
+) -> Result<(), LlmError> {
+    let mut rows = crate::client::JsonlItemReader::open(path).await?;
+    let mut rules = BatchRowRules::new(caps, endpoint, model);
+    while let Some(mut item) = rows.next_item().await? {
+        if item.request.model.is_empty() {
+            model.clone_into(&mut item.request.model);
+        }
+        rules.check(&item)?;
+        encode(&item)?;
+    }
+    rules.finish()
+}
+
 /// The rules every row of a batch submission must follow, applied one row at a time so a JSONL
 /// file can be checked as it streams: each custom ID nonempty and unique, each row's model empty
 /// or the submission's, the rows within the endpoint's byte limit (counted as portable
@@ -349,24 +371,35 @@ pub(crate) fn build_anthropic_batch_submit_body(
     items: &[BatchItem],
 ) -> Result<Vec<u8>, LlmError> {
     let mut out = Vec::from(&b"{\"requests\":["[..]);
-    for (index, item) in items.iter().enumerate() {
-        let (params, _, _) = adapter.build_request_body(ctx, &item.request, false)?;
-        if index > 0 {
-            out.push(b',');
-        }
-        serde_json::to_writer(
-            &mut out,
-            &json!({
-                "custom_id": item.custom_id,
-                "params": params,
-            }),
-        )
-        .map_err(|err| {
-            LlmError::invalid_request(format!("failed encoding Anthropic batch request: {err}"))
-        })?;
+    for item in items {
+        append_anthropic_row(adapter, ctx, item, &mut out)?;
     }
     out.extend_from_slice(b"]}");
     Ok(out)
+}
+
+#[cfg(feature = "anthropic")]
+fn append_anthropic_row(
+    adapter: &AnthropicAdapter,
+    ctx: &CallContext,
+    item: &BatchItem,
+    out: &mut Vec<u8>,
+) -> Result<(), LlmError> {
+    let (params, _, _) = adapter.build_request_body(ctx, &item.request, false)?;
+    if out.last() != Some(&b'[') {
+        out.push(b',');
+    }
+    serde_json::to_writer(
+        &mut *out,
+        &json!({
+            "custom_id": item.custom_id,
+            "params": params,
+        }),
+    )
+    .map_err(|err| {
+        LlmError::invalid_request(format!("failed encoding Anthropic batch request: {err}"))
+    })?;
+    Ok(())
 }
 
 #[cfg(feature = "anthropic")]
@@ -505,24 +538,40 @@ impl BatchModel for AnthropicAdapter {
         req: BatchSubmitRequest,
     ) -> BoxFuture<'a, Result<BatchJob, LlmError>> {
         Box::pin(async move {
-            let mut req = req;
-            if let BatchInput::JsonlPath { path } = &req.input {
-                req.input = BatchInput::Inline {
-                    items: load_jsonl_items(path, &req.model).await?,
-                };
-            }
             let caps = self.batch_capabilities(&req.model);
             preflight_batch_submit(ctx, &caps, &self.endpoint_id, &req)?;
-
-            let BatchInput::Inline { items } = &req.input else {
-                unreachable!("caught by preflight")
-            };
-            let items = without_refusal_fallbacks(ctx, &self.endpoint_id, items)?;
             let mut betas = Vec::new();
-            for item in items.iter() {
-                self.collect_betas(&item.request, &mut betas);
-            }
-            let body_bytes = build_anthropic_batch_submit_body(self, ctx, &items)?;
+            let body_bytes = match &req.input {
+                BatchInput::Inline { items } => {
+                    let items = without_refusal_fallbacks(ctx, &self.endpoint_id, items)?;
+                    for item in items.iter() {
+                        self.collect_betas(&item.request, &mut betas);
+                    }
+                    build_anthropic_batch_submit_body(self, ctx, &items)?
+                }
+                BatchInput::JsonlPath { path } => {
+                    let mut body = Vec::from(&br#"{"requests":["#[..]);
+                    encode_file_rows(path, &caps, &self.endpoint_id, &req.model, |item| {
+                        let row = without_refusal_fallbacks(
+                            ctx,
+                            &self.endpoint_id,
+                            std::slice::from_ref(item),
+                        )?;
+                        self.collect_betas(&row[0].request, &mut betas);
+                        append_anthropic_row(self, ctx, &row[0], &mut body)?;
+                        if caps.max_bytes.is_some_and(|n| body.len() as u64 > n) {
+                            return Err(LlmError::invalid_request(
+                                "encoded Anthropic batch exceeds byte limit",
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                    body.extend_from_slice(b"]}");
+                    body
+                }
+                _ => unreachable!("caught by preflight"),
+            };
             if caps.max_bytes.is_some_and(|n| body_bytes.len() as u64 > n) {
                 return Err(LlmError::invalid_request(
                     "encoded Anthropic batch exceeds byte limit",
@@ -783,12 +832,21 @@ pub(crate) fn encode_openai_batch_jsonl<C: OpenAiBatchCodec>(
 /// A `multipart/form-data` Files API upload with `purpose=batch` and one file part, whose
 /// content `write_file` appends in place, so the JSONL is never held twice.
 #[cfg(feature = "openai")]
+#[cfg(all(test, feature = "anthropic", feature = "bedrock", feature = "vertex"))]
 pub(crate) fn build_multipart_batch_upload<E>(
     boundary: &str,
     filename: &str,
     capacity_hint: usize,
     write_file: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
 ) -> Result<Vec<u8>, E> {
+    let mut buf = multipart_header(boundary, filename, capacity_hint);
+    write_file(&mut buf)?;
+    finish_multipart(&mut buf, boundary);
+    Ok(buf)
+}
+
+#[cfg(feature = "openai")]
+fn multipart_header(boundary: &str, filename: &str, capacity_hint: usize) -> Vec<u8> {
     let mut buf = Vec::with_capacity(capacity_hint + 256);
     buf.extend_from_slice(
         format!(
@@ -802,9 +860,11 @@ pub(crate) fn build_multipart_batch_upload<E>(
         )
         .as_bytes(),
     );
-    write_file(&mut buf)?;
+    buf
+}
+#[cfg(feature = "openai")]
+fn finish_multipart(buf: &mut Vec<u8>, boundary: &str) {
     buf.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    Ok(buf)
 }
 
 #[cfg(feature = "openai")]
@@ -945,13 +1005,8 @@ fn openai_batch_capabilities() -> BatchCapabilities {
 async fn openai_submit_batch<C: OpenAiBatchCodec>(
     codec: &C,
     ctx: &CallContext,
-    mut req: BatchSubmitRequest,
+    req: BatchSubmitRequest,
 ) -> Result<BatchJob, LlmError> {
-    if let BatchInput::JsonlPath { path } = &req.input {
-        req.input = BatchInput::Inline {
-            items: load_jsonl_items(path, &req.model).await?,
-        };
-    }
     let endpoint_id = codec.batch_endpoint_id();
     let caps = openai_batch_capabilities();
     preflight_batch_submit(ctx, &caps, endpoint_id, &req)?;
@@ -964,24 +1019,41 @@ async fn openai_submit_batch<C: OpenAiBatchCodec>(
              window (got {window}h)"
         )));
     }
-    let BatchInput::Inline { items } = &req.input else {
-        unreachable!("caught by preflight")
-    };
-
     let boundary = format!(
         "connectllm-boundary-{}",
         sha256_hex(req.idempotency_key.as_bytes())
     );
-    // The JSONL is encoded straight into the multipart body: one copy of the input in memory.
-    let multipart_body = build_multipart_batch_upload(&boundary, "batch_input.jsonl", 0, |buf| {
-        let len = encode_openai_batch_jsonl_into(codec, ctx, items, buf)?;
-        if caps.max_bytes.is_some_and(|n| len > n) {
+    let mut multipart_body = multipart_header(&boundary, "batch_input.jsonl", 0);
+    let start = multipart_body.len();
+    let mut encode = |item: &BatchItem| {
+        encode_openai_batch_jsonl_into(
+            codec,
+            ctx,
+            std::slice::from_ref(item),
+            &mut multipart_body,
+        )?;
+        if caps
+            .max_bytes
+            .is_some_and(|n| (multipart_body.len() - start) as u64 > n)
+        {
             return Err(LlmError::invalid_request(
                 "encoded OpenAI batch exceeds byte limit",
             ));
         }
         Ok(())
-    })?;
+    };
+    match &req.input {
+        BatchInput::Inline { items } => {
+            for item in items {
+                encode(item)?;
+            }
+        }
+        BatchInput::JsonlPath { path } => {
+            encode_file_rows(path, &caps, endpoint_id, &req.model, encode).await?
+        }
+        _ => unreachable!("caught by preflight"),
+    }
+    finish_multipart(&mut multipart_body, &boundary);
     let files_url = codec.batch_resource_url("/files")?;
     let headers = vec![(
         "content-type".into(),

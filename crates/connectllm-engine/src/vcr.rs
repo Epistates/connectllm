@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::io::{AsyncWriteExt, BufWriter};
 
 static VCR_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -83,6 +84,57 @@ pub struct VcrInterceptor {
     dir: PathBuf,
     mode: VcrMode,
     pacing: StreamPacing,
+}
+
+/// Private staging file, never visible to readers as a completed recording.
+struct Staging(PathBuf);
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+struct Recorder {
+    writer: BufWriter<tokio::fs::File>,
+    stage: Staging,
+    first: bool,
+}
+impl Recorder {
+    async fn start(vcr: &VcrInterceptor, key: &str) -> std::io::Result<Self> {
+        tokio::fs::create_dir_all(&vcr.dir).await?;
+        let seq = VCR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = vcr
+            .dir
+            .join(format!("{key}.{}.{seq}.json.tmp", std::process::id()));
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut writer = BufWriter::new(opts.open(&path).await?);
+        let stage = Staging(path);
+        writer
+            .write_all(
+                format!(r#"{{"kind":"chat_stream","request_hash":"{key}","events":["#).as_bytes(),
+            )
+            .await?;
+        Ok(Self {
+            writer,
+            stage,
+            first: true,
+        })
+    }
+    async fn push(&mut self, event: &StreamEvent) -> std::io::Result<()> {
+        if !self.first {
+            self.writer.write_all(b",").await?;
+        }
+        self.first = false;
+        self.writer.write_all(&serde_json::to_vec(event)?).await
+    }
+    async fn commit(mut self, path: PathBuf) -> std::io::Result<()> {
+        self.writer.write_all(b"]}").await?;
+        self.writer.flush().await?;
+        drop(self.writer);
+        tokio::fs::rename(&self.stage.0, path).await
+    }
 }
 
 impl VcrInterceptor {
@@ -332,21 +384,26 @@ impl Interceptor for VcrInterceptor {
             // consumers stop polling after the terminal event, so waiting for the end of the
             // stream would never record anything.
             let recorded = async_stream::stream! {
-                let mut collected = Vec::new();
+                let mut recording = match Recorder::start(&vcr, &key).await {
+                    Ok(r) => Some(r),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed opening stream cassette");
+                        None
+                    }
+                };
                 while let Some(item) = upstream.next().await {
                     match item {
                         Ok(ev) => {
                             let terminal = matches!(ev, StreamEvent::MessageEnd { .. });
-                            collected.push(ev.clone());
+                            if let Some(r) = &mut recording && let Err(err) = r.push(&ev).await {
+                                tracing::warn!(error=%err,"failed staging stream cassette");
+                                recording = None;
+                            }
                             if terminal {
-                                if let Err(err) = vcr.write_cassette(
-                                    &key,
-                                    &VcrCassette::ChatStream {
-                                        request_hash: key.clone(),
-                                        events: std::mem::take(&mut collected),
-                                    },
-                                ).await {
-                                    tracing::warn!(cassette = key.as_str(), error = %err, "failed to record VCR stream cassette");
+                                if let Some(r) = recording.take()
+                                    && let Err(err) = r.commit(vcr.cassette_path(&key)).await
+                                {
+                                    tracing::warn!(error=%err,"failed publishing stream cassette");
                                 }
                                 yield Ok(ev);
                                 return;

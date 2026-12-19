@@ -385,6 +385,18 @@ async fn vcr_records_and_replays_unary_and_paced_stream_without_upstream() {
         mode: MockBehavior::SlowStream(2),
     });
     let rec_stream_client = client_with_mock(stream_mock, vec![rec_vcr]);
+    // A cancelled recording leaves neither a visible cassette nor a staging file.
+    let mut cancelled = rec_stream_client
+        .chat_stream(&ctx, req.clone())
+        .await
+        .unwrap();
+    cancelled.next().await.unwrap().unwrap();
+    drop(cancelled);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "only the unary cassette"
+    );
     let mut s = rec_stream_client
         .chat_stream(&ctx, req.clone())
         .await
