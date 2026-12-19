@@ -137,6 +137,10 @@ pub struct EndpointEntry {
     /// The wire protocol. Smart routing uses it to decide which model families the endpoint
     /// serves when it cannot list its models.
     pub protocol: WireProtocol,
+    /// Deployment-specific automatic prompt cache hints.
+    pub prompt_cache: crate::PromptCache,
+    /// Nonempty for a deployment with an explicit inventory.
+    pub declared_models: BTreeMap<String, ModelCapabilities>,
     /// A label for a [`WireProtocol::Custom`] endpoint's protocol. Only informational.
     pub custom_protocol: Option<String>,
     /// Chat completions, unary and streaming.
@@ -177,12 +181,58 @@ pub struct EndpointEntry {
 }
 
 impl EndpointEntry {
+    /// Validate constraints declared by a deployment manifest before dispatch.
+    /// Undeclared endpoints keep their adapter's normal validation.
+    pub fn check_declared_chat(
+        &self,
+        model: &str,
+        req: &ChatRequest,
+        stream: bool,
+    ) -> Result<(), LlmError> {
+        use connectllm_core::{CapabilityLevel::Unsupported, ResponseFormat};
+        if self.declared_models.is_empty() {
+            return Ok(());
+        }
+        let caps = self
+            .declared_models
+            .get(model)
+            .ok_or_else(|| LlmError::unsupported("declared model", &self.id, model))?;
+        let why = if stream && caps.streaming == Unsupported {
+            Some("streaming")
+        } else if (!req.tools.is_empty() || req.tool_choice.is_some()) && caps.tools == Unsupported
+        {
+            Some("tools")
+        } else if matches!(req.response_format, Some(ResponseFormat::JsonSchema { .. }))
+            && caps.json_schema == Unsupported
+        {
+            Some("structured output")
+        } else if req
+            .max_output_tokens
+            .is_some_and(|n| caps.max_output_tokens > 0 && u64::from(n) > caps.max_output_tokens)
+        {
+            Some("requested output allowance")
+        } else {
+            None
+        };
+        if let Some(feature) = why {
+            return Err(LlmError::unsupported(feature, &self.id, model));
+        }
+        Ok(())
+    }
+
     /// An entry with no capabilities, not ZDR and not local.
     pub fn new(id: impl Into<String>, protocol: WireProtocol) -> Self {
         Self {
             id: id.into(),
             protocol,
             custom_protocol: None,
+            declared_models: Default::default(),
+            prompt_cache: match protocol {
+                WireProtocol::AnthropicMessages
+                | WireProtocol::BedrockConverse
+                | WireProtocol::BedrockInvoke => crate::PromptCache::Breakpoint,
+                _ => crate::PromptCache::Implicit,
+            },
             chat: None,
             embeddings: None,
             batch: None,
@@ -258,7 +308,8 @@ impl EndpointEntry {
     }
 
     #[cfg(feature = "openai")]
-    fn openai_chat(id: String, adapter: Arc<OpenAiChatAdapter>) -> Self {
+    /// Register a compatible Chat adapter with transport accounting and discovery.
+    pub fn openai_chat(id: String, adapter: Arc<OpenAiChatAdapter>) -> Self {
         let entry = Self::new(id, WireProtocol::OpenAiChat)
             .with_billing_geo(openai_residency_geo(&adapter.base_url))
             .with_chat(adapter.clone())
@@ -705,7 +756,7 @@ pub trait ProviderPlugin: Send + Sync {
 
     /// Builds the endpoint entry for endpoint `id`. `transport` is the client's shared HTTP
     /// transport; use it so the endpoint shares the connection pool and transport settings.
-    /// The returned entry's `id` is the key the endpoint is registered under.
+    /// The returned entry must use the supplied `id`.
     fn register(&self, id: String, transport: &HttpTransport) -> Result<EndpointEntry, LlmError>;
 }
 
@@ -813,6 +864,10 @@ pub struct ChatRoutePreview {
 
 #[derive(Clone)]
 struct EndpointRouter {
+    declared_ids: std::collections::HashSet<String>,
+    cache_policy: crate::CachePolicy,
+    affinity: bool,
+    prefixes: Arc<crate::cache_policy::PrefixHistory>,
     endpoints: Arc<BTreeMap<String, EndpointEntry>>,
     pii_policy: PiiPolicy,
     local_thresholds: LocalRoutingThresholds,
@@ -931,6 +986,17 @@ impl EndpointRouter {
                 .as_ref()
                 .and_then(|r| r.base_model.as_deref())
                 .unwrap_or(model);
+            if !self.accepts_model(entry, base) {
+                return false;
+            }
+            if capability == "embeddings"
+                && entry
+                    .declared_models
+                    .get(base)
+                    .is_some_and(|c| c.embeddings == connectllm_core::CapabilityLevel::Unsupported)
+            {
+                return false;
+            }
             has_capability(entry, base, needs_retention)
         };
         match &ctx.routing {
@@ -1014,6 +1080,14 @@ impl EndpointRouter {
                         })?;
                 let pinned_model = resolve_pinned_model(entry, model, virtual_route.as_ref())?;
                 pii.check_pinned(entry, "", &pinned_model)?;
+                if !self.accepts_model(entry, &pinned_model) {
+                    return Err(LlmError::unsupported(
+                        "declared endpoint",
+                        endpoint,
+                        pinned_model,
+                    ));
+                }
+                entry.check_declared_chat(&pinned_model, req, false)?;
                 if !compatible(entry) {
                     return Err(LlmError::unsupported(
                         "Responses compaction replay",
@@ -1055,6 +1129,8 @@ impl EndpointRouter {
                         let model = real_chain_model(ep_id, chain_model)?;
                         if let Some(ep) = self.endpoints.get(ep_id)
                             && ep.chat.is_some()
+                            && self.accepts_model(ep, &model)
+                            && ep.check_declared_chat(&model, req, false).is_ok()
                             && compatible(ep)
                             && constraint.allows(ep)
                             && resolve_pinned_model(ep, chain_model, None).is_ok()
@@ -1080,10 +1156,13 @@ impl EndpointRouter {
                             prov
                         }),
                     })?;
-                    let candidates = self
-                        .endpoints
-                        .values()
-                        .filter(|ep| ep.chat.is_some() && compatible(ep) && constraint.allows(ep));
+                    let candidates = self.endpoints.values().filter(|ep| {
+                        ep.chat.is_some()
+                            && self.accepts_model(ep, &model)
+                            && ep.check_declared_chat(&model, req, false).is_ok()
+                            && compatible(ep)
+                            && constraint.allows(ep)
+                    });
                     raw_candidates = candidates
                         .map(|ep| (ep.id.clone(), model.clone()))
                         .collect();
@@ -1170,6 +1249,22 @@ impl EndpointRouter {
                     .collect::<Vec<_>>()
                     .await;
                 scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                if self.affinity
+                    && scored.len() > 1
+                    && scored.iter().all(|(_, _, model)| model == &scored[0].2)
+                    && let Some(key) = req
+                        .cache_affinity_key
+                        .as_ref()
+                        .map(|k| sha256(k.as_bytes()))
+                        .or_else(|| crate::cache_policy::prefix(req))
+                {
+                    scored.sort_by_cached_key(|(rank, id, _)| {
+                        (
+                            *rank,
+                            std::cmp::Reverse(sha256(&[key.as_slice(), id.as_bytes()].concat())),
+                        )
+                    });
+                }
                 Ok(scored.into_iter().map(|(_, e, m)| (e, m)).collect())
             }
             SmartStrategy::Fastest | SmartStrategy::FirstToken | SmartStrategy::Completion => {
@@ -1271,10 +1366,23 @@ impl EndpointRouter {
         }
     }
 
+    fn accepts_model(&self, ep: &EndpointEntry, model: &str) -> bool {
+        if !ep.declared_models.is_empty() {
+            return ep.declared_models.contains_key(model);
+        }
+        !self.declared_ids.contains(model)
+    }
+
     /// Whether `ep` serves `model`: by its discovered model list when it has discovery or a
     /// local lifecycle and the listing succeeds, otherwise by the catalog (the model is known
     /// and belongs to a provider family this endpoint's protocol serves).
     async fn serves(&self, ctx: &CallContext, ep: &EndpointEntry, model: &str) -> bool {
+        if !self.accepts_model(ep, model) {
+            return false;
+        }
+        if !ep.declared_models.is_empty() {
+            return true;
+        }
         if (ep.discovery.is_some() || ep.lifecycle.is_some())
             && let Some(ids) = self.discovery.served_models(ctx, ep).await
         {
@@ -1463,6 +1571,12 @@ fn resolve_pinned_model(
             ))
         })?,
     };
+    if !entry.declared_models.is_empty() && !entry.declared_models.contains_key(&pinned_model) {
+        return Err(invalid(format!(
+            "model `{pinned_model}` not declared by `{}`",
+            entry.id
+        )));
+    }
     if let Some(base) = request_route.and_then(|r| r.base_model.as_deref())
         && base != pinned_model
     {
@@ -1943,7 +2057,9 @@ impl ChatModel for EndpointRouter {
                 if !note_upstream_attempt() {
                     break;
                 }
-                let routed_req = req.for_target(model, idx + 1 == targets.len());
+                let mut routed_req = req.for_target(model, idx + 1 == targets.len());
+                self.prefixes
+                    .prepare(self.cache_policy, &self.catalog, entry, &mut routed_req);
                 let attempt = self.admit(ctx, entry, &routed_req).await?;
                 let (mut attempt, result) =
                     crate::accounting::dispatch(attempt, chat_impl.chat(ctx, routed_req)).await;
@@ -2007,6 +2123,18 @@ impl ChatModel for EndpointRouter {
     ) -> BoxFuture<'a, Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError>> {
         Box::pin(async move {
             let mut targets = self.skip_cooling(self.resolve_targets(ctx, &req, false).await?)?;
+            targets.retain(|(id, model)| {
+                self.endpoints[id]
+                    .check_declared_chat(model, &req, true)
+                    .is_ok()
+            });
+            if targets.is_empty() {
+                return Err(LlmError::unsupported(
+                    "streaming",
+                    "declared endpoints",
+                    &req.model,
+                ));
+            }
             if !ctx.allow_retries {
                 targets.truncate(1);
             }
@@ -2024,7 +2152,9 @@ impl ChatModel for EndpointRouter {
                 if !note_upstream_attempt() {
                     break;
                 }
-                let routed_req = req.for_target(model, !more_candidates);
+                let mut routed_req = req.for_target(model, !more_candidates);
+                self.prefixes
+                    .prepare(self.cache_policy, &self.catalog, entry, &mut routed_req);
                 let attempt = self.admit(ctx, entry, &routed_req).await?;
                 let (mut attempt, result) =
                     crate::accounting::dispatch(attempt, chat_impl.chat_stream(ctx, routed_req))
@@ -2570,11 +2700,26 @@ impl Client {
     /// endpoint, see
     /// [`observe_context_window`](Self::observe_context_window).
     pub fn capabilities(&self, endpoint: &str, model: &str) -> Option<ModelCapabilities> {
+        if !self.accepts_model(endpoint, model) {
+            return None;
+        }
         self.endpoints
             .get(endpoint)
-            .and_then(|e| e.chat.as_ref())
-            .and_then(|c| c.capabilities(model))
+            .and_then(|e| {
+                if e.declared_models.is_empty() {
+                    e.chat.as_ref()?.capabilities(model)
+                } else {
+                    e.declared_models.get(model).cloned()
+                }
+            })
             .map(|caps| self.with_observed_window(endpoint, model, caps))
+    }
+
+    /// Whether the configured model inventory allows this endpoint and model.
+    pub fn accepts_model(&self, id: &str, model: &str) -> bool {
+        self.endpoints
+            .get(id)
+            .is_some_and(|ep| self.router.accepts_model(ep, model))
     }
 
     fn with_observed_window(
@@ -3726,7 +3871,7 @@ impl Client {
         }
     }
 
-    /// Queries live available models for a single registered endpoint, enriching missing
+    /// Lists the declared inventory when present, otherwise queries live models, enriching missing
     /// capability metadata from [`Self::catalog()`].
     pub async fn list_models(
         &self,
@@ -3741,7 +3886,21 @@ impl Client {
                 LlmError::invalid_request(format!("unknown endpoint `{endpoint}`"))
             })?;
             let fut = async {
-                let mut models = if let Some(discovery) = &entry.discovery {
+                let mut models = if !entry.declared_models.is_empty() {
+                    entry
+                        .declared_models
+                        .iter()
+                        .map(|(id, caps)| {
+                            let mut model = DiscoveredModel::default();
+                            model.id = id.clone();
+                            model.supports_chat = entry.chat.is_some();
+                            model.supports_embeddings = entry.embeddings.is_some()
+                                && caps.embeddings != CapabilityLevel::Unsupported;
+                            model.supports_tools = Some(caps.tools != CapabilityLevel::Unsupported);
+                            model
+                        })
+                        .collect()
+                } else if let Some(discovery) = &entry.discovery {
                     discovery.list_models(ctx).await?
                 } else if let Some(lifecycle) = &entry.lifecycle {
                     lifecycle
@@ -3757,6 +3916,7 @@ impl Client {
                         "",
                     ));
                 };
+                models.retain(|m| self.router.accepts_model(entry, &m.id));
                 self.enrich_discovered_models(endpoint, &mut models);
                 Ok(models)
             };
@@ -3791,7 +3951,10 @@ impl Client {
     ) -> Vec<(String, String)> {
         let checks = chain.iter().map(|(id, model)| async move {
             let ep = self.endpoints.get(id)?;
-            if ep.discovery.is_none() && ep.lifecycle.is_none()
+            if !self.router.accepts_model(ep, model) {
+                return None;
+            }
+            if ep.declared_models.is_empty() && ep.discovery.is_none() && ep.lifecycle.is_none()
                 || self.router.serves(ctx, ep, model).await
             {
                 Some((id.clone(), model.clone()))
@@ -3806,7 +3969,7 @@ impl Client {
             .await
     }
 
-    /// Concurrently discovers live models across all registered endpoints that support
+    /// Lists declared inventories and concurrently discovers models on other endpoints with
     /// [`ModelDiscovery`] or [`ModelLifecycle`], isolating per-endpoint errors.
     pub async fn list_all_models(
         &self,
@@ -3815,7 +3978,11 @@ impl Client {
         let endpoint_ids: Vec<String> = self
             .endpoints
             .iter()
-            .filter(|(_, entry)| entry.discovery.is_some() || entry.lifecycle.is_some())
+            .filter(|(_, entry)| {
+                !entry.declared_models.is_empty()
+                    || entry.discovery.is_some()
+                    || entry.lifecycle.is_some()
+            })
             .map(|(id, _)| id.clone())
             .collect();
         let futs = endpoint_ids.into_iter().map(|id| async move {
@@ -3963,6 +4130,8 @@ impl ChatModel for Client {
 /// the signer's host policy is not checked against it until the first request, which fails if
 /// the policy does not allow the host.
 pub struct ClientBuilder {
+    cache_policy: crate::CachePolicy,
+    affinity: bool,
     attempt_sink: Option<AttemptSink>,
     duplicate_id: Option<String>,
     transport_config: TransportConfig,
@@ -4003,6 +4172,8 @@ impl ClientBuilder {
     /// retries with [`RetryPolicy::default`](crate::interceptor::RetryPolicy)).
     pub fn new() -> Self {
         Self {
+            cache_policy: Default::default(),
+            affinity: true,
             attempt_sink: None,
             transport_config: TransportConfig::default(),
             transport: None,
@@ -4048,11 +4219,72 @@ impl ClientBuilder {
         self
     }
 
+    /// Configure automatic prompt hints without changing caller-supplied hints.
+    pub fn with_cache_policy(mut self, policy: crate::CachePolicy) -> Self {
+        self.cache_policy = policy;
+        self
+    }
+
+    /// Use stable prefix affinity among equally ready replicas of the same model.
+    pub fn with_cache_affinity(mut self, enabled: bool) -> Self {
+        self.affinity = enabled;
+        self
+    }
+
+    /// Declare support for generated prompt hints on one deployment.
+    pub fn set_prompt_cache(
+        mut self,
+        id: &str,
+        mode: crate::PromptCache,
+    ) -> Result<Self, LlmError> {
+        self.endpoints
+            .get_mut(id)
+            .ok_or_else(|| LlmError::invalid_request("unknown prompt cache endpoint"))?
+            .prompt_cache = mode;
+        Ok(self)
+    }
+
     /// Uses `catalog` for routing, pricing and capability lookups instead of
     /// [`Catalog::builtin`].
     pub fn with_catalog(mut self, catalog: Arc<Catalog>) -> Self {
         self.catalog = Some(catalog);
         self
+    }
+
+    /// Add new model IDs, capabilities and rates without replacing existing prices.
+    /// An explicit inventory limits this endpoint to those models for chat routing.
+    pub fn with_endpoint_models(
+        mut self,
+        id: &str,
+        models: impl IntoIterator<Item = CatalogModelEntry>,
+    ) -> Result<Self, LlmError> {
+        let ep = self
+            .endpoints
+            .get_mut(id)
+            .ok_or_else(|| LlmError::invalid_request("unknown model endpoint"))?;
+        let catalog = self
+            .catalog
+            .take()
+            .unwrap_or_else(|| Arc::new(Catalog::builtin()));
+        let mut snapshot = catalog.to_snapshot(catalog.generated_at());
+        for model in models {
+            if model.id.trim().is_empty()
+                || !model.aliases.is_empty()
+                || parse_virtual_route(&model.id).is_some()
+                || catalog.resolve(&model.id).is_some()
+                || snapshot.models.contains_key(&model.id)
+            {
+                return Err(LlmError::invalid_request(format!(
+                    "endpoint `{id}` requires a new, unique model ID without aliases: `{}`",
+                    model.id
+                )));
+            }
+            ep.declared_models
+                .insert(model.id.clone(), model.capabilities.clone());
+            snapshot.models.insert(model.id.clone(), model);
+        }
+        self.catalog = Some(Arc::new(Catalog::from_snapshot(snapshot)));
+        Ok(self)
     }
 
     /// Uses `ewma` to record and rank endpoint latency, for example a tracker loaded from disk
@@ -4162,14 +4394,21 @@ impl ClientBuilder {
     ///
     /// # Errors
     ///
-    /// The transport build error, or whatever [`ProviderPlugin::register`] returns.
+    /// Returns an error on transport or registration failure or a mismatched endpoint ID.
     pub fn with_plugin(
         mut self,
         id: impl Into<String>,
         plugin: &dyn ProviderPlugin,
     ) -> Result<Self, LlmError> {
         let transport = self.http_transport()?;
-        let entry = plugin.register(id.into(), &transport)?;
+        let id = id.into();
+        let entry = plugin.register(id.clone(), &transport)?;
+        if entry.id != id {
+            return Err(LlmError::invalid_request(format!(
+                "plugin `{}` registered a different endpoint id than `{id}`",
+                plugin.name()
+            )));
+        }
         if self.endpoints.contains_key(&entry.id) {
             self.duplicate_id = Some(entry.id.clone());
         }
@@ -4197,12 +4436,13 @@ impl ClientBuilder {
             transport.clone(),
             signer.clone(),
         );
+        let key_supported = base_url.trim_end_matches('/') == "https://api.openai.com/v1";
         let adapter = OpenResponsesAdapter::new(id.clone(), base_url, transport, signer);
-        Ok(self.register_endpoint(EndpointEntry::open_responses(
-            id,
-            Arc::new(adapter),
-            Arc::new(compat),
-        )))
+        let mut entry = EndpointEntry::open_responses(id, Arc::new(adapter), Arc::new(compat));
+        if key_supported {
+            entry.prompt_cache = crate::PromptCache::Key;
+        }
+        Ok(self.register_endpoint(entry))
     }
 
     /// Registers an OpenAI Chat Completions endpoint at `base_url`: chat, embeddings, model
@@ -4248,6 +4488,9 @@ impl ClientBuilder {
         )
         .with_max_tokens_field(max_tokens_field);
         let mut entry = EndpointEntry::openai_chat(id.clone(), Arc::new(adapter));
+        if base_url.trim_end_matches('/') == "https://api.openai.com/v1" {
+            entry.prompt_cache = crate::PromptCache::Key;
+        }
         if rerank {
             entry.rerank = Some(Arc::new(HttpRerankAdapter::new(
                 id, base_url, transport, signer,
@@ -5100,6 +5343,13 @@ impl ClientBuilder {
 
         let windows = Arc::new(ObservedWindows::new(self.learn_windows));
         let router = Arc::new(EndpointRouter {
+            declared_ids: endpoints
+                .values()
+                .flat_map(|ep| ep.declared_models.keys().cloned())
+                .collect(),
+            cache_policy: self.cache_policy,
+            affinity: self.affinity,
+            prefixes: Default::default(),
             endpoints: endpoints.clone(),
             pii_policy: self.pii_policy,
             local_thresholds: self.local_thresholds,

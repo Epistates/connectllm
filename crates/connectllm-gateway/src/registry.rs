@@ -28,7 +28,48 @@ pub struct ProviderRegistry {
     factories: BTreeMap<String, Arc<dyn EndpointFactory>>,
 }
 
+struct PluginFactory<P>(P);
+impl<P: connectllm_engine::ProviderPlugin> EndpointFactory for PluginFactory<P> {
+    fn build(
+        &self,
+        ep: &EndpointConfig,
+        builder: ClientBuilder,
+    ) -> Result<ClientBuilder, LlmError> {
+        if !ep.extra.is_empty()
+            || !ep.base_url.is_empty()
+            || ep.auth_env.is_some()
+            || ep.auth_header.is_some()
+            || !ep.allowed_hosts.is_empty()
+        {
+            return Err(LlmError::invalid_request(
+                "preconfigured plugins own their URL and auth. Use EndpointFactory for deployment-specific settings",
+            ));
+        }
+        builder.with_plugin(&ep.id, &self.0)
+    }
+}
+
 impl ProviderRegistry {
+    /// Reuse a preconfigured SDK plugin as a protocol. Refuse to replace an existing factory.
+    pub fn with_plugin<P: connectllm_engine::ProviderPlugin + 'static>(
+        mut self,
+        plugin: P,
+    ) -> Result<Self, LlmError> {
+        let name = plugin.name().to_owned();
+        if name.trim().is_empty() || self.has_protocol(&name) {
+            return Err(LlmError::invalid_request(format!(
+                "duplicate or empty plugin name `{name}`"
+            )));
+        }
+        self.register(name, Arc::new(PluginFactory(plugin)));
+        Ok(self)
+    }
+
+    /// Protocols available in this build, in stable lexical order.
+    pub fn protocols(&self) -> impl Iterator<Item = &str> {
+        self.factories.keys().map(String::as_str)
+    }
+
     /// An empty registry with no protocols.
     pub fn new() -> Self {
         Self::default()
@@ -130,6 +171,18 @@ impl ProviderRegistry {
                 .build(ep, builder)?
                 .set_endpoint_flags(&ep.id, ep.zdr, ep.local.then_some(true))?
                 .set_endpoint_billing(&ep.id, ep.billable)?;
+            if !ep.models.is_empty() {
+                let models = ep
+                    .models
+                    .iter()
+                    .map(|(id, m)| m.entry(id, &ep.id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(LlmError::invalid_request)?;
+                builder = builder.with_endpoint_models(&ep.id, models)?;
+            }
+            if let Some(mode) = ep.prompt_cache {
+                builder = builder.set_prompt_cache(&ep.id, mode)?;
+            }
         }
         Ok(builder)
     }

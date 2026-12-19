@@ -125,5 +125,7 @@ pub mod prelude {
     pub use connectllm_engine::auth::{BearerAuthSigner, HeaderAuthSigner, NoAuthSigner};
     pub use connectllm_engine::pii::PiiPolicy;
     pub use connectllm_engine::transport::TransportConfig;
-    pub use connectllm_engine::{Client, ClientBuilder};
+    pub use connectllm_engine::{
+        CachePolicy, Client, ClientBuilder, EndpointEntry, PromptCache, ProviderPlugin,
+    };
 }

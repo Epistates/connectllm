@@ -713,6 +713,8 @@ async fn get_metrics(
         }
     }
     let mut payload = state.metrics.render_prometheus();
+    #[cfg(feature = "response-cache")]
+    state.responses.metrics(&mut payload);
     payload.push_str(&format!(
         "\nconnectllm_ledger_queue_depth {}\nconnectllm_ledger_ready {}\n",
         state.ledger.backlog(),
@@ -825,6 +827,15 @@ async fn fetch_models(state: &GatewayState) -> Vec<Value> {
         }
     }
 
+    let only_declared = !state.client.endpoints().is_empty()
+        && state
+            .client
+            .endpoints()
+            .values()
+            .all(|ep| !ep.declared_models.is_empty());
+    if only_declared {
+        return data;
+    }
     for m in state.client.catalog().all_models() {
         if seen_ids.insert(m.id.clone()) {
             data.push(json!({
@@ -929,7 +940,7 @@ struct Route {
     /// Set for a background Responses submission.
     background: Option<BackgroundSubmit>,
     #[cfg(feature = "response-cache")]
-    cache_key: Option<String>,
+    cache_access: Option<cache::Access>,
 }
 
 /// Applies the key's model and endpoint allowlists and the local/ZDR requirements, and builds
@@ -993,6 +1004,11 @@ fn resolve_route(
             .get(ep_id)
             .ok_or_else(|| GatewayError::BadRequest("unknown endpoint".into()))?;
         {
+            if !state.client.accepts_model(&ep.id, &effective_model) {
+                return Err(GatewayError::BadRequest(format!(
+                    "model `{effective_model}` not declared on endpoint `{ep_id}`"
+                )));
+            }
             if pii.force_local && !ep.local {
                 return Err(GatewayError::Forbidden(format!(
                     "endpoint `{ep_id}` violates local-only policy"
@@ -1013,6 +1029,9 @@ fn resolve_route(
         let mut fallback = Vec::new();
         let mut all_free = true;
         for (id, ep) in state.client.endpoints() {
+            if !state.client.accepts_model(&ep.id, &effective_model) {
+                continue;
+            }
             if !capability.supported_by(ep) || !key_allows(id) {
                 continue;
             }
@@ -1052,7 +1071,7 @@ fn resolve_route(
         require_zdr: pii.force_zdr,
         background: None,
         #[cfg(feature = "response-cache")]
-        cache_key: None,
+        cache_access: None,
     })
 }
 
@@ -1182,7 +1201,7 @@ async fn post_embeddings(
         ));
     }
     let dimensions = embedding_dimensions(&val, "dimensions")?;
-    let resp = embed_call(
+    let (resp, hit) = embed_call(
         &state,
         key,
         &headers,
@@ -1198,16 +1217,28 @@ async fn post_embeddings(
         .enumerate()
         .map(|(i, vec)| json!({ "object": "embedding", "index": i, "embedding": vec }))
         .collect();
-    Ok(Json(json!({
-        "object": "list",
-        "data": data,
-        "model": resp.meta.resolved_model,
-        "usage": {
-            "prompt_tokens": resp.usage.input_tokens,
-            "total_tokens": resp.usage.total_tokens(),
-        }
-    }))
-    .into_response())
+    Ok(cached_response(
+        hit,
+        json!({
+            "object": "list",
+            "data": data,
+            "model": resp.meta.resolved_model,
+            "usage": {
+                "prompt_tokens": resp.usage.input_tokens,
+                "total_tokens": resp.usage.total_tokens(),
+            }
+        }),
+    ))
+}
+
+fn cached_response(hit: bool, body: Value) -> Response {
+    let mut response = Json(body).into_response();
+    if hit {
+        response
+            .headers_mut()
+            .insert("x-connectllm-cache", HeaderValue::from_static("hit"));
+    }
+    response
 }
 
 /// Shared embeddings path for `/v1/embeddings` and Gemini `embedContent`: policy, metering,
@@ -1220,7 +1251,7 @@ async fn embed_call(
     inputs: Vec<String>,
     dimensions: Option<u32>,
     dialect_label: &'static str,
-) -> Result<connectllm_core::EmbeddingResponse, GatewayError> {
+) -> Result<(connectllm_core::EmbeddingResponse, bool), GatewayError> {
     let req_id = next_request_id();
     let pii = scan_texts(state.pii_policy, inputs.iter().map(String::as_str))?;
     let route = resolve_route(
@@ -1232,6 +1263,32 @@ async fn embed_call(
         Capability::Embeddings,
         &req_id,
     )?;
+    #[cfg(feature = "response-cache")]
+    let access = if state.responses.enabled(state) {
+        let bytes = serde_json::to_vec(&(model, &inputs, dimensions, dialect_label)).ok();
+        state
+            .responses
+            .access(
+                state,
+                &route,
+                key.as_ref(),
+                headers,
+                "embed_call_vector",
+                bytes.as_deref(),
+            )
+            .await
+    } else {
+        None
+    };
+    #[cfg(feature = "response-cache")]
+    let cached = access
+        .as_ref()
+        .and_then(cache::Access::body)
+        .and_then(|b| serde_json::from_slice::<connectllm_core::EmbeddingResponse>(&b).ok());
+    #[cfg(feature = "response-cache")]
+    let hit = cached.is_some();
+    #[cfg(not(feature = "response-cache"))]
+    let hit = false;
     let mut meter = Meter::begin(
         state,
         key,
@@ -1245,15 +1302,20 @@ async fn embed_call(
             input_estimate: estimate_text_tokens(inputs.iter().map(String::as_str)),
             max_output_tokens: 0,
             all_free: route.all_free,
-            free: false,
+            free: hit,
             passthrough: false,
             stream: false,
             mode: RequestedMode::default(),
         },
     )
     .await?;
-    let mut embed_req = EmbeddingRequest::new(route.effective_model, inputs);
+    let mut embed_req = EmbeddingRequest::new(route.effective_model.clone(), inputs);
     embed_req.dimensions = dimensions;
+    #[cfg(feature = "response-cache")]
+    if let (Some(access), Some(cached)) = (&access, cached) {
+        access.settle_hit(state, meter, route.endpoint_hint).await?;
+        return Ok((cached, true));
+    }
     meter.dispatched().await?;
     match until_shutdown(state, state.client.embed(&route.ctx, embed_req)).await {
         Ok(resp) => {
@@ -1271,7 +1333,13 @@ async fn embed_call(
                     ..Default::default()
                 })
                 .await?;
-            Ok(resp)
+            #[cfg(feature = "response-cache")]
+            if let Some(access) = access
+                && let Ok(body) = serde_json::to_vec(&resp)
+            {
+                access.store(state, &route, body.into(), &resp.usage).await;
+            }
+            Ok((resp, false))
         }
         Err(err) => Err(settle_failure(state, meter, &route.endpoint_hint, err).await),
     }
@@ -1402,6 +1470,32 @@ async fn post_rerank(
         Capability::Rerank,
         &req_id,
     )?;
+    #[cfg(feature = "response-cache")]
+    let access = if state.responses.enabled(&state) {
+        let bytes = serde_json::to_vec(&(model, query, &documents, val.get("top_n"))).ok();
+        state
+            .responses
+            .access(
+                &state,
+                &route,
+                key.as_ref(),
+                &headers,
+                "post_rerank_vector",
+                bytes.as_deref(),
+            )
+            .await
+    } else {
+        None
+    };
+    #[cfg(feature = "response-cache")]
+    let cached = access
+        .as_ref()
+        .and_then(cache::Access::body)
+        .and_then(|b| serde_json::from_slice::<connectllm_core::RerankResponse>(&b).ok());
+    #[cfg(feature = "response-cache")]
+    let hit = cached.is_some();
+    #[cfg(not(feature = "response-cache"))]
+    let hit = false;
     let mut meter = Meter::begin(
         &state,
         key,
@@ -1415,7 +1509,7 @@ async fn post_rerank(
             input_estimate: estimate_text_tokens(texts()),
             max_output_tokens: 0,
             all_free: route.all_free,
-            free: false,
+            free: hit,
             passthrough: false,
             stream: false,
             mode: RequestedMode::default(),
@@ -1425,6 +1519,13 @@ async fn post_rerank(
     let mut rerank_req =
         RerankRequest::new(route.effective_model.clone(), query.to_string(), documents);
     rerank_req.top_n = val.get("top_n").and_then(Value::as_u64).map(|n| n as usize);
+    #[cfg(feature = "response-cache")]
+    if let (Some(access), Some(cached)) = (&access, cached) {
+        access
+            .settle_hit(&state, meter, route.endpoint_hint)
+            .await?;
+        return Ok(render_rerank(req_id, cached, true));
+    }
     meter.dispatched().await?;
     let resp = match until_shutdown(&state, state.client.rerank(&route.ctx, rerank_req)).await {
         Ok(resp) => resp,
@@ -1446,25 +1547,37 @@ async fn post_rerank(
             ..Default::default()
         })
         .await?;
+    #[cfg(feature = "response-cache")]
+    if let Some(access) = access
+        && let Ok(body) = serde_json::to_vec(&resp)
+    {
+        access.store(&state, &route, body.into(), &resp.usage).await;
+    }
+    Ok(render_rerank(req_id, resp, false))
+}
+
+fn render_rerank(req_id: String, resp: connectllm_core::RerankResponse, hit: bool) -> Response {
     let results: Vec<Value> = resp
         .results
         .into_iter()
         .map(|r| json!({ "index": r.index, "relevance_score": r.relevance_score }))
         .collect();
-    Ok(Json(json!({
-        "id": req_id,
-        "results": results,
-        "usage": {
-            "input_tokens": resp.usage.input_tokens,
-            "total_tokens": resp.usage.total_tokens(),
-        },
-        "meta": {
-            "endpoint_id": resp.meta.resolved_endpoint,
-            "model": resp.meta.resolved_model,
-            "latency_ms": resp.meta.total_latency_ms,
-        }
-    }))
-    .into_response())
+    cached_response(
+        hit,
+        json!({
+            "id": req_id,
+            "results": results,
+            "usage": {
+                "input_tokens": resp.usage.input_tokens,
+                "total_tokens": resp.usage.total_tokens(),
+            },
+            "meta": {
+                "endpoint_id": resp.meta.resolved_endpoint,
+                "model": resp.meta.resolved_model,
+                "latency_ms": resp.meta.total_latency_ms,
+            }
+        }),
+    )
 }
 
 async fn post_open_responses(
@@ -1723,7 +1836,7 @@ async fn post_gemini(
                 ));
             }
             let dimensions = embedding_dimensions(&val, "outputDimensionality")?;
-            let resp = embed_call(
+            let (resp, hit) = embed_call(
                 &state,
                 key,
                 &headers,
@@ -1734,7 +1847,10 @@ async fn post_gemini(
             )
             .await?;
             let values = resp.embeddings.into_iter().next().unwrap_or_default();
-            Ok(Json(json!({ "embedding": { "values": values } })).into_response())
+            Ok(cached_response(
+                hit,
+                json!({ "embedding": { "values": values } }),
+            ))
         }
         GeminiAction::GenerateContent | GeminiAction::StreamGenerateContent => {
             let stream = action == GeminiAction::StreamGenerateContent;
@@ -1807,10 +1923,15 @@ async fn dispatch_chat(
     )?;
     let mut route = route;
     if let connectllm_core::RoutingPolicy::Smart { fallback_chain, .. } = &route.ctx.routing {
-        let checked = state
+        let mut checked = state
             .client
             .filter_discovered_models(&route.ctx, fallback_chain)
             .await;
+        checked.retain(|(id, model)| {
+            state.client.endpoints()[id]
+                .check_declared_chat(model, &req, parsed.stream)
+                .is_ok()
+        });
         let Some((id, _)) = checked.first() else {
             return Err(GatewayError::BadRequest(
                 "no eligible endpoint serves this model".into(),
@@ -1821,6 +1942,10 @@ async fn dispatch_chat(
             .iter()
             .all(|(id, _)| !state.client.endpoints()[id].billable());
         route.ctx = route.ctx.with_fallback_chain(checked);
+    } else {
+        state.client.endpoints()[&route.endpoint_hint]
+            .check_declared_chat(&route.effective_model, &req, parsed.stream)
+            .map_err(|e| GatewayError::BadRequest(e.to_string()))?;
     }
     drop_unroutable_reasoning(&state, &route.ctx, dialect, &mut req);
     // A body holding an envelope is translated, so the envelope is unwrapped before the
@@ -1878,24 +2003,33 @@ async fn dispatch_chat(
         ));
     }
     #[cfg(feature = "response-cache")]
-    let hit = {
-        if passthrough_ep.is_none()
-            && !parsed.stream
+    let cached = {
+        let eligible = !parsed.stream
             && dialect == IngressDialect::OpenAiChat
             && req.provider_betas.is_empty()
-            && headers
-                .get("x-connectllm-cache")
-                .is_some_and(|v| v == "allow")
-        {
-            route.cache_key = cache::identity(&state, &route, key.as_ref(), &raw, &raw_body);
-        }
+            && cache::plain_chat(&raw);
+        let operation = if passthrough_ep.is_some() {
+            "native"
+        } else {
+            "translated"
+        };
+        route.cache_access = state
+            .responses
+            .access(
+                &state,
+                &route,
+                key.as_ref(),
+                &headers,
+                operation,
+                eligible.then_some(raw_body.as_ref()),
+            )
+            .await;
         route
-            .cache_key
-            .as_deref()
-            .and_then(|id| state.responses.lookup(id))
+            .cache_access
+            .as_ref()
+            .and_then(cache::Access::body)
+            .is_some()
     };
-    #[cfg(feature = "response-cache")]
-    let cached = hit.is_some();
     #[cfg(not(feature = "response-cache"))]
     let cached = false;
     let meter = Meter::begin(
@@ -1924,17 +2058,11 @@ async fn dispatch_chat(
     .await?;
 
     #[cfg(feature = "response-cache")]
-    if let Some(body) = hit {
-        let mut meter = meter;
-        meter.dispatched().await?;
-        meter
-            .settle(Outcome {
-                endpoint: route.endpoint_hint,
-                cost: Some(0),
-                status: 200,
-                cache_hit: true,
-                ..Default::default()
-            })
+    if let Some(access) = route.cache_access.as_ref()
+        && let Some(body) = access.body()
+    {
+        access
+            .settle_hit(&state, meter, route.endpoint_hint)
             .await?;
         return Ok((
             [
@@ -2008,7 +2136,7 @@ fn with_include_usage(mut raw: Value) -> Result<Bytes, GatewayError> {
 async fn passthrough_unary(
     state: Arc<GatewayState>,
     mut meter: Meter,
-    route: Route,
+    #[allow(unused_mut)] mut route: Route,
     pt_ep: String,
     dialect: IngressDialect,
     raw_req: RawHttpRequest,
@@ -2101,7 +2229,7 @@ async fn passthrough_unary(
         .settle(Outcome {
             endpoint: pt_ep,
             response_model: value.as_ref().and_then(|v| response_model_of(dialect, v)),
-            usage,
+            usage: usage.clone(),
             cost: None,
             status: raw_resp.status,
             response_id,
@@ -2111,6 +2239,18 @@ async fn passthrough_unary(
         })
         .await?;
 
+    #[cfg(feature = "response-cache")]
+    if raw_resp.status == 200
+        && value.as_ref().is_some_and(cache::plain_response)
+        && !raw_resp.headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("cache-control") || name.eq_ignore_ascii_case("vary")
+        })
+        && let Some(access) = route.cache_access.take()
+    {
+        access
+            .store(&state, &route, raw_resp.body.clone(), &usage)
+            .await;
+    }
     let status = StatusCode::from_u16(raw_resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut resp = Response::new(Body::from(raw_resp.body));
     *resp.status_mut() = status;
@@ -2542,7 +2682,7 @@ async fn engine_stream(
 async fn engine_unary(
     state: Arc<GatewayState>,
     mut meter: Meter,
-    route: Route,
+    #[allow(unused_mut)] mut route: Route,
     dialect: IngressDialect,
     req: ChatRequest,
 ) -> Result<Response, GatewayError> {
@@ -2567,15 +2707,17 @@ async fn engine_unary(
         .await?;
     let response = render_response(dialect, &resp);
     #[cfg(feature = "response-cache")]
-    if let Some(id) = route.cache_key
+    if let Some(access) = route.cache_access.take()
         && resp.finish_reason == connectllm_core::FinishReason::Stop
+        && cache::plain_response(&response)
         && resp
             .message
             .content
             .iter()
             .all(|b| matches!(b, connectllm_core::ContentBlock::Text { .. }))
+        && let Ok(body) = serde_json::to_vec(&response)
     {
-        state.responses.put(id, &response);
+        access.store(&state, &route, body.into(), &resp.usage).await;
     }
     Ok((StatusCode::OK, Json(response)).into_response())
 }

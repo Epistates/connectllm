@@ -17,13 +17,14 @@ path = "src/main.rs"
 doc = false
 
 [features]
+default = ["response-cache"]
 response-cache = ["connectllm-gateway/response-cache"]
 
 [dependencies]
 aws-lc-rs.workspace = true
 connectllm-core = { version = "=0.2.1", path = "../connectllm-core" }
 connectllm-engine = { version = "=0.2.1", path = "../connectllm-engine", features = ["vcr"] }
-connectllm-gateway = { version = "=0.2.1", path = "../connectllm-gateway" }
+connectllm-gateway = { version = "=0.2.1", path = "../connectllm-gateway", default-features = false }
 clap = { workspace = true, features = ["derive"] }
 jiff.workspace = true
 serde_json.workspace = true

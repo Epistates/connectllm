@@ -72,7 +72,9 @@ pub mod accounting;
 pub mod auth;
 #[cfg(feature = "batch")]
 pub mod batch;
+mod cache_policy;
 pub mod catalog;
+pub use cache_policy::{CachePolicy, PromptCache};
 mod client;
 #[cfg(any(feature = "aws-auth", feature = "gcp-auth", feature = "azure-auth"))]
 pub mod cloud_auth;

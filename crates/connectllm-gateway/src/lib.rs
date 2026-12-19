@@ -45,7 +45,11 @@ mod server;
 mod wire;
 
 pub use auth::{VirtualKeyConfig, VirtualKeyStore};
-pub use config::{EndpointConfig, GatewayConfig, ServerLimits};
+pub use config::{
+    Affinity, CacheConfig, EndpointConfig, GatewayConfig, ModelDeclaration, ServerLimits,
+};
+#[cfg(feature = "response-cache")]
+pub use config::{ResponseCacheConfig, Reuse};
 pub use error::GatewayError;
 pub use ledger::{
     AuditEntry, AuditLedger, ChainStatus, KeySpendSummary, LEDGER_KEY_ENV, LEDGER_SCHEMA_VERSION,

@@ -70,8 +70,17 @@ live_models_min_interval_secs = 10
 # otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
 # otlp_allowed_hosts = ["127.0.0.1"]
 
-# Optional CLI feature response-cache. See docs/gateway.md before enabling.
-# enable_response_cache = true
+# Prompt hints and replica affinity default to auto. Response storage defaults to off.
+# See docs/gateway.md before enabling reuse on a non-ZDR deployment.
+# [cache]
+# prompt = "auto"
+# affinity = "auto"
+# [cache.responses]
+# mode = "request"
+# ttl_seconds = 60
+# max_memory_mb = 8
+# [cache.responses.revisions]
+# production = "deployment-42"
 
 [[endpoints]]
 id = "ollama"

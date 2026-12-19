@@ -5,6 +5,153 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+/// Prompt routing and gateway response cache controls.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Generated provider hints.
+    pub prompt: connectllm_engine::CachePolicy,
+    /// Prefix-aware routing among equivalent replicas.
+    pub affinity: Affinity,
+    /// Exact response reuse, off by default.
+    #[cfg(feature = "response-cache")]
+    pub responses: ResponseCacheConfig,
+}
+/// Local ranking policy for repeated prefixes.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Affinity {
+    /// Keep ordinary tie breaking.
+    Off,
+    /// Prefer the same replica for the same stable prefix.
+    #[default]
+    Auto,
+}
+/// When a request can reuse a response.
+#[cfg(feature = "response-cache")]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Reuse {
+    /// Never reuse responses.
+    #[default]
+    Off,
+    /// Require x-connectllm-cache: allow.
+    Request,
+    /// Eligible requests on revisioned endpoints unless explicitly disabled.
+    Auto,
+}
+/// Bounded exact cache configuration.
+#[cfg(feature = "response-cache")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResponseCacheConfig {
+    /// Automatic reuse requires a revision per eligible deployment.
+    pub mode: Reuse,
+    /// Seconds from insertion, never refreshed on a read.
+    pub ttl_seconds: u64,
+    /// Budget for cached value bytes in MiB.
+    pub max_memory_mb: usize,
+    /// Operator-managed revision per endpoint. Bump to invalidate.
+    pub revisions: BTreeMap<String, String>,
+    /// Optional private, dedicated SQLite file. Stores plaintext outputs.
+    pub sqlite_path: Option<String>,
+}
+#[cfg(feature = "response-cache")]
+impl Default for ResponseCacheConfig {
+    fn default() -> Self {
+        Self {
+            mode: Reuse::Off,
+            ttl_seconds: 60,
+            max_memory_mb: 8,
+            revisions: BTreeMap::new(),
+            sqlite_path: None,
+        }
+    }
+}
+#[cfg(feature = "response-cache")]
+impl ResponseCacheConfig {
+    /// Reject ambiguous or unbounded policies.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=86400).contains(&self.ttl_seconds) || !(1..=1024).contains(&self.max_memory_mb) {
+            return Err("cache requires ttl_seconds 1..86400 and max_memory_mb 1..1024".into());
+        }
+        if self.mode == Reuse::Auto && self.revisions.is_empty() {
+            return Err("automatic reuse requires cache.responses.revisions".into());
+        }
+        if self.revisions.values().any(|v| v.trim().is_empty()) {
+            return Err("empty cache revision".into());
+        }
+        if let Some(path) = &self.sqlite_path
+            && (path.trim().is_empty() || self.mode == Reuse::Off || self.revisions.is_empty())
+        {
+            return Err("persistent caching requires a dedicated file, enabled mode and deployment revisions".into());
+        }
+        Ok(())
+    }
+}
+
+/// Per-model declaration for an operator-managed deployment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDeclaration {
+    /// Combined token window.
+    pub context_window: u64,
+    /// Maximum output tokens.
+    pub max_output_tokens: u64,
+    /// Native streaming.
+    #[serde(default)]
+    pub streaming: bool,
+    /// Native tool calls.
+    #[serde(default)]
+    pub tools: bool,
+    /// Native structured output.
+    #[serde(default)]
+    pub structured_output: bool,
+    /// Provider prefix caching.
+    #[serde(default)]
+    pub prompt_caching: bool,
+    /// Native embeddings.
+    #[serde(default)]
+    pub embeddings: bool,
+    /// Operator pricing, microdollars per million tokens.
+    pub pricing: Option<ModelPricing>,
+}
+impl ModelDeclaration {
+    pub(crate) fn entry(
+        &self,
+        id: &str,
+        endpoint: &str,
+    ) -> Result<connectllm_engine::catalog::CatalogModelEntry, String> {
+        use connectllm_core::{CapabilityLevel, ModelCapabilities};
+        if self.context_window == 0
+            || self.max_output_tokens == 0
+            || self.max_output_tokens > self.context_window
+        {
+            return Err(format!(
+                "model `{id}` requires 0 < max_output_tokens <= context_window"
+            ));
+        }
+        let level = |yes| {
+            if yes {
+                CapabilityLevel::Native
+            } else {
+                CapabilityLevel::Unsupported
+            }
+        };
+        let mut c = ModelCapabilities::default();
+        c.context_window = self.context_window;
+        c.max_output_tokens = self.max_output_tokens;
+        c.streaming = level(self.streaming);
+        c.tools = level(self.tools);
+        c.json_schema = level(self.structured_output);
+        c.prompt_caching = level(self.prompt_caching);
+        c.embeddings = level(self.embeddings);
+        let mut model = connectllm_engine::catalog::CatalogModelEntry::new(id, endpoint, c);
+        model.pricing = self.pricing.clone();
+        Ok(model)
+    }
+}
+
 /// One upstream endpoint: a `[[endpoints]]` block of the gateway config.
 ///
 /// [`ProviderRegistry::apply_endpoints`](crate::ProviderRegistry::apply_endpoints) hands each
@@ -21,6 +168,12 @@ pub struct EndpointConfig {
     /// `lmstudio_native`, `llamacpp_native`, `bedrock_converse`, `bedrock_invoke`,
     /// `azure_openai`, `rerank` and `vertex_generate`.
     pub protocol: String,
+    /// Optional deployment inventory. Each logical ID must be unique in the catalog.
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelDeclaration>,
+    /// Override the deployment's automatic prompt hint capability.
+    #[serde(default)]
+    pub prompt_cache: Option<connectllm_engine::PromptCache>,
     /// Upstream base URL. Bedrock and Vertex derive it from the region or location when empty.
     #[serde(default)]
     pub base_url: String,
@@ -197,6 +350,9 @@ impl EndpointConfig {
 #[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
+    /// Optional cache controls.
+    #[serde(default)]
+    pub cache: CacheConfig,
     /// Listen address. Defaults to `127.0.0.1:8080`. A non-loopback address requires at least
     /// one virtual key.
     #[serde(default = "default_bind")]
@@ -391,6 +547,7 @@ impl Default for GatewayConfig {
             require_native_chat: false,
             #[cfg(feature = "response-cache")]
             enable_response_cache: false,
+            cache: Default::default(),
 
             max_body_bytes: default_max_body_bytes(),
             body_read_timeout_secs: default_body_read_timeout_secs(),
@@ -483,12 +640,43 @@ impl GatewayConfig {
         };
         let mut endpoints = std::collections::HashSet::new();
         let builtins = crate::ProviderRegistry::with_builtins();
+        let mut names = std::collections::HashSet::new();
+        let mut catalog = None;
         for ep in &self.endpoints {
             if !valid(&ep.id) || !endpoints.insert(&ep.id) {
                 return Err(format!("duplicate or invalid endpoint id `{}`", ep.id));
             }
+            for (name, model) in &ep.models {
+                model.entry(name, &ep.id)?;
+                if name.trim().is_empty()
+                    || !names.insert(name)
+                    || connectllm_engine::ewma::parse_virtual_route(name).is_some()
+                    || catalog
+                        .get_or_insert_with(connectllm_engine::catalog::Catalog::builtin)
+                        .resolve(name)
+                        .is_some()
+                {
+                    return Err(format!("duplicate, reserved or invalid model `{name}`"));
+                }
+            }
             if builtins.has_protocol(&ep.protocol) {
                 ep.validate_builtin()?;
+            }
+        }
+        #[cfg(feature = "response-cache")]
+        {
+            let cache = &self.cache.responses;
+            cache.validate()?;
+            if self.enable_response_cache && cache.mode != Reuse::Off {
+                return Err("use either enable_response_cache or cache.responses.mode".into());
+            }
+            if cache.sqlite_path.as_ref() == Some(&self.ledger_path) {
+                return Err("cache and ledger require different paths".into());
+            }
+            for id in cache.revisions.keys() {
+                if !endpoints.contains(id) {
+                    return Err(format!("unknown response cache endpoint `{id}`"));
+                }
             }
         }
         if self

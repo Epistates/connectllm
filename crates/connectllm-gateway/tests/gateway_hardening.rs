@@ -4331,3 +4331,226 @@ async fn translated_stream_bills_error_usage_before_delivery() {
     assert!(metrics.contains(r#"connectllm_request_duration_seconds_bucket{endpoint="ep",model="gpt-5.4-mini",le="+Inf"} 1"#),"{metrics}");
     drop(body);
 }
+
+#[cfg(feature = "response-cache")]
+mod cache_tests {
+    use super::*;
+    use connectllm_gateway::{ResponseCacheConfig, Reuse};
+
+    fn configured(ep: EndpointEntry, revision: &str, path: Option<String>) -> Arc<GatewayState> {
+        let id = ep.id.clone();
+        let client = Client::builder().register_endpoint(ep).build();
+        let mut state = keyed_state(client, vec![VirtualKeyConfig::from_plaintext("a", "vk1")]);
+        let config = ResponseCacheConfig {
+            mode: Reuse::Auto,
+            sqlite_path: path,
+            revisions: [(id, revision.into())].into(),
+            ..Default::default()
+        };
+        state.configure_response_cache(config).unwrap();
+        Arc::new(state)
+    }
+
+    fn chat() -> Request<Body> {
+        post_with(
+            "/v1/chat/completions",
+            &[("x-api-key", "vk1")],
+            r#"{"model":"gpt-5.4-mini","store":false,"temperature":0,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+    }
+
+    #[tokio::test]
+    async fn semantic_reuse_requires_explicit_consent_and_separates_exact_entries() {
+        let mock = Arc::new(SlowChat {
+            delay: Duration::ZERO,
+            cost: 100,
+            calls: AtomicUsize::new(0),
+        });
+        let mut state = configured(
+            EndpointEntry::new("a", WireProtocol::OpenAiChat).with_chat(mock.clone()),
+            "v1",
+            None,
+        );
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .set_semantic_key(|text| matches!(text, "hi" | "hello").then(|| "hi".into()))
+            .unwrap();
+        let router = build_router(state);
+        for (input, consent, hit) in [
+            ("hi", "allow", false),
+            ("hi", "semantic", false),
+            ("hello", "semantic", true),
+            ("hello", "allow", false),
+            ("other", "semantic", false),
+        ] {
+            let response = router.clone().oneshot(post_with(
+                "/v1/chat/completions", &[("x-api-key","vk1"),("x-connectllm-cache",consent)],
+                json!({"model":"gpt-5.4-mini","temperature":0,"store":false,"messages":[{"role":"user","content":input}]}).to_string()
+            )).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers().contains_key("x-connectllm-cache"), hit);
+        }
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn concurrent_misses_share_only_a_successful_settled_response() {
+        let mock = Arc::new(SlowChat {
+            delay: Duration::from_millis(30),
+            cost: 100,
+            calls: AtomicUsize::new(0),
+        });
+        let state = configured(
+            EndpointEntry::new("a", WireProtocol::OpenAiChat).with_chat(mock.clone()),
+            "v1",
+            None,
+        );
+        let router = build_router(state.clone());
+        let requests = (0..8).map(|_| router.clone().oneshot(chat()));
+        let mut hits = 0;
+        for r in futures_util::future::join_all(requests).await {
+            let r = r.unwrap();
+            assert_eq!(r.status(), 200);
+            hits += usize::from(r.headers().contains_key("x-connectllm-cache"));
+        }
+        assert_eq!(hits, 7);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.ledger.event_count().await.unwrap(), 8);
+        assert_eq!(state.ledger.key_spent_microdollars("a").await.unwrap(), 100);
+    }
+
+    #[tokio::test]
+    async fn native_cache_restarts_and_revision_changes_invalidate() {
+        let raw = Arc::new(ScriptedRaw::new(
+            |_| {
+                (200,Bytes::from_static(br#"{"id":"result","model":"gpt-5.4-mini","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#))
+            },
+            no_stream,
+        ));
+        let path = temp_dir("response_cache").join("cache.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (rev, hit) in [("v1", false), ("v1", true), ("v2", false)] {
+            let mut ep = raw_endpoint("a", WireProtocol::OpenAiChat, raw.clone());
+            ep.zdr = false;
+            let router = build_router(configured(ep, rev, Some(path.display().to_string())));
+            let response = router.clone().oneshot(chat()).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers().contains_key("x-connectllm-cache"), hit);
+            let mut bypass = chat();
+            bypass
+                .headers_mut()
+                .insert("x-connectllm-cache", "off".parse().unwrap());
+            let res = router.oneshot(bypass).await.unwrap();
+            assert!(!res.headers().contains_key("x-connectllm-cache"));
+        }
+        assert_eq!(raw.seen.lock().unwrap().paths.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn embedding_cache_respects_retention_and_dimensions() {
+        for zdr in [false, true] {
+            let ep = EndpointEntry::new("gem", WireProtocol::OpenAiChat)
+                .with_embeddings(Arc::new(FixedEmbed))
+                .with_zdr(zdr);
+            let state = configured(ep, "revision-1", None);
+            for (dim, hit) in [(None, false), (None, true), (Some(2), false)] {
+                let mut req = json!({"model":"text-embedding-3-small","input":"hi"});
+                if let Some(dim) = dim {
+                    req["dimensions"] = json!(dim);
+                }
+                let r = build_router(state.clone())
+                    .oneshot(post_with(
+                        "/v1/embeddings",
+                        &[("x-api-key", "vk1")],
+                        req.to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), 200);
+                assert_eq!(r.headers().contains_key("x-connectllm-cache"), hit && !zdr);
+                assert_eq!(
+                    read_body_json(r).await["data"][0]["embedding"],
+                    json!([0.5, 0.5])
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sdk_plugin_and_manifest_enforce_declared_models_before_dispatch() {
+    struct Example;
+    impl connectllm_engine::ProviderPlugin for Example {
+        fn name(&self) -> &str {
+            "example"
+        }
+        fn register(
+            &self,
+            id: String,
+            _: &connectllm_engine::transport::HttpTransport,
+        ) -> Result<EndpointEntry, LlmError> {
+            Ok(
+                EndpointEntry::custom(id, self.name()).with_chat(Arc::new(SlowChat {
+                    delay: Duration::ZERO,
+                    cost: 1,
+                    calls: AtomicUsize::new(0),
+                })),
+            )
+        }
+    }
+    let registry = ProviderRegistry::with_builtins()
+        .with_plugin(Example)
+        .unwrap();
+    assert!(registry.clone().with_plugin(Example).is_err());
+    let mut ep = EndpointConfig::default();
+    ep.id = "a".into();
+    ep.protocol = "example".into();
+    let model = connectllm_gateway::ModelDeclaration {
+        context_window: 8192,
+        max_output_tokens: 1024,
+        pricing: Some(ModelPricing::default()),
+        ..Default::default()
+    };
+    ep.models.insert("example-mini".into(), model);
+    let client = registry
+        .apply_endpoints(&[ep], Client::builder())
+        .unwrap()
+        .build();
+    assert!(client.catalog().billable_price("example-mini").is_some());
+    assert_eq!(
+        client
+            .capabilities("a", "example-mini")
+            .unwrap()
+            .context_window,
+        8192
+    );
+    assert!(!client.accepts_model("a", "gpt-5.4-mini"));
+    let state = Arc::new(keyed_state(
+        client,
+        vec![VirtualKeyConfig::from_plaintext("a", "vk1")],
+    ));
+    let router = build_router(state);
+    let listing = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header("x-api-key", "vk1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let listing = read_body_json(listing).await;
+    let rows = listing["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], "example-mini");
+    assert_eq!(rows[0]["endpoint"], "a");
+    assert_eq!(rows[0]["context_window"], 8192);
+    for (stream, status) in [(true, 400), (false, 200)] {
+        let response = router.clone().oneshot(post_with("/v1/chat/completions",&[("x-api-key","vk1"),("x-connectllm-endpoint","a")],
+            json!({"model":"example-mini","stream":stream,"messages":[{"role":"user","content":"hi"}]}).to_string()
+        )).await.unwrap();
+        assert_eq!(response.status(), status);
+    }
+}

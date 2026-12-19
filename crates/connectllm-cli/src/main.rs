@@ -290,6 +290,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             let transport = cfg.transport_config()?;
             let mut builder = Client::builder()
                 .with_transport_config(transport.clone())
+                .with_cache_policy(cfg.cache.prompt)
+                .with_cache_affinity(cfg.cache.affinity == connectllm_gateway::Affinity::Auto)
                 .with_pii_policy(effective_pii);
             if let Some(price) = cfg.fallback_pricing.clone() {
                 builder = builder.with_interceptor(
@@ -348,6 +350,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             state.require_native_chat = cfg.require_native_chat;
             #[cfg(feature = "response-cache")]
             {
+                state.configure_response_cache(cfg.cache.responses)?;
                 state.enable_response_cache = cfg.enable_response_cache;
             }
             state.limits = limits;
