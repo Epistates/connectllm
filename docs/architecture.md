@@ -1,7 +1,7 @@
 # ConnectLLM Architecture
 
-ConnectLLM is five layered workspace crates: contract types, the execution engine, a facade for
-applications, the HTTP gateway and the CLI.
+The runtime spans five layered workspace crates covering contract types, the execution engine, a facade for
+applications, the HTTP gateway and the CLI. The separate provider kit and conformance crates support [external adapters](provider-development.md). Runtime crates do not depend on them.
 
 ## Crate Dependency Graph
 

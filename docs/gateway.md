@@ -517,13 +517,45 @@ python3 scripts/reconcile_spend.py backup.db provider.csv 2026-12-01 2026-12-07 
 
 The script first runs ledger verification. It compares integer microdollars by inclusive UTC settlement day, endpoint and model, and flags unmatched rows. Exit code 1 signals differences or pending holds, including holds outside the date range. Treat the output as a review queue. A provider may invoice by creation day, use different model IDs or include charges beyond token usage. The tool never imports adjustments or changes balances.
 
+## Prompt caching and replica affinity
+
+The SDK and gateway default to `prompt = "auto"` and `affinity = "auto"`. These controls do not save completed answers. On translated requests the engine can derive an affinity key from a leading system message of at least 4096 bytes followed by a single user message. This is a heuristic. It skips generated hints for ZDR endpoints, scanner matches, existing preferences, tools and complex histories. Native relay leaves the provider body alone.
+
+- First-party OpenAI adapters can set a routing key for eligible models with a catalog read discount. Models with automatic routing keep their provider defaults. See [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching).
+- Compatible servers and Azure deployments default to implicit handling. Set endpoint `prompt_cache = "key"` only after confirming support. [Gemini implicit caching](https://ai.google.dev/gemini-api/docs/caching) needs no generated breakpoint.
+- `prompt = "repeated"` also permits a five-minute breakpoint on eligible [Anthropic](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) and [Bedrock](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html) requests. It requires a repeated prefix within five minutes and catalog rates where a write plus a read costs less than two ordinary inputs at base rates. A subsequent read is never guaranteed. A process tracks up to 4096 prefix digests. Use `prompt_cache = "implicit"` to suppress generated hints on an endpoint.
+- LocalFirst uses a stable hash to break ties among equal-ranked replicas of the same model. Set `affinity = "off"` for ordinary tie breaking. To disable generated hints separately use `prompt = "off"`. The SDK equivalents are `with_cache_affinity(false)` and `with_cache_policy(CachePolicy::Off)`.
+
 ### Opt-in exact response caching
 
-Build the CLI with `--features response-cache`, set `enable_response_cache = true` at the top level of the configuration and send `x-connectllm-cache: allow`. All three choices are required. Use a dedicated virtual key per privacy boundary. The process keeps at most 128 completions of up to 64 KiB each. Entries expire for reuse after 60 seconds and are removed during cache operations or shutdown. This is process memory containing model output. The ledger retains no response body.
+The CLI and gateway compile `response-cache` by default. Use `--no-default-features` to omit it. **Response storage is off until configured.** A provider name or temperature setting alone cannot establish freshness or permission to retain outputs.
 
-Only pinned, translated, single-choice, nonstreaming Chat Completions with an authenticated key qualify. Require `temperature: 0`, `store: false` and plain string user or system messages. Apart from those fields and the model, only the stream flag and output limits are accepted for reuse. Native relay, tool calls, beta headers, PII scanner hits and ZDR routes bypass the cache. Identical request bytes, endpoint and key must match. Only successful plain text stop responses qualify. Concurrent misses can make separate calls.
+```toml
+[cache]
+prompt = "auto"
+affinity = "auto"
 
-A hit has `x-connectllm-cache: hit`, returns the original response including its usage and ID, consumes a request slot and records a zero-cost `cache_hit` event with no upstream tokens. Ordinary key admission still applies. Do not enable reuse for freshness-sensitive or sensitive data. Pattern matching cannot establish that text is safe to retain.
+[cache.responses]
+mode = "request"
+ttl_seconds = 60
+max_memory_mb = 8
+# sqlite_path = "/private/service/cache.sqlite"
+
+[cache.responses.revisions]
+production = "deployment-42"
+```
+
+Replace `production` with an endpoint ID. In request mode send `x-connectllm-cache: allow`. The old top-level `enable_response_cache = true` enables request mode with the default memory settings. In `auto` mode eligible calls to listed endpoints participate automatically. Send `x-connectllm-cache: bypass` or a Cache-Control header to skip reuse. Change the revision after changing a model, tokenizer, upstream account or deployment. Never recycle revisions while old records might exist.
+
+Use a distinct virtual key per privacy boundary. Keys, endpoint, revision, operation, model and request content partition entries. Only pinned or single-candidate authenticated calls qualify. ZDR endpoints, ZDR routes and scanner matches bypass reuse. Pattern matching cannot guarantee that an output is safe to retain.
+
+- Native and translated Chat Completions require identical body bytes, plain string user or system messages, zero temperature, `store: false` and no streaming. Only the model, messages, temperature, storage, streaming and output limit fields qualify. Only ordinary single-choice text stop replies qualify. Tools and provider beta options bypass reuse.
+- Embeddings and reranking require deployment revisions even in request mode. Keys include normalized request parameters. Enable only for stable deployments.
+- Up to 4096 entries, 64 KiB per request or response. TTL runs from insertion. The payload budget excludes allocator overhead and database pages. Memory is process-local. Optional SQLite stores plaintext outputs in a dedicated database. Provide a private existing parent directory and deployment revisions. Expiry prevents reuse immediately. Cleanup happens on later writes and does not securely erase file contents.
+- Concurrent misses within a process wait for the first settled successful result. Failure or cancellation releases the next caller. Hits still pass admission, consume a request slot and record a zero-cost `cache_hit` with no upstream tokens. Chat replays the original ID and usage. Look for `x-connectllm-cache: hit` on the response.
+- Prometheus counters under `connectllm_response_cache_` track hits, misses, bypasses, waits, evictions, storage errors, estimated savings in microdollars and cumulative original latency in milliseconds. Original latency is a proxy for work avoided.
+
+Embedded gateways can configure `GatewayState::set_semantic_key` after enabling revisioned memory storage. This local callback maps a single translated user message to an application-defined equivalence class. Return `None` to bypass. A caller must send `x-connectllm-cache: semantic`. Equal classes can replay an answer, so use a narrow, tested mapping. These entries stay separate from exact matches. No similarity model runs by default.
 
 ### Latency and terminal delivery
 

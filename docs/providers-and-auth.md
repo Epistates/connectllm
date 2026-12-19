@@ -1,5 +1,7 @@
 # Providers, Cloud IAM & Local Runtimes
 
+See [adding a provider](provider-development.md) for compatible manifests, plugins and contract tests.
+
 ## Native Adapters & Presets
 
 Batch support (each "Batch" in the table below, `LocalBatchSpool`, and the S3 and GCS stagers) needs the

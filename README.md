@@ -279,7 +279,7 @@ connectllm conformance                                              # offline se
 
 ## Loopback benchmarks
 
-Development checkout, 19 December 2026. On a 16-logical-CPU ARM64 Mac running macOS 27.2.1
+Baseline from 19 December 2026, before the new cache defaults and provider tooling. On a 16-logical-CPU ARM64 Mac running macOS 27.2.1
 and Rust 1.100.1, we sent 1,000 requests per path in each of five rounds at concurrency four.
 The loopback Chat fixture returns one short answer immediately for a 64-byte prompt.
 Both gateway paths use a SQLite ledger. Re-encoding goes through the shared model with
@@ -336,10 +336,19 @@ An engine archive includes Rust metadata and excludes dependencies. Linked sizes
 Interceptors, routing, the catalog, PII scanning, schema-aligned parsing, the rerank adapter and
 in-process adapters are always built.
 
-The gateway and CLI separately offer an opt-in
-[response cache](https://github.com/Epistates/connectllm/blob/main/docs/gateway.md#opt-in-exact-response-caching)
-in the development checkout. It requires the `response-cache` feature, operator configuration
-and per-request consent.
+The SDK automatically chooses supported prompt hints and keeps repeated prefixes on equally ranked replicas when possible. The gateway and CLI include the `response-cache` feature by default. **Storing completed responses is off by default.** Choose per-request consent or automatic reuse for specific deployment revisions. See [cache settings, accounting and privacy](https://github.com/Epistates/connectllm/blob/main/docs/gateway.md#prompt-caching-and-replica-affinity).
+
+## Add a provider
+
+Run `connectllm provider list` to find a compatible protocol. For a compatible endpoint, start with a [sample manifest](https://github.com/Epistates/connectllm/tree/main/providers) and run `connectllm provider check providers/loopback`. For a new protocol, scaffold a Rust plugin and run its offline contract tests.
+
+```sh
+# From the development checkout
+cargo run --locked -p connectllm-cli -- provider init acme --workspace "$PWD"
+cargo run --locked -p connectllm-cli -- provider check acme --test
+```
+
+Only run `--test` on trusted projects. [Provider development guide](https://github.com/Epistates/connectllm/blob/main/docs/provider-development.md)
 
 ## Crates
 
@@ -350,6 +359,8 @@ and per-request consent.
 | [`connectllm-engine`](https://crates.io/crates/connectllm-engine) | `Client`, the interceptor pipeline, transport, protocol adapters, cloud credentials, catalog and routing |
 | [`connectllm-gateway`](https://crates.io/crates/connectllm-gateway) | The HTTP gateway, embeddable in your own server |
 | [`connectllm-cli`](https://crates.io/crates/connectllm-cli) | The `connectllm` binary |
+| `connectllm-provider-kit` | Adapter helpers for standalone Rust plugins |
+| `connectllm-conformance` | Loopback fixtures and contract checks for provider authors |
 
 All five share one version. The minimum supported Rust version is 1.89 (edition 2024).
 

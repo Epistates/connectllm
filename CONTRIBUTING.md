@@ -1,6 +1,6 @@
 # Contributing to ConnectLLM
 
-Thank you for contributing to ConnectLLM!
+For a new provider, start with the [provider development guide](docs/provider-development.md) and the [community directory](providers/README.md).
 
 ## Workspace Architecture & Rules
 

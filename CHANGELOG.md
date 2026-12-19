@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add provider scaffolding, model declarations, a shared SDK and gateway plugin path, a provider kit and standalone contract tests. Plugins must return the requested endpoint ID.
+- Enable conservative provider hints and same-model LocalFirst affinity by default. Include response caching in default gateway builds with storage disabled until configured. Add revisioned automatic reuse, concurrent miss handling, SQLite persistence and application-defined equivalence.
+
 - Preview eligible chat targets and compare estimated request cost, first-token or completion latency. Local readiness considers output headroom and probes candidates concurrently.
 - Add explicit user text redaction, an optional per-key gateway response cache, duration histograms, invoice comparison, measured loopback workloads and a tested protocol matrix.
 
