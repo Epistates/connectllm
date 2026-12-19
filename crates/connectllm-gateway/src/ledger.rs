@@ -859,7 +859,15 @@ impl AuditLedger {
 
     /// Full verification; returns the number of events.
     pub async fn verify_hash_chain(&self) -> Result<u64, LedgerError> {
-        Ok(self.verify(VerifyMode::Full).await?.event_count)
+        // Startup must warm the writer's verified balances for the first admission.
+        // Online admin scans use verify(Full) on the independent reader.
+        self.call(|db| {
+            db.snapshot(|db| {
+                db.holds()?;
+                Ok(db.verify(VerifyMode::Full)?.event_count)
+            })
+        })
+        .await
     }
 }
 

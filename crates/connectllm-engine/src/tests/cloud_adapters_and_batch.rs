@@ -1830,3 +1830,23 @@ async fn bare_profile_only_claude_ids_map_to_the_regions_inference_profile() {
         "{err}"
     );
 }
+
+#[test]
+fn eventstream_keeps_partial_tail_and_returns_frames_before_an_error() {
+    use crate::protocols::bedrock::{AwsEventStreamDecoder, encode_event_stream_message};
+    let frame = encode_event_stream_message(&[], b"payload");
+    let mut decoder = AwsEventStreamDecoder::new();
+    let mut chunk = frame.repeat(128);
+    chunk.extend_from_slice(&frame[..13]);
+    let (frames, error) = decoder.push_bytes(&chunk);
+    assert_eq!(frames.len(), 128);
+    assert!(error.is_none());
+    assert!(!decoder.is_empty());
+    let mut corrupt = frame.clone();
+    corrupt[12] ^= 1;
+    let (frames, error) = decoder.push_bytes(&[&frame[13..], &corrupt].concat());
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].payload, b"payload");
+    assert!(error.is_some());
+    assert!(decoder.is_empty());
+}

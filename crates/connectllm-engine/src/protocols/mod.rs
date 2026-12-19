@@ -64,7 +64,7 @@ pub(crate) mod tool_changes;
 mod vertex;
 
 #[cfg(feature = "anthropic")]
-pub use anthropic::AnthropicAdapter;
+pub use anthropic::{AnthropicAdapter, merge_anthropic_usage};
 #[cfg(feature = "bedrock")]
 pub use bedrock::BedrockConverseAdapter;
 #[cfg(feature = "bedrock")]

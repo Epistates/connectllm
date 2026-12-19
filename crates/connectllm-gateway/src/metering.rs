@@ -611,6 +611,7 @@ impl Drop for Meter {
 pub(crate) struct StreamMeter {
     meter: Option<Meter>,
     pub usage: Usage,
+    anthropic_usage: Value,
     /// True once the upstream reported its final usage.
     pub usage_final: bool,
     /// Characters of generated content seen, for estimating output when usage is missing.
@@ -639,6 +640,7 @@ impl StreamMeter {
         Self {
             meter: Some(meter),
             usage: Usage::default(),
+            anthropic_usage: Value::Null,
             usage_final: false,
             generated_chars: 0,
             endpoint,
@@ -804,14 +806,14 @@ pub(crate) fn price_for(state: &GatewayState, model: &str) -> Option<ModelPricin
 }
 
 /// Most output tokens the call may produce: the request's limit, else the catalog's, else 8192.
-pub(crate) fn max_output_tokens(state: &GatewayState, req: &ChatRequest) -> u64 {
-    if let Some(n) = req.max_output_tokens {
+pub(crate) fn max_output_tokens(state: &GatewayState, model: &str, limit: Option<u32>) -> u64 {
+    if let Some(n) = limit {
         return u64::from(n);
     }
     state
         .client
         .catalog()
-        .resolve(&req.model)
+        .resolve(model)
         .map(|c| c.capabilities.max_output_tokens)
         .filter(|n| *n > 0)
         .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
@@ -869,40 +871,20 @@ pub(crate) fn observe_sse_event(dialect: IngressDialect, meter: &mut StreamMeter
                 meter.usage_final = true;
             }
         }
-        IngressDialect::AnthropicMessages => match raw.get("type").and_then(Value::as_str) {
-            Some("message_start") => {
-                if let Some(u) = parse_usage(protocol, raw) {
-                    meter.usage = u;
-                }
+        IngressDialect::AnthropicMessages => {
+            let update = match raw["type"].as_str() {
+                Some("message_start") => &raw["message"]["usage"],
+                Some("message_delta") => &raw["usage"],
+                _ => return,
+            };
+            if update.is_object() {
+                meter.usage = connectllm_engine::protocols::merge_anthropic_usage(
+                    &mut meter.anthropic_usage,
+                    update,
+                );
+                meter.usage_final |= raw["type"] == "message_delta";
             }
-            Some("message_delta") => {
-                if let Some(u) = parse_usage(protocol, raw) {
-                    meter.usage.output_tokens = meter.usage.output_tokens.max(u.output_tokens);
-                    let input = (meter.usage.reported && !meter.usage.missing_input)
-                        || (u.reported && !u.missing_input);
-                    let output = (meter.usage.reported && !meter.usage.missing_output)
-                        || (u.reported && !u.missing_output);
-                    meter.usage.mark_counts(input, output);
-                    let reports_input = raw
-                        .get("usage")
-                        .and_then(|u| u.get("input_tokens"))
-                        .is_some_and(|v| !v.is_null());
-                    if reports_input && u.input_tokens > 0 {
-                        meter.usage.input_tokens = u.input_tokens;
-                        meter.usage.cached_input_tokens = u.cached_input_tokens;
-                        meter.usage.cache_write_tokens = u.cache_write_tokens;
-                        meter.usage.cache_write_5m_tokens = u.cache_write_5m_tokens;
-                        meter.usage.cache_write_1h_tokens = u.cache_write_1h_tokens;
-                    }
-                    // Compaction passes and fallback attempts, each billed separately.
-                    if !u.iterations.is_empty() {
-                        meter.usage.iterations = u.iterations;
-                    }
-                    meter.usage_final = true;
-                }
-            }
-            _ => {}
-        },
+        }
         IngressDialect::GeminiGenerate => {
             if let Some(u) = parse_usage(protocol, raw) {
                 meter.usage = u;

@@ -7,13 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- A chat to an LM Studio model with reasoning effort `None` sent `off` on the OpenAI-compatible
-  endpoint, which rejects it (HTTP 400, "Invalid 'reasoning_effort' value: 'off'"). That endpoint
-  now gets `none`; the native endpoint still gets `off`.
-
-## [0.2.0] - 2026-12-16
+## [0.2.1] - 2026-12-19
 
 ### Added
 
@@ -43,6 +37,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `on` and `off` is sent no effort, and a `Strict` call is refused instead of changed. A raw
   `reasoning` or `reasoning_effort` in `extra_params` is left alone. The list is asked for once
   per model every five minutes.
+
+### Fixed
+
+- Attempt receipts retain server tool fees and 30-minute and 12-hour cache writes. Native
+  Anthropic streams now use the SDK's cumulative usage accounting.
+- Background retrievals settle final usage before delivering the completion. Concurrent
+  retrievals rely on the ledger transaction to bill once.
+- Gateway reservations use the resolved model's output limit even with routing suffixes.
+- OpenAI Chat streaming preserves upstream HTTP error bodies. Cancellation after a chat's
+  final event no longer produces a second terminal event.
+- Startup verification populates the writer's balance cache. Bedrock decoding moves the
+  buffered tail once per chunk, and raw streaming and model discovery avoid extra copies.
+- A chat to an LM Studio model with reasoning effort `None` sent `off` on the OpenAI-compatible
+  endpoint, which rejects it (HTTP 400, "Invalid 'reasoning_effort' value: 'off'"). That endpoint
+  now gets `none`; the native endpoint still gets `off`.
+
+## [0.2.0] - 2026-12-16
+
+### Added
+
 - Observed context windows, kept per endpoint and model. `Client::observe_context_window(endpoint,
   model, window)` records the window a provider reported for a model on an endpoint, only ever
   lowering it. `observed_context_window(endpoint, model)`, `observed_context_windows` (as
@@ -557,5 +571,6 @@ MSRV 1.89, edition 2024.
   loopback and requires JSON POSTs. `/metrics` and `/v1/models` require a key when keys exist.
 - `unsafe` code is forbidden in every crate; OpenSSL and `native-tls` are banned.
 
+[0.2.1]: https://github.com/Epistates/connectllm/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Epistates/connectllm/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Epistates/connectllm/releases/tag/v0.1.0

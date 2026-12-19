@@ -716,7 +716,7 @@ impl HttpTransport {
             url,
             method,
             extra_headers,
-            body,
+            body.map(Bytes::from),
             false,
         )
         .await
@@ -752,7 +752,7 @@ impl HttpTransport {
             url,
             method,
             extra_headers,
-            body,
+            body.map(Bytes::from),
             true,
         )
         .await
@@ -768,7 +768,7 @@ impl HttpTransport {
         url: &str,
         method: Method,
         extra_headers: &[(String, String)],
-        body: Option<Vec<u8>>,
+        body: Option<Bytes>,
         pass_errors: bool,
     ) -> Result<
         (
@@ -794,7 +794,6 @@ impl HttpTransport {
         }
         headers.extend(extra_headers.iter().cloned());
 
-        let body = body.map(Bytes::from);
         let mut resp = self
             .execute_once(
                 ctx,
@@ -1135,10 +1134,9 @@ impl RawTransport for RawHttpEndpoint {
     ) -> BoxFuture<'a, Result<RawHttpStreamResponse, LlmError>> {
         Box::pin(async move {
             let full_url = self.prepare_raw_request(&req)?;
-            let body_vec = req.body.map(|b| b.to_vec());
             let (status_code, resp_headers, stream) = self
                 .transport
-                .send_stream_passing_errors(
+                .send_stream_inner(
                     ctx,
                     self.signer.as_ref(),
                     &self.endpoint_id,
@@ -1146,7 +1144,8 @@ impl RawTransport for RawHttpEndpoint {
                     &full_url,
                     req.method,
                     &req.headers,
-                    body_vec,
+                    req.body,
+                    true,
                 )
                 .await?;
             let headers = resp_headers

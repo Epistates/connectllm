@@ -1536,6 +1536,33 @@ pub(crate) fn map_stop_reason(reason: Option<&str>) -> FinishReason {
     }
 }
 
+/// Accumulate non-null fields of an Anthropic stream usage update and return normalized
+/// counts. Start with `Value::Null` and keep the same accumulator until the message ends.
+/// Merging before normalization preserves cache counts omitted from later updates.
+pub fn merge_anthropic_usage(accumulated: &mut Value, update: &Value) -> Usage {
+    if let Some(fields) = update.as_object() {
+        if !accumulated.is_object() {
+            *accumulated = Value::Object(Map::new());
+        }
+        for (key, value) in fields {
+            // A later breakdown can report just one tool or one cache lifetime.
+            if let (Some(previous), Some(parts)) = (
+                accumulated.get_mut(key).and_then(Value::as_object_mut),
+                value.as_object(),
+            ) {
+                for (name, count) in parts {
+                    if !count.is_null() {
+                        previous.insert(name.clone(), count.clone());
+                    }
+                }
+            } else if !value.is_null() {
+                accumulated[key] = value.clone();
+            }
+        }
+    }
+    parse_usage(accumulated)
+}
+
 /// Parses an Anthropic Messages `usage` object.
 ///
 /// Cache writes are split by TTL from `cache_creation`, thinking tokens come from
@@ -1637,7 +1664,7 @@ pub(crate) struct AnthropicStreamDecoder {
     meta: StreamMeta,
     /// The `usage` object from `message_start`, overlaid with each `message_delta` usage
     /// (whose counts are cumulative), so one parser handles both.
-    raw_usage: Map<String, Value>,
+    raw_usage: Value,
     usage: Usage,
     finish_reason: FinishReason,
     emulated_tool_name: Option<String>,
@@ -1680,7 +1707,7 @@ impl AnthropicStreamDecoder {
                 provider_request_id,
                 warnings,
             ),
-            raw_usage: Map::new(),
+            raw_usage: Value::Null,
             usage: Usage::default(),
             finish_reason: FinishReason::Unknown,
             emulated_tool_name: None,
@@ -1730,17 +1757,6 @@ impl AnthropicStreamDecoder {
         out
     }
 
-    fn merge_usage(&mut self, u: &Value) {
-        if let Some(obj) = u.as_object() {
-            for (k, v) in obj {
-                if !v.is_null() {
-                    self.raw_usage.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        self.usage = parse_usage(&Value::Object(self.raw_usage.clone()));
-    }
-
     fn decode_frames(
         &mut self,
         frames: Vec<SseFrame>,
@@ -1776,7 +1792,7 @@ impl AnthropicStreamDecoder {
                             self.meta.model = m.to_string();
                         }
                         if let Some(u) = msg.get("usage") {
-                            self.merge_usage(u);
+                            self.usage = merge_anthropic_usage(&mut self.raw_usage, u);
                         }
                         self.input_transformations =
                             InputTransformation::list_from_value(msg.get("input_transformations"));
@@ -2011,7 +2027,7 @@ impl AnthropicStreamDecoder {
                             InputTransformation::list_from_value(Some(list));
                     }
                     if let Some(u) = val.get("usage") {
-                        self.merge_usage(u);
+                        self.usage = merge_anthropic_usage(&mut self.raw_usage, u);
                         if let Some(served) = anthropic_context::fallback_model(&self.usage) {
                             self.served_by_fallback = true;
                             if let Some(model) = served {

@@ -18,9 +18,9 @@ doc = false
 
 [dependencies]
 aws-lc-rs.workspace = true
-connectllm-core = { version = "=0.2.0", path = "../connectllm-core" }
-connectllm-engine = { version = "=0.2.0", path = "../connectllm-engine", features = ["vcr"] }
-connectllm-gateway = { version = "=0.2.0", path = "../connectllm-gateway" }
+connectllm-core = { version = "=0.2.1", path = "../connectllm-core" }
+connectllm-engine = { version = "=0.2.1", path = "../connectllm-engine", features = ["vcr"] }
+connectllm-gateway = { version = "=0.2.1", path = "../connectllm-gateway" }
 clap = { workspace = true, features = ["derive"] }
 jiff.workspace = true
 serde_json.workspace = true

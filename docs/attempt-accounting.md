@@ -12,8 +12,8 @@ restart test with `cargo test -p connectllm --example attempt_ledger`.
 
 ## Compatibility
 
-The unreleased workspace uses Rust 1.89, edition 2024, and exact matching versions of
-`connectllm-core`, `connectllm-engine` and `connectllm` (0.2.0). The facade re-exports
+The workspace uses Rust 1.89, edition 2024, and exact matching versions of
+`connectllm-core`, `connectllm-engine` and `connectllm` (0.2.1). The facade re-exports
 records in `connectllm::core` and the channel in `connectllm::engine::accounting`.
 Accounting requires no additional feature. SQLite is an example dependency only.
 
@@ -117,7 +117,8 @@ failed or cancelled response that reports none, as for a failed chat call.
 | Confirmed | Settle the provider amount or zero for a free endpoint. |
 
 Use `usage.reported`, `missing_input` and `missing_output` to distinguish explicit
-zeroes from omissions. Reasoning is part of output. Cache reads and both write TTLs
+zeroes from omissions. Reasoning is part of output. Receipts preserve billable server tool
+counts. Cache reads and writes across all supported lifetimes
 are part of input. `usage.iterations` lists each sampling step a provider billed
 separately (Anthropic compaction passes and the attempts of a refusal fallback chain);
 the top-level counts cover only the answering step, so the estimate prices each

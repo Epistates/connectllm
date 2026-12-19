@@ -323,7 +323,17 @@ async fn a_token_response_does_not_label_the_chat_attempt() {
 }
 
 /// A custom adapter that answers with token counts and no price.
-struct Counted;
+struct Counted(Usage);
+
+impl Default for Counted {
+    fn default() -> Self {
+        let mut usage = Usage::default();
+        usage.input_tokens = 2;
+        usage.output_tokens = 10;
+        usage.reported = true;
+        Self(usage)
+    }
+}
 
 impl ChatModel for Counted {
     fn capabilities(&self, _model: &str) -> Option<ModelCapabilities> {
@@ -336,10 +346,7 @@ impl ChatModel for Counted {
     ) -> BoxFuture<'a, Result<ChatResponse, LlmError>> {
         Box::pin(async move {
             let mut resp = ChatResponse::new(Message::assistant("x"), FinishReason::Stop);
-            resp.usage = Usage::default();
-            resp.usage.input_tokens = 2;
-            resp.usage.output_tokens = 10;
-            resp.usage.reported = true;
+            resp.usage = self.0.clone();
             resp.meta = ResponseMeta::default();
             resp.meta.resolved_model = req.model;
             Ok(resp)
@@ -392,7 +399,9 @@ async fn receipt_estimates_price_the_reported_service_tier() {
 #[tokio::test]
 async fn a_nested_clients_catalog_cost_does_not_confirm_the_bill() {
     let inner = Client::builder()
-        .register_endpoint(EndpointEntry::custom("ep", "test").with_chat(Arc::new(Counted)))
+        .register_endpoint(
+            EndpointEntry::custom("ep", "test").with_chat(Arc::new(Counted::default())),
+        )
         .build();
     let (sink, ledger) = sink();
     let outer = Client::builder()
@@ -438,7 +447,9 @@ async fn replaying_a_stream_cut_short_still_emits_its_receipt() {
     let (sink, ledger) = sink();
     let client = Client::builder()
         .with_attempt_sink(sink)
-        .register_endpoint(EndpointEntry::custom("ep", "test").with_chat(Arc::new(Counted)))
+        .register_endpoint(
+            EndpointEntry::custom("ep", "test").with_chat(Arc::new(Counted::default())),
+        )
         .with_interceptor(VcrInterceptor::new(dir.path(), VcrMode::Replay))
         .build();
     let items: Vec<_> = client.chat_stream(&ctx, req).await.unwrap().collect().await;
@@ -560,4 +571,47 @@ mod refusal_fallbacks {
         assert!(server.requests.lock().unwrap().is_empty());
         client.chat(&ctx, ask(false)).await.unwrap();
     }
+}
+
+async fn check_receipt(model: &str, usage: Usage) {
+    let (sink, ledger) = sink();
+    let client = Client::builder()
+        .with_attempt_sink(sink)
+        .register_endpoint(
+            EndpointEntry::custom("ep", "test").with_chat(Arc::new(Counted(usage.clone()))),
+        )
+        .build();
+    let response = client
+        .chat(
+            &CallContext::pinned("ep", model),
+            ChatRequest::new(model, vec![Message::user("hi")]),
+        )
+        .await
+        .unwrap();
+    settled(&ledger, 1).await;
+    let ledger = ledger.lock().unwrap();
+    let receipt = &ledger.receipts[0];
+    assert_eq!(receipt.usage, usage);
+    assert!(response.usage.cost_microdollars.is_some());
+    assert_eq!(
+        receipt.retained_microdollars,
+        response.usage.cost_microdollars
+    );
+}
+
+#[tokio::test]
+async fn receipts_keep_tool_fees() {
+    let mut usage = Counted::default().0;
+    usage.server_tool_calls.insert("web_search".into(), 1);
+    check_receipt("claude-opus-5-5", usage).await;
+}
+
+#[tokio::test]
+async fn receipts_keep_cache_write_lifetimes() {
+    let mut usage = Counted::default().0;
+    usage.input_tokens = 1000;
+    usage.cache_write_tokens = Some(1000);
+    usage.cache_write_30m_tokens = Some(200);
+    usage.cache_write_12h_tokens = Some(800);
+    check_receipt("gpt-6.2-sol", usage).await;
 }

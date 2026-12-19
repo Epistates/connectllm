@@ -1052,3 +1052,26 @@ async fn diligence_coalesce_concurrent_discovery_misses() {
     assert!(calls.iter().all(Result::is_ok));
     assert_eq!(discovery.0.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn cancellation_after_message_end_is_silent() {
+    let client = Client::builder()
+        .register_endpoint(endpoint(
+            "ep",
+            WireProtocol::OpenAiChat,
+            ScriptChat::new(Reply::Ok),
+        ))
+        .build();
+    let ctx = CallContext::pinned("ep", "m");
+    let mut stream = client.chat_stream(&ctx, req("m")).await.unwrap();
+    loop {
+        if matches!(
+            stream.next().await.unwrap().unwrap(),
+            StreamEvent::MessageEnd { .. }
+        ) {
+            break;
+        }
+    }
+    ctx.cancel.cancel();
+    assert!(stream.next().await.is_none());
+}

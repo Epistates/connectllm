@@ -21,7 +21,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use background::{BackgroundRegistry, BackgroundSubmit};
+use background::BackgroundSubmit;
 use bytes::Bytes;
 use connectllm_core::{
     CallContext, CancellationToken, ChatRequest, EmbeddingRequest, ModelPricing, RawHttpRequest,
@@ -104,7 +104,6 @@ pub struct GatewayState {
     /// [`GatewayConfig::anthropic_beta_allowlist`](crate::GatewayConfig).
     pub anthropic_beta_allowlist: Vec<String>,
     pub(crate) budgets: BudgetBook,
-    pub(crate) background: BackgroundRegistry,
     pub(crate) endpoint_telemetry: HashMap<String, EndpointTelemetry>,
     /// Cancelled when in-flight work must stop for shutdown; every call's context is a child.
     pub(crate) shutdown: CancellationToken,
@@ -136,7 +135,6 @@ impl GatewayState {
             fallback_pricing: None,
             anthropic_beta_allowlist: Vec::new(),
             budgets: BudgetBook::default(),
-            background: BackgroundRegistry::default(),
             endpoint_telemetry: HashMap::new(),
             shutdown: CancellationToken::new(),
             body_budget: Arc::new(Semaphore::new(128 * 1024 * 1024)),
@@ -1888,7 +1886,11 @@ async fn dispatch_chat(
             request_model: route.effective_model.clone(),
             endpoint_hint: route.endpoint_hint.clone(),
             input_estimate: estimate_chat_input_tokens(&req),
-            max_output_tokens: max_output_tokens(&state, &req),
+            max_output_tokens: max_output_tokens(
+                &state,
+                &route.effective_model,
+                req.max_output_tokens,
+            ),
             all_free: route.all_free,
             free: false,
             passthrough: passthrough_ep.is_some(),
@@ -2113,6 +2115,7 @@ fn relay_upstream_headers(upstream: &[(String, String)], error: bool, out: &mut 
 enum NativeFrame {
     /// An ordinary event.
     Data,
+    UsageOnly,
     /// The event that ends a successful stream.
     Terminal,
     /// The upstream's own error event, which ends the stream in the client's API already.
@@ -2144,6 +2147,12 @@ fn observe_native_frame(
     {
         return NativeFrame::Error;
     }
+    if dialect == IngressDialect::OpenAiChat
+        && val["choices"].as_array().is_some_and(Vec::is_empty)
+        && val["usage"].is_object()
+    {
+        return NativeFrame::UsageOnly;
+    }
     let terminal = match dialect {
         IngressDialect::OpenAiChat => val["choices"][0]["finish_reason"].is_string(),
         IngressDialect::OpenResponses => matches!(
@@ -2163,17 +2172,6 @@ fn observe_native_frame(
 /// `frames` as one chunk of the relayed body.
 fn joined(frames: Vec<String>) -> Bytes {
     Bytes::from(frames.concat())
-}
-
-/// True for an OpenAI Chat chunk that carries only usage: `choices` is empty and `usage` is set.
-fn is_usage_only_chunk(data: &str) -> bool {
-    data.contains("usage")
-        && serde_json::from_str::<Value>(data.trim()).is_ok_and(|v| {
-            v.get("choices")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
-                && v.get("usage").is_some_and(Value::is_object)
-        })
 }
 
 /// One parsed SSE event written back out.
@@ -2276,6 +2274,10 @@ async fn passthrough_stream(
             };
             match chunk_res {
                 Ok(bytes) => {
+                    if !sse {
+                        yield Ok::<Bytes, std::io::Error>(bytes);
+                        continue;
+                    }
                     let mut relayed = String::new();
                     let mut reframe = strip_usage_chunk;
                     match sniffer.push_bytes(&bytes) {
@@ -2285,7 +2287,8 @@ async fn passthrough_stream(
                         }
                         Ok(frames) => for frame in frames {
                             match observe_native_frame(dialect, &mut stream_meter, &mut tail, &frame.data) {
-                                NativeFrame::Data => {}
+                                NativeFrame::UsageOnly if reframe => continue,
+                                NativeFrame::Data | NativeFrame::UsageOnly => {}
                                 NativeFrame::Terminal => complete = true,
                                 NativeFrame::Error => {
                                     failed = true;
@@ -2293,7 +2296,7 @@ async fn passthrough_stream(
                                 }
                                 NativeFrame::Malformed => failed = true,
                             }
-                            if reframe && !is_usage_only_chunk(&frame.data) {
+                            if reframe {
                                 relayed.push_str(&encode_sse_frame(&frame));
                             }
                         }

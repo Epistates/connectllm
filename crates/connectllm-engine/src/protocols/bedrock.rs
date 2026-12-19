@@ -2612,39 +2612,44 @@ impl AwsEventStreamDecoder {
         self.buf.extend_from_slice(chunk);
         let mut frames = Vec::new();
         let err = self.drain_frames(&mut frames).err();
+        if err.is_some() {
+            self.buf.clear();
+        }
         (frames, err)
     }
 
     fn drain_frames(&mut self, frames: &mut Vec<AwsEventStreamFrame>) -> Result<(), String> {
-        while self.buf.len() >= 12 {
+        // Borrow complete frames, then move the partial tail only once per chunk.
+        let mut remaining = self.buf.as_slice();
+        while remaining.len() >= 12 {
             let total_len =
-                u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+                u32::from_be_bytes([remaining[0], remaining[1], remaining[2], remaining[3]])
+                    as usize;
             let headers_len =
-                u32::from_be_bytes([self.buf[4], self.buf[5], self.buf[6], self.buf[7]]) as usize;
+                u32::from_be_bytes([remaining[4], remaining[5], remaining[6], remaining[7]])
+                    as usize;
             let prelude_crc =
-                u32::from_be_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]]);
+                u32::from_be_bytes([remaining[8], remaining[9], remaining[10], remaining[11]]);
 
             if !(16..=MAX_EVENTSTREAM_MESSAGE_BYTES).contains(&total_len) {
-                self.buf.clear();
                 return Err(format!("invalid AWS EventStream total_length={total_len}"));
             }
             if headers_len > total_len - 16 {
-                self.buf.clear();
                 return Err(format!(
                     "invalid AWS EventStream headers_length={headers_len} for total={total_len}"
                 ));
             }
-            let expected_prelude = crc32_ieee(&self.buf[..8]);
+            let expected_prelude = crc32_ieee(&remaining[..8]);
             if prelude_crc != expected_prelude {
-                self.buf.clear();
                 return Err("AWS EventStream prelude CRC32 mismatch".into());
             }
 
-            if self.buf.len() < total_len {
+            if remaining.len() < total_len {
                 break;
             }
 
-            let frame_bytes: Vec<u8> = self.buf.drain(..total_len).collect();
+            let (frame_bytes, rest) = remaining.split_at(total_len);
+            remaining = rest;
             let msg_crc = u32::from_be_bytes([
                 frame_bytes[total_len - 4],
                 frame_bytes[total_len - 3],
@@ -2662,6 +2667,7 @@ impl AwsEventStreamDecoder {
             frames.push(AwsEventStreamFrame { headers, payload });
         }
 
+        self.buf.drain(..self.buf.len() - remaining.len());
         Ok(())
     }
 

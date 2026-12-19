@@ -1130,8 +1130,6 @@ mod azure {
         ));
     }
 
-    const SF_CERT: &str = include_str!("fixtures/sf_test_cert.pem");
-    const SF_KEY: &str = include_str!("fixtures/sf_test_key.pem");
     /// `openssl x509 -in sf_test_cert.pem -noout -fingerprint -sha1`.
     const SF_THUMBPRINT: &str = "9B:94:11:FA:B7:E9:C1:C6:44:72:24:7B:74:27:51:D7:A8:80:D2:E4";
 
@@ -1155,8 +1153,8 @@ mod azure {
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(
-                vec![CertificateDer::from_pem_slice(SF_CERT.as_bytes()).unwrap()],
-                PrivateKeyDer::from_pem_slice(SF_KEY.as_bytes()).unwrap(),
+                vec![CertificateDer::from_pem_file("src/tests/fixtures/sf_test_cert.pem").unwrap()],
+                PrivateKeyDer::from_pem_file("src/tests/fixtures/sf_test_key.pem").unwrap(),
             )
             .unwrap();
             let config = Arc::new(config);
@@ -1229,6 +1227,11 @@ mod azure {
 
     #[tokio::test]
     async fn service_fabric_pins_the_server_certificate_by_thumbprint() {
+        // Cargo creates Cargo.toml.orig in the published archive, which excludes the
+        // PEM fixtures. A missing fixture in a repository checkout must still fail.
+        if std::path::Path::new("Cargo.toml.orig").is_file() {
+            return;
+        }
         let server = TlsServer::start();
         let endpoint = format!("{}/metadata/identity/oauth2/token", server.base_url);
         let source = AzureEntraTokenSource::managed_identity(super::super::dummy_transport());

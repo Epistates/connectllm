@@ -1,6 +1,6 @@
-# ConnectLLM 0.2.0 support matrix
+# ConnectLLM 0.2.1 support matrix
 
-What each operation and provider path supports in 0.2.0, and how it is guarded. The test suite
+What each operation and provider path supports in 0.2.1, and how it is guarded. The test suite
 runs offline against recorded fixtures, loopback services and SQLite. Live provider round trips
 are opt-in [smoke tests](providers-and-auth.md#skippable-live-provider-smoke-tests) and are not
 part of CI. A model's advertised capabilities, account, region and deployment can further

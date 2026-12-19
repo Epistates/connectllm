@@ -1216,11 +1216,11 @@ impl EndpointRouter {
     }
 
     fn same_model(&self, a: &str, b: &str) -> bool {
-        let strip = |s: &'_ str| -> String { s.strip_prefix("models/").unwrap_or(s).to_string() };
-        let (a, b) = (strip(a), strip(b));
+        let a = a.strip_prefix("models/").unwrap_or(a);
+        let b = b.strip_prefix("models/").unwrap_or(b);
         a == b
             || matches!(
-                (self.catalog.resolve(&a), self.catalog.resolve(&b)),
+                (self.catalog.resolve(a), self.catalog.resolve(b)),
                 (Some(x), Some(y)) if x.id == y.id
             )
     }
@@ -2673,13 +2673,12 @@ impl Client {
                 next.run_chat_stream(ctx, req),
             )
             .await
-            .map(ensure_terminal_event)
         })
         .await;
         if let Err(err) = &result {
             self.learn_window(&model, err);
         }
-        result.map(|inner| bounded_stream(ctx, inner))
+        result.map(|inner| ensure_terminal_event(bounded_stream(ctx, inner)))
     }
 
     /// Embeds `req.inputs` on one endpoint: the pinned one, or under smart routing the first

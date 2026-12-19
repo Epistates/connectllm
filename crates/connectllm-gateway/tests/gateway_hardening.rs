@@ -3920,3 +3920,203 @@ fn gemini_continuation_options_are_refused_on_other_protocols() {
     assert!(config("gemini_generate").validate().is_ok());
     assert!(config("vertex_generate").validate().is_ok());
 }
+
+#[tokio::test]
+async fn openai_stream_preserves_http_error() {
+    let mut ep = EndpointEntry::new("mock", WireProtocol::OpenAiChat);
+    ep.raw = Some(Arc::new(RateLimited));
+    let client = Client::builder().register_endpoint(ep).build();
+    let state = Arc::new(keyed_state(
+        client,
+        vec![VirtualKeyConfig::from_plaintext("tenant", "vk_tenant")],
+    ));
+    let app = build_router(state);
+    let resp = app
+        .oneshot(post_with(
+            "/v1/chat/completions",
+            &[
+                ("x-api-key", "vk_tenant"),
+                ("x-connectllm-endpoint", "mock"),
+            ],
+            r#"{"model":"gpt-5.4-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 429);
+    assert_eq!(read_body_text(resp).await, RateLimited::BODY);
+}
+
+#[tokio::test]
+async fn resume_settles_before_terminal_delivery() {
+    let state = background_state(BackgroundUpstream::new(), false);
+    let app = build_router(state.clone());
+    let submit = r#"{"model":"gpt-5.4-mini","input":"hi","background":true}"#;
+    let res = app
+        .clone()
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let res = app
+        .oneshot(authed(
+            Method::GET,
+            "/v1/responses/resp_bg1?stream=true&starting_after=1",
+            "vk_alice",
+            "",
+        ))
+        .await
+        .unwrap();
+    let mut body = res.into_body().into_data_stream();
+    // The consumer has no reason to poll again once it sees the terminal event.
+    let first = body.next().await.unwrap().unwrap();
+    assert!(
+        std::str::from_utf8(&first)
+            .unwrap()
+            .contains("response.completed")
+    );
+    drop(body);
+    let spent = state.ledger.summary_by_key().await.unwrap()[0].spent_microdollars;
+    assert_eq!(spent, 3000);
+}
+
+#[tokio::test]
+async fn anthropic_stream_matches_unary_tool_cost() {
+    let raw = Arc::new(ScriptedRaw::new(
+        |_| {
+            (200,Bytes::from_static(br#"{"model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":10,"server_tool_use":{"web_search_requests":1}}}"#))
+        },
+        |_| {
+            vec![
+                "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":0}}}\n\n",
+                "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":10,\"server_tool_use\":{\"web_search_requests\":1}}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            ]
+        },
+    ));
+    let ep = raw_endpoint("mock", WireProtocol::AnthropicMessages, raw);
+    let client = Client::builder().register_endpoint(ep).build();
+    let state = Arc::new(keyed_state(
+        client,
+        vec![VirtualKeyConfig::from_plaintext("tenant", "vk_tenant")],
+    ));
+    let app = build_router(state.clone());
+    let mut prev = 0;
+    for stream in [false, true] {
+        let payload = json!({
+            "model": "claude-opus-5-5", "stream": stream, "max_tokens": 12,
+            "messages": [{"role":"user","content":"hi"}]
+        })
+        .to_string();
+        let r = app
+            .clone()
+            .oneshot(post_with(
+                "/v1/messages",
+                &[
+                    ("x-api-key", "vk_tenant"),
+                    ("x-connectllm-endpoint", "mock"),
+                ],
+                payload,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let _ = read_body_text(r).await;
+        let spent = state.ledger.summary_by_key().await.unwrap()[0].spent_microdollars;
+        assert_eq!(spent - prev, 14200, "stream={stream}");
+        prev = spent;
+    }
+}
+
+#[tokio::test]
+async fn startup_verification_warms_incremental_checks() {
+    let dir = temp_dir("review_rescan");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("audit.db");
+    let ledger = AuditLedger::open(&path, LedgerKey::generate().unwrap()).unwrap();
+    for i in 0..3 {
+        let mut row = connectllm_gateway::AuditEntry::default();
+        row.request_id = i.to_string();
+        row.key_id = "a".to_string();
+        row.cost_microdollars = 1;
+        ledger.record(row).await.unwrap();
+    }
+    assert_eq!(ledger.verify_hash_chain().await.unwrap(), 3);
+    let after_full = ledger
+        .verify(VerifyMode::Incremental)
+        .await
+        .unwrap()
+        .newly_verified;
+    let next = ledger
+        .verify(VerifyMode::Incremental)
+        .await
+        .unwrap()
+        .newly_verified;
+    drop(ledger);
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!((after_full, next), (0, 0));
+}
+
+#[tokio::test]
+async fn same_model_has_same_output_reservation() {
+    let ep = raw_endpoint(
+        "ep",
+        WireProtocol::OpenAiChat,
+        Arc::new(ScriptedRaw::new(anthropic_ok_unary, no_stream)),
+    );
+    let client = Client::builder().register_endpoint(ep).build();
+    let mut key = VirtualKeyConfig::from_plaintext("tenant", "vk_tenant");
+    key.max_budget_microdollars = Some(100_000);
+    let state = Arc::new(keyed_state(client, vec![key]));
+    let app = build_router(state);
+    for model in ["gpt-5.4-mini", "gpt-5.4-mini:nitro"] {
+        let req = post_with(
+            "/v1/chat/completions",
+            &[("x-api-key", "vk_tenant"), ("x-connectllm-endpoint", "ep")],
+            json!({"model":model,"messages":[{"role":"user","content":"hi"}]}).to_string(),
+        );
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 429, "{model}");
+    }
+}
+
+#[tokio::test]
+async fn resumed_completion_requires_a_successful_ledger_write() {
+    let dir = temp_dir("resume_write_failure");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("ledger.db");
+    let key = LedgerKey::generate().unwrap();
+    let upstream = BackgroundUpstream::new();
+    let state = background_state_on(upstream.clone(), false, &path, &key);
+    let submit = r#"{"model":"gpt-5.4-mini","input":"hi","background":true}"#;
+    let res = build_router(state.clone())
+        .oneshot(authed(Method::POST, "/v1/responses", "vk_alice", submit))
+        .await
+        .unwrap();
+    assert_eq!(read_body_json(res).await["status"], "queued");
+    let mut reader = background_state(upstream, false);
+    Arc::get_mut(&mut reader).unwrap().ledger =
+        Arc::new(AuditLedger::open_read_only(&path, key).unwrap());
+    let resume = || {
+        authed(
+            Method::GET,
+            "/v1/responses/resp_bg1?stream=true&starting_after=1",
+            "vk_alice",
+            "",
+        )
+    };
+    let res = build_router(reader).oneshot(resume()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.into_body()
+            .into_data_stream()
+            .next()
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let res = build_router(state.clone()).oneshot(resume()).await.unwrap();
+    assert!(read_body_text(res).await.contains("response.completed"));
+    assert_eq!(alice_spent(&state).await, 3000);
+    stop(state).await;
+    let _ = std::fs::remove_dir_all(dir);
+}

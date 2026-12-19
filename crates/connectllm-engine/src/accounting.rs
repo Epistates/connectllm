@@ -438,6 +438,12 @@ impl Attempt {
         u.cache_write_tokens = usage.cache_write_tokens.or(u.cache_write_tokens);
         u.cache_write_5m_tokens = usage.cache_write_5m_tokens.or(u.cache_write_5m_tokens);
         u.cache_write_1h_tokens = usage.cache_write_1h_tokens.or(u.cache_write_1h_tokens);
+        u.cache_write_30m_tokens = usage.cache_write_30m_tokens.or(u.cache_write_30m_tokens);
+        u.cache_write_12h_tokens = usage.cache_write_12h_tokens.or(u.cache_write_12h_tokens);
+        // Updates are cumulative. Replace reported counts without losing omitted tools.
+        for (name, count) in &usage.server_tool_calls {
+            u.server_tool_calls.insert(name.clone(), *count);
+        }
         // How the call ran selects the price multipliers the estimate applies.
         for (slot, reported) in [
             (&mut u.speed, &usage.speed),

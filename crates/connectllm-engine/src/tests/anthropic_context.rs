@@ -729,3 +729,20 @@ fn batches_drop_refusal_fallbacks() {
     assert!(kept[0].request.refusal_fallbacks.is_none());
     assert_eq!(betas(&anthropic(), &kept[0].request), None);
 }
+
+#[test]
+fn cumulative_usage_keeps_omitted_tools_and_replaces_repeated_counts() {
+    use crate::protocols::merge_anthropic_usage;
+    let mut raw = Value::Null;
+    let start = json!({"input_tokens":2,"server_tool_use":{"web_search_requests":1}});
+    merge_anthropic_usage(&mut raw, &start);
+    let update = json!({"output_tokens":4,"server_tool_use":{"web_fetch_requests":2}});
+    let usage = merge_anthropic_usage(&mut raw, &update);
+    assert_eq!(usage.server_tool_calls["web_search"], 1);
+    assert_eq!(usage.server_tool_calls["web_fetch"], 2);
+    assert_eq!(merge_anthropic_usage(&mut raw, &update), usage);
+    let end = json!({"server_tool_use":{"web_search_requests":0}});
+    let usage = merge_anthropic_usage(&mut raw, &end);
+    assert!(!usage.server_tool_calls.contains_key("web_search"));
+    assert_eq!(usage.server_tool_calls["web_fetch"], 2);
+}

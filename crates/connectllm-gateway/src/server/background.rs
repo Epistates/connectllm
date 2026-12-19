@@ -45,36 +45,12 @@ use connectllm_core::{CallContext, RawHttpRequest};
 use connectllm_engine::protocols::{SseParser, parse_usage};
 use futures_util::StreamExt;
 use serde_json::Value;
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Who submitted a background request, carried from routing to the response relay.
 #[derive(Debug, Clone)]
 pub(crate) struct BackgroundSubmit {
     pub owner: Option<String>,
-}
-
-/// The background responses whose final usage this process is billing now. The ledger decides
-/// whether a response is settled; this only keeps two follow-ups of one response from both
-/// starting to bill it.
-#[derive(Default)]
-pub(crate) struct BackgroundRegistry {
-    settling: Mutex<HashSet<String>>,
-}
-
-impl BackgroundRegistry {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.settling.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Takes the right to bill `id`'s final usage; false while another call holds it.
-    fn claim(&self, id: &str) -> bool {
-        self.lock().insert(id.to_string())
-    }
-
-    fn release(&self, id: &str) {
-        self.lock().remove(id);
-    }
 }
 
 /// The record of a response the gateway just submitted, with nothing billed yet. `settled` is
@@ -223,33 +199,26 @@ async fn follow_up(
 /// Bills the final usage of a stopped response once: the ledger bills what it has not billed
 /// for the response yet. Does nothing for a response that has not stopped, reports no usage or
 /// was already settled.
-async fn settle_completion(state: &Arc<GatewayState>, call: &FollowUp, response: &Value) {
+async fn settle_completion(
+    state: &Arc<GatewayState>,
+    call: &FollowUp,
+    response: &Value,
+) -> Result<(), GatewayError> {
     let stopped = response
         .get("status")
         .and_then(Value::as_str)
         .is_some_and(is_stopped);
     if !stopped || !response.get("usage").is_some_and(Value::is_object) {
-        return;
+        return Ok(());
     }
     let Some(usage) = parse_usage(IngressDialect::OpenResponses.wire_protocol(), response) else {
-        return;
+        return Ok(());
     };
-    if call.entry.settled || !state.background.claim(&call.id) {
-        return;
+    // Concurrent follow-ups are deduplicated by the ledger transaction.
+    let entry = &call.entry;
+    if entry.settled {
+        return Ok(());
     }
-    // Another follow-up may have settled it since this one looked it up.
-    let entry = match state.ledger.background_response(&call.id).await {
-        Ok(Some(entry)) if !entry.settled => entry,
-        Ok(_) => {
-            state.background.release(&call.id);
-            return;
-        }
-        Err(err) => {
-            state.background.release(&call.id);
-            tracing::error!(error = %err, "failed reading a background response record");
-            return;
-        }
-    };
     let plan = MeterPlan {
         operation: "chat",
         dialect_label: IngressDialect::OpenResponses.as_str(),
@@ -263,47 +232,34 @@ async fn settle_completion(state: &Arc<GatewayState>, call: &FollowUp, response:
         stream: false,
         mode: RequestedMode::default(),
     };
-    let req_id = call.ctx.request_id.clone();
-    let result = async {
-        let mut meter = Meter::begin_completion(
-            state,
-            call.key.clone(),
-            req_id.clone(),
-            call.trace.clone(),
-            plan,
-        )
+    let mut meter = Meter::begin_completion(
+        state,
+        call.key.clone(),
+        call.ctx.request_id.clone(),
+        call.trace.clone(),
+        plan,
+    )
+    .await?;
+    meter.dispatched().await?;
+    meter
+        .settle(Outcome {
+            endpoint: entry.endpoint.clone(),
+            response_model: response_model_of(IngressDialect::OpenResponses, response),
+            usage,
+            cost: None,
+            status: 200,
+            response_id: Some(call.id.clone()),
+            finish_reasons: response
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default(),
+            // The ledger bills only what it has not billed yet, in the same transaction.
+            background: Some(BackgroundWrite::Settle(call.id.clone())),
+            ..Default::default()
+        })
         .await?;
-        meter.dispatched().await?;
-        meter
-            .settle(Outcome {
-                endpoint: entry.endpoint.clone(),
-                response_model: response_model_of(IngressDialect::OpenResponses, response),
-                usage,
-                cost: None,
-                status: 200,
-                response_id: Some(call.id.clone()),
-                finish_reasons: response
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(|s| vec![s.to_string()])
-                    .unwrap_or_default(),
-                // The ledger bills only what it has not billed yet, in the same transaction.
-                background: Some(BackgroundWrite::Settle(call.id.clone())),
-                ..Default::default()
-            })
-            .await
-    }
-    .await;
-    state.background.release(&call.id);
-    match result {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::info!(request_id = %req_id, "background response had nothing left to bill")
-        }
-        Err(err) => {
-            tracing::error!(request_id = %req_id, error = %err, "failed settling a background response")
-        }
-    }
+    Ok(())
 }
 
 /// `GET /v1/responses/{id}`: retrieves a background response, or with `stream=true` replays its
@@ -369,7 +325,7 @@ async fn relay_unary(
     })?;
     let success = (200..300).contains(&raw.status);
     if success && let Ok(value) = serde_json::from_slice::<Value>(&raw.body) {
-        settle_completion(&state, &call, &value).await;
+        settle_completion(&state, &call, &value).await?;
     }
     let mut resp = Response::new(Body::from(raw.body));
     *resp.status_mut() = StatusCode::from_u16(raw.status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -414,7 +370,6 @@ async fn relay_stream(
         async_stream::stream! {
             let _cancel = cancel;
             let mut sniffer = SseParser::default();
-            let mut last: Option<Value> = None;
             loop {
                 match next_or_stop(&shutdown, idle, upstream.next()).await {
                     Ok(Some(Ok(bytes))) => {
@@ -427,7 +382,12 @@ async fn relay_stream(
                                     )
                                     && let Some(r) = v.get("response")
                                 {
-                                    last = Some(r.clone());
+                                    // A consumer can drop the body after this very frame.
+                                    if let Err(err) = settle_completion(&state, &call, r).await {
+                                        tracing::error!(request_id = %call.ctx.request_id, error = %err, "background settlement failed");
+                                        yield Err(std::io::Error::other("background settlement failed"));
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -439,9 +399,6 @@ async fn relay_stream(
                     }
                     Ok(None) | Err(StreamStop::Idle | StreamStop::Shutdown) => break,
                 }
-            }
-            if let Some(response) = last {
-                settle_completion(&state, &call, &response).await;
             }
         }
     };

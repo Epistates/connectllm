@@ -226,7 +226,10 @@ the shared format cannot carry is a 400 (`invalid_request_error`), never silentl
   unary submission is billed at the input estimate. A streamed submission is billed when the
   stream ends: the final usage if the stream showed it, otherwise (the stream closed early or
   the client left) an estimate from the input and the output seen. The first retrieve, cancel
-  or resumed stream that shows the response stopped carries the provider's final usage. Every
+  or resumed stream that shows the response stopped carries the provider's final usage.
+  The gateway waits for settlement before returning that response or relaying its terminal
+  event. If the write fails, the gateway returns an error or interrupts the open stream.
+  Retrieve the response again after the ledger recovers. Every
   one of these events bills only what the record does not hold yet, per amount and never below
   zero, and updates the record (and marks it settled, for the final usage) in the same
   transaction. So the usage is billed once whichever connection reports it first, two
@@ -362,7 +365,8 @@ to every endpoint. See [operation policies](support.md) for retry coverage.
 ## Audit Ledger
 
 The ledger is SQLite (`ledger_path`) in WAL mode with `synchronous=FULL` and a single writer
-thread. Full verification (`?verify=full`, `connectllm ledger verify`) and pending-spend
+thread. Startup verifies the full chain on that thread to initialize balances before serving.
+Online full verification (`?verify=full`, `connectllm ledger verify`) and pending-spend
 listings run on a second, read-only connection inside one read transaction, so they never
 delay settlements. It stores token counts, costs, endpoints, models and status, never prompts,
 completions or plaintext keys.
