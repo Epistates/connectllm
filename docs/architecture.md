@@ -22,9 +22,9 @@ applications, the HTTP gateway and the CLI.
 
 ### Layering Rules
 
-- **`connectllm-core`** has no HTTP client, TLS stack, database driver or async runtime. It depends
-  only on serde, `http` types, `bytes`, `futures-core`, `tokio-util` (for `CancellationToken`) and
-  `zeroize`, so schema crates and orchestrators can use it cheaply.
+- **`connectllm-core`** requires no running async runtime, HTTP client, TLS stack or database.
+  Its direct dependencies are `base64`, `bytes`, `futures-core`, `http`, `serde`, `serde_json`,
+  `thiserror`, `tokio-util` and `zeroize`. Cancellation uses `tokio-util`, which pulls in Tokio.
 - **`connectllm-engine`** owns HTTP execution (`reqwest` + `rustls`), cloud auth, the wire codecs,
   the interceptor chain and routing. It never depends on `axum`, `rusqlite` or `clap`. Providers
   and heavy subsystems are cargo features (see the README); the facade forwards the same features.
@@ -125,6 +125,12 @@ A strategy such as `route:fastest`, `route:cheapest`, `route:local-first`, `rout
 Automatic chat selection checks model membership using cached discovery or catalog support.
 Explicit SDK chains are operator assertions about model availability. Check custom endpoints
 without discovery yourself.
+
+[Routing examples](adoption.md) cover cost forecasts, first-token and completion objectives
+and `Client::explain_chat`. Cache affinity uses rendezvous hashing over endpoint and model,
+preserving the order of surviving targets when one leaves. Changing from the previous modulo
+algorithm can move existing conversations once. Local readiness includes the explicit output
+allowance in the estimated window requirement.
 
 Discovery uses up to eight concurrent lookups and a default ten-second cache. Fastest routing
 periodically probes eligible unmeasured routes (every 32nd selection on the tracker). The

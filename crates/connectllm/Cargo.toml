@@ -61,3 +61,7 @@ required-features = ["openai", "local"]
 
 [lints]
 workspace = true
+
+[[example]]
+name = "local_accounting"
+required-features = ["openai", "local"]
