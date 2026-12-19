@@ -111,4 +111,5 @@ mod preserved_thinking;
 mod protocol_regressions;
 #[cfg(all(feature = "openai", feature = "bedrock", feature = "gemini"))]
 mod provider_betas;
+#[cfg(any(feature = "openai", feature = "anthropic"))]
 mod tool_changes;

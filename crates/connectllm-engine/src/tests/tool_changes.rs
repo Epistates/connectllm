@@ -3,11 +3,18 @@
 
 use super::dummy_transport;
 use crate::auth::BearerAuthSigner;
-use crate::protocols::{AnthropicAdapter, BedrockConverseAdapter, OpenAiChatAdapter};
+#[cfg(feature = "anthropic")]
+use crate::protocols::AnthropicAdapter;
+#[cfg(feature = "bedrock")]
+use crate::protocols::BedrockConverseAdapter;
+#[cfg(feature = "openai")]
+use crate::protocols::OpenAiChatAdapter;
 use connectllm_core::{
-    CallContext, ChatRequest, ClearAt, ContentBlock, DegradationPolicy, LlmError, Message, Role,
-    SecretString, ToolDefinition, ToolOffer, TrustedHostPolicy,
+    CallContext, ChatRequest, ContentBlock, DegradationPolicy, Message, SecretString,
+    ToolDefinition, TrustedHostPolicy,
 };
+#[cfg(feature = "anthropic")]
+use connectllm_core::{ClearAt, LlmError, Role, ToolOffer};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -18,6 +25,7 @@ fn signer(host: &str) -> Arc<BearerAuthSigner> {
     ))
 }
 
+#[cfg(feature = "anthropic")]
 fn anthropic() -> AnthropicAdapter {
     AnthropicAdapter::new(
         "anthropic",
@@ -56,6 +64,7 @@ fn lenient(provider: &str, model: &str) -> CallContext {
     ctx
 }
 
+#[cfg(feature = "anthropic")]
 fn encode(req: &ChatRequest) -> (Value, Vec<String>, String) {
     let ctx = lenient("test", &req.model);
     let (body, _, warnings) = anthropic().build_request_body(&ctx, req, false).unwrap();
@@ -68,6 +77,7 @@ fn encode(req: &ChatRequest) -> (Value, Vec<String>, String) {
     (body, warnings, betas)
 }
 
+#[cfg(feature = "anthropic")]
 #[test]
 fn a_tool_definition_goes_in_place_and_needs_the_inline_tools_beta() {
     let req = request(
@@ -97,6 +107,7 @@ fn a_tool_definition_goes_in_place_and_needs_the_inline_tools_beta() {
     assert_eq!(body["tools"].as_array().unwrap().len(), 2);
 }
 
+#[cfg(feature = "anthropic")]
 #[test]
 fn naming_declared_tools_needs_only_the_tool_changes_beta() {
     let req = request(
@@ -110,6 +121,7 @@ fn naming_declared_tools_needs_only_the_tool_changes_beta() {
     assert_eq!(betas, "mid-conversation-tool-changes-2026-07-01");
 }
 
+#[cfg(feature = "anthropic")]
 #[test]
 fn an_mcp_toolset_adds_the_mcp_client_beta() {
     let req = request(
@@ -126,6 +138,7 @@ fn an_mcp_toolset_adds_the_mcp_client_beta() {
     );
 }
 
+#[cfg(feature = "anthropic")]
 #[test]
 fn a_turn_scoped_message_cannot_change_tools() {
     let mut req = request("claude-opus-5-5", vec![ContentBlock::remove_tool("calc")]);
@@ -140,6 +153,7 @@ fn a_turn_scoped_message_cannot_change_tools() {
     );
 }
 
+#[cfg(feature = "anthropic")]
 #[test]
 fn a_tool_change_outside_a_system_message_is_refused() {
     let mut req = request("claude-opus-5-5", vec![ContentBlock::remove_tool("calc")]);
@@ -148,6 +162,7 @@ fn a_tool_change_outside_a_system_message_is_refused() {
     assert!(anthropic().build_request_body(&ctx, &req, false).is_err());
 }
 
+#[cfg(feature = "anthropic")]
 #[test]
 fn a_model_without_in_place_system_messages_gets_the_changes_in_its_tool_list() {
     let req = request(
@@ -182,6 +197,7 @@ fn a_model_without_in_place_system_messages_gets_the_changes_in_its_tool_list() 
     ));
 }
 
+#[cfg(feature = "openai")]
 #[test]
 fn openai_chat_folds_tool_changes_and_ignores_defer_loading_with_a_warning() {
     let adapter = OpenAiChatAdapter::new(
@@ -216,6 +232,7 @@ fn openai_chat_folds_tool_changes_and_ignores_defer_loading_with_a_warning() {
     assert!(adapter.build_request_body(&strict, &req, false).is_err());
 }
 
+#[cfg(feature = "bedrock")]
 #[test]
 fn bedrock_converse_folds_tool_changes_into_its_tool_config() {
     let adapter = BedrockConverseAdapter::new(

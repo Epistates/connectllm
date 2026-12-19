@@ -31,10 +31,12 @@ pub(crate) enum ProviderWire {
 /// ```no_run
 /// # use connectllm_engine::{Client, Provider};
 /// # fn run(key: String, proxy_key: String) -> Result<(), connectllm_core::LlmError> {
-/// let client = Client::builder()
-///     .with_provider("groq", Provider::GROQ, key)?
-///     .with_provider("proxy", Provider::ANTHROPIC.at("https://llm-proxy.internal"), proxy_key)?
-///     .build();
+/// let builder = Client::builder();
+/// # #[cfg(feature = "openai")]
+/// let builder = builder.with_provider("groq", Provider::GROQ, key)?;
+/// # #[cfg(feature = "anthropic")]
+/// let builder = builder.with_provider("proxy", Provider::ANTHROPIC.at("https://llm-proxy.internal"), proxy_key)?;
+/// let client = builder.build();
 /// # Ok(()) }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
