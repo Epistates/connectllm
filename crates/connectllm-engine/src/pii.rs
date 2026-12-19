@@ -95,6 +95,29 @@ static NON_ASCII_DIGIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^\D0-9]").expect("valid digit class regex"));
 
 impl PiiScanner {
+    /// Replace each complete user text block containing a match. Returns the
+    /// number replaced. Run before routing and recording. Pair with Block for
+    /// residual matches in tools, metadata or other roles. Never edit signed state.
+    pub fn redact_user_text(req: &mut ChatRequest) -> usize {
+        let mut count = 0;
+        for message in &mut req.messages {
+            if message.role != connectllm_core::Role::User {
+                continue;
+            }
+            for block in &mut message.content {
+                if let ContentBlock::Text { text, .. } = block {
+                    let mut hits = Vec::new();
+                    Self::scan_text(text, &mut hits);
+                    if !hits.is_empty() {
+                        *text = "[REDACTED]".into();
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
     /// Scans everything in a chat request that is sent upstream: every content block of every
     /// message (text, reasoning, tool calls and results, text-like media and documents,
     /// message metadata), tool definitions, `extra_params`, MCP server configs, stop sequences

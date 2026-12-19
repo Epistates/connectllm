@@ -219,3 +219,11 @@ Example:
 OPENAI_API_KEY=sk-... GROQ_API_KEY=gsk_... \
   cargo test -p connectllm-engine --test live_smoke -- --ignored --nocapture
 ```
+
+## Explicit redaction and credential boundaries
+
+Use `connectllm::engine::pii::PiiScanner::redact_user_text(&mut request)` before SDK routing or recording when whole-block replacement is acceptable. It returns the number of changed user text blocks. A match replaces the entire block with `[REDACTED]`. Assistant turns, signed reasoning, tool data and metadata remain untouched. Pair this with `PiiPolicy::Block` to reject remaining scanner hits. Inspect the returned count in application logs without logging the content. The gateway does not silently rewrite prompts.
+
+Treat the process environment, local credential profiles, executable credential helpers and operator configuration as trusted deployment inputs. Give each workload a dedicated identity. Scope signing to the intended endpoints. Use metadata discovery only on the intended infrastructure. Keep virtual keys separate from provider credentials and restrict access to ledger keys, cassettes and snapshots. Cloud token parsing rejects empty access tokens, unusable or expired lifetimes and malformed responses without printing response contents. Missing optional expiry information is distinct from an explicitly expired token.
+
+The offline credential tests cover expiry, rotation and refresh concurrency. The opt-in live tests require separate deployment credentials. Run one named test against a disposable account with a small provider-side spend limit. A configured test may send a billable request. Record provider, model, region, UTC time and result. An unset environment variable causes the harness to skip that provider, so inspect the test output before declaring a live pass.

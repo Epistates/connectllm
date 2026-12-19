@@ -106,7 +106,7 @@ pub(crate) fn parse_oauth_access_token(bytes: &[u8]) -> Result<AccessToken, LlmE
         }
     }
     let parsed: TokenResp = serde_json::from_slice(bytes)
-        .map_err(|err| LlmError::auth_expired(format!("invalid OAuth2 token response: {err}")))?;
+        .map_err(|_| LlmError::auth_expired("invalid OAuth2 token response"))?;
     if parsed.access_token.trim().is_empty() {
         return Err(LlmError::auth_expired(
             "OAuth2 token response contained empty access_token",
@@ -115,6 +115,13 @@ pub(crate) fn parse_oauth_access_token(bytes: &[u8]) -> Result<AccessToken, LlmE
     let lifetime = seconds(parsed.expires_in.as_ref()).or_else(|| {
         seconds(parsed.expires_on.as_ref()).map(|at| at.saturating_sub(now_epoch_secs()))
     });
+    if lifetime == Some(0)
+        || (lifetime.is_none() && (parsed.expires_in.is_some() || parsed.expires_on.is_some()))
+    {
+        return Err(LlmError::auth_expired(
+            "OAuth2 token lifetime is invalid or expired",
+        ));
+    }
     let token = AccessToken::new(parsed.access_token);
     Ok(match lifetime {
         Some(secs) => token.with_expires_in(std::time::Duration::from_secs(secs)),
@@ -197,4 +204,19 @@ mod tests {
         }
         assert!(dbg.contains("client-id") && dbg.contains("AKIDEXAMPLE"));
     }
+}
+
+#[cfg(all(test, any(feature = "gcp-auth", feature = "azure-auth")))]
+#[test]
+fn oauth_lifetime_errors_do_not_expose_the_response() {
+    for body in [
+        r#"{"access_token":"dummy","expires_in":0}"#,
+        r#"{"access_token":"dummy","expires_on":"1"}"#,
+        r#"{"access_token":"dummy","expires_in":"invalid"}"#,
+        r#"{"access_token":{"dummy":true}}"#,
+    ] {
+        let error = parse_oauth_access_token(body.as_bytes()).unwrap_err();
+        assert!(!error.to_string().contains("dummy"));
+    }
+    assert!(parse_oauth_access_token(br#"{"access_token":"dummy"}"#).is_ok());
 }
