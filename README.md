@@ -110,7 +110,7 @@ covers setup for each.
 
 ```toml
 [dependencies]
-connectllm = "0.2"
+connectllm = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"  # for StreamExt when streaming
 ```
@@ -119,7 +119,7 @@ The default features are `openai`, `anthropic`, `gemini` and `local`. To build o
 
 ```toml
 [dependencies]
-connectllm = { version = "0.2", default-features = false, features = ["openai"] }
+connectllm = { version = "0.3", default-features = false, features = ["openai"] }
 ```
 
 ### Chat
@@ -216,7 +216,7 @@ cargo run -p connectllm --example attempt_ledger -- attempts.db
 Install the CLI:
 
 ```sh
-cargo install connectllm-cli
+cargo install connectllm-cli --locked --version 0.3.0
 ```
 
 Write a minimal `connectllm.toml`:
@@ -345,9 +345,9 @@ For shared results across gateway instances, build the CLI with `--features redi
 Run `connectllm provider list` to find a compatible protocol. For a compatible endpoint, start with a [sample manifest](https://github.com/Epistates/connectllm/tree/main/providers) and run `connectllm provider check providers/loopback`. For a new protocol, scaffold a Rust plugin and run its offline contract tests.
 
 ```sh
-# From the development checkout
-cargo run --locked -p connectllm-cli -- provider init acme --workspace "$PWD"
-cargo run --locked -p connectllm-cli -- provider check acme --test
+# With connectllm-cli 0.3.0 installed
+connectllm provider init acme
+connectllm provider check acme --test
 ```
 
 Only run `--test` on trusted projects. [Provider development guide](https://github.com/Epistates/connectllm/blob/main/docs/provider-development.md)
@@ -361,8 +361,8 @@ Only run `--test` on trusted projects. [Provider development guide](https://gith
 | [`connectllm-engine`](https://crates.io/crates/connectllm-engine) | `Client`, the interceptor pipeline, transport, protocol adapters, cloud credentials, catalog and routing |
 | [`connectllm-gateway`](https://crates.io/crates/connectllm-gateway) | The HTTP gateway, embeddable in your own server |
 | [`connectllm-cli`](https://crates.io/crates/connectllm-cli) | The `connectllm` binary |
-| `connectllm-provider-kit` | Adapter helpers for standalone Rust plugins |
-| `connectllm-conformance` | Loopback fixtures and contract checks for provider authors |
+| [`connectllm-provider-kit`](https://crates.io/crates/connectllm-provider-kit) | Adapter helpers for standalone Rust plugins |
+| [`connectllm-conformance`](https://crates.io/crates/connectllm-conformance) | Loopback fixtures and contract checks for provider authors |
 
 All five share one version. The minimum supported Rust version is 1.89 (edition 2024).
 
@@ -383,7 +383,7 @@ All five share one version. The minimum supported Rust version is 1.89 (edition 
 The [proposed 1.0 release criteria](https://github.com/Epistates/connectllm/blob/main/docs/adoption.md#stabilization-criteria-for-10)
 cover API stability, migration, protocol evidence, billing and performance.
 
-ConnectLLM is at 0.2.1. The API may change between minor versions before 1.0, and every change is
+ConnectLLM is at 0.3.0. The API may change between minor versions before 1.0, and every change is
 recorded in the changelog. The test suite runs offline against recorded provider fixtures,
 loopback servers and SQLite; live round trips against each provider are opt-in smoke tests
 (`cargo test -p connectllm-engine --all-features --test live_smoke -- --ignored`), each skipped

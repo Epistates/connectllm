@@ -103,7 +103,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked -p connectllm-gateway --features redis-cache --test gateway_hardening redis_shared -- --ignored
         env:
-          CONNECTLLM_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.cache.ports[6379] }}/0
+          CONNECTLLM_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.cache.ports['6379'] }}/0
 
   features:
     name: Feature combinations
@@ -144,6 +144,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: python3 scripts/release.py > "$RUNNER_TEMP/release-notes.md"
       - run: cargo package --workspace --locked
       - name: Test unpacked documentation using the packaged dependencies
         run: |

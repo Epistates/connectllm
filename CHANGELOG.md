@@ -7,26 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
+## [0.3.0] - 2026-12-19
 
-- Keep outstanding capped background work reserved across restarts. Review older queued submissions before upgrading. Existing ledgers cannot reconstruct those holds automatically.
-- Include response-header time in streaming latency, apply midstream cooldowns, preserve cumulative error usage and settle translated streams before terminal success.
-- Account for fallback model pricing under a cap, pass beta options to the selected adapter and restore isolated engine feature tests.
+ConnectLLM 0.3.0 adds standalone provider development, route previews and optional shared response caching. It also changes how the gateway reserves spend for background work.
+
+### Upgrade from 0.2.x
+
+- Update all direct ConnectLLM dependencies together to 0.3.0. The workspace uses exact internal versions. Plugins must return the requested endpoint ID.
+- Review queued background submissions before upgrading. Existing ledgers cannot reconstruct outstanding holds for previously queued work.
+- LocalFirst now uses stable prefix affinity among equivalent replicas. CacheSticky uses rendezvous hashing. Existing mappings can change. Set `[cache]` options `affinity = "off"` and `prompt = "off"` to disable automatic LocalFirst affinity and generated prompt hints.
+- The gateway and CLI include the response cache by default. **Response storage remains off until configured.** Use `--no-default-features` to omit the cache. Enable `redis-cache` for shared storage.
 
 ### Added
 
-- Share exact responses through optional Redis or Valkey storage with scoped keys, atomic expiry and bounded waits. Enable `redis-cache` on the gateway or CLI.
-
-- Add provider scaffolding, model declarations, a shared SDK and gateway plugin path, a provider kit and standalone contract tests. Plugins must return the requested endpoint ID.
-- Enable conservative provider hints and same-model LocalFirst affinity by default. Include response caching in default gateway builds with storage disabled until configured. Add revisioned automatic reuse, concurrent miss handling, SQLite persistence and application-defined equivalence.
-
-- Preview eligible chat targets and compare estimated request cost, first-token or completion latency. Local readiness considers output headroom and probes candidates concurrently.
-- Add explicit user text redaction, an optional per-key gateway response cache, duration histograms, invoice comparison, measured loopback workloads and a tested protocol matrix.
+- Scaffold and test providers with `connectllm provider init`, `list` and `check`. Declare models and pricing in TOML or use the shared SDK and gateway plugin API. The new `connectllm-provider-kit` and `connectllm-conformance` crates support independent adapters.
+- Preview eligible chat targets and compare estimated cost, first-token latency or completion latency. Local readiness checks output headroom and probes candidates concurrently.
+- Reuse eligible responses in memory, SQLite, Redis or Valkey. Deployment revisions, virtual key isolation and TTLs control reuse. Concurrent requests within a process can share a settled result. Embedded gateways can define equivalence classes in memory.
+- Add explicit user text redaction, duration histograms, invoice comparison, reproducible loopback benchmarks and a tested protocol matrix.
 
 ### Changed
 
-- Cache affinity uses rendezvous hashing. Existing affinity mappings may change on upgrade.
 - Stage streaming VCR recordings incrementally and encode file-backed OpenAI and Anthropic batches one row at a time.
+
+### Fixed
+
+- Preserve reservations for capped background work across restarts and account for fallback model pricing under a cap.
+- Include response-header time in streaming latency, apply midstream cooldowns, preserve cumulative error usage and settle translated streams before terminal success.
+- Pass beta options to the selected adapter and restore isolated engine feature tests.
 
 ## [0.2.1] - 2026-12-19
 
@@ -592,6 +599,7 @@ MSRV 1.89, edition 2024.
   loopback and requires JSON POSTs. `/metrics` and `/v1/models` require a key when keys exist.
 - `unsafe` code is forbidden in every crate; OpenSSL and `native-tls` are banned.
 
+[0.3.0]: https://github.com/Epistates/connectllm/releases/tag/v0.3.0
 [0.2.1]: https://github.com/Epistates/connectllm/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Epistates/connectllm/releases/tag/v0.2.0
 [0.1.0]: https://github.com/Epistates/connectllm/releases/tag/v0.1.0

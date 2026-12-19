@@ -1,6 +1,6 @@
 # Adopting ConnectLLM
 
-These instructions cover the development checkout. Features added since 0.2.1 require a source build.
+These instructions target ConnectLLM 0.3.0. Use the matching source tag for workspace examples.
 
 ## Five-minute Rust path
 

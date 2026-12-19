@@ -18,7 +18,7 @@ Set positive `context_window` and `max_output_tokens`. Boolean declarations defa
 
 ## New adapter or custom behavior
 
-From the source checkout, build a standalone project against local crates. Use this path until the matching helper crates are published.
+From the source checkout, build a standalone project against local crates. With the released CLI and matching crates on crates.io, use `connectllm provider init acme` without `--workspace`.
 
 ```sh
 cargo build --locked -p connectllm-cli

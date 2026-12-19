@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "connectllm-core",
  "connectllm-engine",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "aws-lc-rs",
  "clap",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-conformance"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axum",
  "connectllm-core",
@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "bytes",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-engine"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-stream",
  "aws-lc-rs",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-gateway"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-stream",
  "aws-lc-rs",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-provider-kit"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "connectllm-core",
  "connectllm-engine",

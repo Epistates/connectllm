@@ -29,21 +29,7 @@ jobs:
       - name: Check the tag, the version and the changelog
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version (expected v$version)"
-            exit 1
-          fi
-          # The crates depend on each other at exactly this version.
-          pins=$(grep -h '^connectllm-[a-z-]* = { version = "=' crates/*/Cargo.toml | grep -vc "version = \"=$version\"" || true)
-          if [ "$pins" != "0" ]; then
-            echo "::error::$pins internal dependency pins are not =$version"
-            exit 1
-          fi
-          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
-            echo "::error::CHANGELOG.md has no section for $version"
-            exit 1
-          fi
+          python3 scripts/release.py --tag "$GITHUB_REF_NAME"
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::the tagged commit is not on main"
             exit 1
@@ -54,15 +40,17 @@ jobs:
     needs: guard
     uses: ./.github/workflows/ci.yml
 
-  publish:
-    name: Publish to crates.io
+  base:
+    name: Publish core and engine
+    env:
+      PHASE: base
     needs: [guard, checks]
     runs-on: ubuntu-latest
     environment: release
     permissions:
       contents: read
       id-token: write # lets crates-io-auth-action trade the job's OIDC token for a crates.io token
-    steps:
+    steps: &publish-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -74,15 +62,59 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          for crate in connectllm-core connectllm-engine connectllm connectllm-gateway connectllm-provider-kit connectllm-conformance connectllm-cli; do
-            # A rerun after a partial failure skips what is already published.
-            status=$(curl -s -o /dev/null -w '%{http_code}' \
+          version=${GITHUB_REF_NAME#v}
+          crates=$(python3 scripts/release.py --tag "$GITHUB_REF_NAME" --phase "$PHASE")
+          for crate in $crates; do
+            # The two new helper crates need an initial owner publish after base.
+            status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
               -H 'User-Agent: connectllm-release-workflow' \
               "https://crates.io/api/v1/crates/$crate/$version")
-            if [ "$status" = "200" ]; then
-              echo "$crate $version is already on crates.io, skipping"
-              continue
+            case "$status" in
+              200) echo "$crate $version is already published"; continue ;;
+              404) ;;
+              *) echo "::error::crates.io returned HTTP $status for $crate"; exit 1 ;;
+            esac
+            if [[ "$version" == 0.3.0 && ( "$crate" == connectllm-provider-kit || "$crate" == connectllm-conformance ) ]]; then
+              echo "::error::First publish required for $crate. Follow RELEASING.md and rerun this job."
+              exit 1
             fi
             cargo publish -p "$crate" --locked
           done
+          if [[ "$PHASE" == base && "$version" == 0.3.0 ]]; then
+            echo 'Before approving the next job, publish the two helper crates from the tag as described in RELEASING.md.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  publish:
+    name: Publish remaining crates
+    needs: base
+    runs-on: ubuntu-latest
+    environment: release
+    env:
+      PHASE: remaining
+    permissions:
+      contents: read
+      id-token: write
+    steps: *publish-steps
+
+  github-release:
+    name: Draft GitHub release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Draft from the tagged changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Keeping the existing release for $GITHUB_REF_NAME"
+            exit 0
+          fi
+          python3 scripts/release.py --tag "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+            --title "ConnectLLM ${GITHUB_REF_NAME#v}" --notes-file "$RUNNER_TEMP/notes.md"

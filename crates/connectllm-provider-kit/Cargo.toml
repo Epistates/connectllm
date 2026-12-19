@@ -13,8 +13,8 @@ default = ["openai"]
 openai = ["connectllm-engine/openai"]
 
 [dependencies]
-connectllm-core = { version = "=0.2.1", path = "../connectllm-core" }
-connectllm-engine = { version = "=0.2.1", path = "../connectllm-engine", default-features = false }
+connectllm-core = { version = "=0.3.0", path = "../connectllm-core" }
+connectllm-engine = { version = "=0.3.0", path = "../connectllm-engine", default-features = false }
 
 [lints]
 workspace = true
