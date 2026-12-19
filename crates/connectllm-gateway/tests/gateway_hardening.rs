@@ -4120,3 +4120,214 @@ async fn resumed_completion_requires_a_successful_ledger_write() {
     stop(state).await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn queued_work_keeps_budget_until_completion_across_restart() {
+    let dir = temp_dir("queue_budget");
+    let path = dir.join("ledger.db");
+    let key = LedgerKey::generate().unwrap();
+    let open = || {
+        let mut ep = EndpointEntry::new("oai", WireProtocol::OpenResponses);
+        ep.raw = Some(BackgroundUpstream::new());
+        let mut alice = VirtualKeyConfig::from_plaintext("alice", "vk_alice");
+        alice.max_budget_microdollars = Some(3000);
+        Arc::new(GatewayState::new(
+            Client::builder().register_endpoint(ep).build(),
+            VirtualKeyStore::new(vec![alice]),
+            AuditLedger::open(&path, key.clone()).unwrap(),
+        ))
+    };
+    let submit = || {
+        authed(
+            Method::POST,
+            "/v1/responses",
+            "vk_alice",
+            r#"{"model":"gpt-5.4-mini","input":"hi","background":true,"max_output_tokens":500}"#,
+        )
+    };
+    let state = open();
+    assert_eq!(
+        build_router(state.clone())
+            .oneshot(submit())
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let pending = state.ledger.pending_spend().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].estimated_microdollars, 2250);
+    assert_eq!(
+        build_router(state.clone())
+            .oneshot(submit())
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    stop(state).await;
+    let state = open();
+    assert_eq!(
+        build_router(state.clone())
+            .oneshot(submit())
+            .await
+            .unwrap()
+            .status(),
+        429
+    );
+    for _ in 0..2 {
+        let get = authed(Method::GET, "/v1/responses/resp_bg1", "vk_alice", "");
+        assert_eq!(
+            build_router(state.clone())
+                .oneshot(get)
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert!(state.ledger.pending_spend().await.unwrap().is_empty());
+    }
+    assert_eq!(state.ledger.event_count().await.unwrap(), 2);
+    stop(state).await;
+}
+
+#[cfg(feature = "response-cache")]
+#[tokio::test]
+async fn opted_in_cache_is_per_key_and_hits_are_free() {
+    let chat = Arc::new(SlowChat {
+        delay: Duration::ZERO,
+        cost: 100,
+        calls: AtomicUsize::new(0),
+    });
+    let ep = EndpointEntry::new("slow", WireProtocol::OpenAiChat).with_chat(chat.clone());
+    let mut state = keyed_state(
+        Client::builder().register_endpoint(ep).build(),
+        vec![
+            VirtualKeyConfig::from_plaintext("one", "vk1"),
+            VirtualKeyConfig::from_plaintext("two", "vk2"),
+        ],
+    );
+    state.enable_response_cache = true;
+    state.enable_passthrough = false;
+    let state = Arc::new(state);
+    for (key, mode, text, hit) in [
+        ("vk1", "allow", "hi", false),
+        ("vk1", "allow", "hi", true),
+        ("vk2", "allow", "hi", false),
+        ("vk1", "off", "hi", false),
+        ("vk1", "allow", "hello", false),
+    ] {
+        let res=build_router(state.clone()).oneshot(post_with("/v1/chat/completions",
+            &[("x-api-key",key),("x-connectllm-cache",mode),("x-connectllm-endpoint","slow")],
+            json!({"model":"gpt-5.4-mini","store":false,"temperature":0,"messages":[{"role":"user","content":text}]}).to_string())).await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers().contains_key("x-connectllm-cache"), hit);
+        assert_eq!(
+            read_body_json(res).await["choices"][0]["message"]["content"],
+            "ok"
+        );
+    }
+    assert_eq!(chat.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(state.ledger.event_count().await.unwrap(), 5);
+    assert_eq!(
+        state.ledger.key_spent_microdollars("one").await.unwrap(),
+        300
+    );
+}
+
+struct PartialReport;
+
+impl ChatModel for PartialReport {
+    fn capabilities(&self, _: &str) -> Option<ModelCapabilities> {
+        None
+    }
+
+    fn chat<'a>(
+        &'a self,
+        _: &'a CallContext,
+        _: ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, LlmError>> {
+        Box::pin(async { unreachable!() })
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        _: &'a CallContext,
+        req: ChatRequest,
+    ) -> BoxFuture<'a, Result<BoxStream<'static, Result<StreamEvent, LlmError>>, LlmError>> {
+        Box::pin(async move {
+            let mut early = Usage::default();
+            early.reported = true;
+            early.input_tokens = 100;
+            early.cached_input_tokens = Some(50);
+            early.output_tokens = 1;
+            let mut late = Usage::default();
+            late.reported = true;
+            late.missing_input = true;
+            late.output_tokens = 40;
+            late.reasoning_tokens = Some(30);
+            let mut provenance = connectllm_core::ErrorProvenance::for_endpoint("ep");
+            provenance.usage = Some(late);
+            let events = [
+                Ok(StreamEvent::MessageStart {
+                    endpoint: "ep".into(),
+                    model: req.model,
+                    provider_request_id: None,
+                }),
+                Ok(StreamEvent::TextDelta {
+                    block_index: 0,
+                    text: "hi".into(),
+                    logprob: None,
+                }),
+                Ok(StreamEvent::UsageUpdate { usage: early }),
+                Err(LlmError::Transient {
+                    message: "interrupted".into(),
+                    provenance: Box::new(provenance),
+                }),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(events)) as BoxStream<'static, _>)
+        })
+    }
+}
+
+#[tokio::test]
+async fn translated_stream_bills_error_usage_before_delivery() {
+    let ep = EndpointEntry::new("ep", WireProtocol::OpenAiChat).with_chat(Arc::new(PartialReport));
+    let client = Client::builder().register_endpoint(ep).build();
+    let mut expected = Usage::default();
+    expected.input_tokens = 100;
+    expected.cached_input_tokens = Some(50);
+    expected.output_tokens = 40;
+    expected.reasoning_tokens = Some(30);
+    let cost = expected
+        .estimate_cost_microdollars(client.catalog().billable_price("gpt-5.4-mini").unwrap());
+    let state = Arc::new(keyed_state(
+        client,
+        vec![VirtualKeyConfig::from_plaintext("one", "vk1")],
+    ));
+    let response = build_router(state.clone())
+        .oneshot(post_with(
+            "/v1/chat/completions",
+            &[("x-api-key", "vk1"), ("x-connectllm-endpoint", "ep")],
+            r#"{"model":"gpt-5.4-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body().into_data_stream();
+    loop {
+        let bytes = body.next().await.expect("expected error frame").unwrap();
+        if String::from_utf8_lossy(&bytes).contains("\"error\"") {
+            break;
+        }
+    }
+    // No further polls, including for [DONE].
+    assert_eq!(state.ledger.event_count().await.unwrap(), 1);
+    assert_eq!(
+        state.ledger.key_spent_microdollars("one").await.unwrap(),
+        cost
+    );
+    let metrics = state.metrics.render_prometheus();
+    assert!(metrics.contains(r#"connectllm_request_duration_seconds_bucket{endpoint="ep",model="gpt-5.4-mini",le="+Inf"} 1"#),"{metrics}");
+    drop(body);
+}

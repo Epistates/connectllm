@@ -312,8 +312,12 @@ pub(crate) fn emit_genai_telemetry(entry: &AuditEntry, span: &GenAiSpan) {
 /// Longest model label exported to Prometheus.
 pub const MAX_MODEL_LABEL_LEN: usize = 128;
 
+const LATENCY_BOUNDS: [u64; 13] = [
+    1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 15000, 60000,
+];
 #[derive(Debug, Default, Clone)]
 struct ModelRouteStats {
+    latency_buckets: [u64; LATENCY_BOUNDS.len()],
     passthrough_total: u64,
     input_tokens_total: u64,
     output_tokens_total: u64,
@@ -363,6 +367,9 @@ impl GatewayMetrics {
             .saturating_add(entry.cost_microdollars);
         stats.latency_ms_sum = stats.latency_ms_sum.saturating_add(entry.latency_ms);
         stats.latency_ms_count += 1;
+        for (bound, count) in LATENCY_BOUNDS.iter().zip(&mut stats.latency_buckets) {
+            *count += u64::from(entry.latency_ms <= *bound);
+        }
     }
 
     /// Renders every metric in the Prometheus text exposition format, as served on `/metrics`.
@@ -492,6 +499,36 @@ impl GatewayMetrics {
             );
         }
 
+        let _ = writeln!(out, "# TYPE connectllm_request_duration_seconds histogram");
+        for ((ep, model), stats) in &guard.routes {
+            let labels = format!(
+                r#"endpoint="{}",model="{}""#,
+                prom_escape(ep),
+                prom_escape(model)
+            );
+            for (ms, n) in LATENCY_BOUNDS.iter().zip(stats.latency_buckets) {
+                let _ = writeln!(
+                    out,
+                    r#"connectllm_request_duration_seconds_bucket{{{labels},le="{}"}} {n}"#,
+                    *ms as f64 / 1000.
+                );
+            }
+            let _ = writeln!(
+                out,
+                r#"connectllm_request_duration_seconds_bucket{{{labels},le="+Inf"}} {}"#,
+                stats.latency_ms_count
+            );
+            let _ = writeln!(
+                out,
+                "connectllm_request_duration_seconds_count{{{labels}}} {}",
+                stats.latency_ms_count
+            );
+            let _ = writeln!(
+                out,
+                "connectllm_request_duration_seconds_sum{{{labels}}} {}",
+                stats.latency_ms_sum as f64 / 1000.
+            );
+        }
         out
     }
 }

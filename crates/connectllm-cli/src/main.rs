@@ -291,6 +291,12 @@ async fn run(cli: Cli) -> Result<(), String> {
             let mut builder = Client::builder()
                 .with_transport_config(transport.clone())
                 .with_pii_policy(effective_pii);
+            if let Some(price) = cfg.fallback_pricing.clone() {
+                builder = builder.with_interceptor(
+                    connectllm_engine::interceptor::BudgetGuardInterceptor::new(None)
+                        .with_fallback_price(price),
+                );
+            }
             let ewma_save_target = if let Some(ewma_path_str) = &cfg.ewma_state_path {
                 let path = PathBuf::from(ewma_path_str);
                 let ewma = Arc::new(EwmaTracker::default());
@@ -340,6 +346,10 @@ async fn run(cli: Cli) -> Result<(), String> {
             state.pii_policy = effective_pii;
             state.enable_passthrough = cfg.enable_passthrough;
             state.require_native_chat = cfg.require_native_chat;
+            #[cfg(feature = "response-cache")]
+            {
+                state.enable_response_cache = cfg.enable_response_cache;
+            }
             state.limits = limits;
             state.metrics_token_sha256 = cfg.metrics_token_sha256;
             state.live_models_min_interval =

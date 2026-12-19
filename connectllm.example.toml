@@ -70,6 +70,9 @@ live_models_min_interval_secs = 10
 # otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
 # otlp_allowed_hosts = ["127.0.0.1"]
 
+# Optional CLI feature response-cache. See docs/gateway.md before enabling.
+# enable_response_cache = true
+
 [[endpoints]]
 id = "ollama"
 protocol = "ollama_native"

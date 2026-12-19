@@ -2,7 +2,7 @@
 //!
 //! The gateway puts a `connectllm_engine::Client` behind the OpenAI, Anthropic and Gemini HTTP
 //! APIs, so existing SDKs and tools can call any configured backend. It also runs as a local
-//! developer daemon through `connectllm serve`. It stores no prompts or completions.
+//! developer daemon through `connectllm serve`. Its ledger stores no prompts or completions. Optional response caching retains completions in memory.
 //!
 //! - **Ingress dialects**: `/v1/responses` (OpenAI Responses), `/v1/chat/completions` (OpenAI
 //!   Chat), `/v1/messages` (Anthropic Messages), `/v1beta/models/{model}:{action}` (Gemini

@@ -15,7 +15,7 @@
 use crate::auth::{RateTicket, VirtualKeyConfig};
 use crate::dialects::IngressDialect;
 use crate::error::GatewayError;
-use crate::ledger::{AuditEntry, BackgroundWrite};
+use crate::ledger::AuditEntry;
 use crate::otel::{GenAiSpan, TraceContext, emit_genai_telemetry, genai_provider_name};
 use crate::server::GatewayState;
 use connectllm_core::{BillingMode, ChatRequest, ModelPricing, Usage};
@@ -158,6 +158,7 @@ pub(crate) struct Outcome {
     pub error_type: Option<String>,
     /// A background response change written in the same ledger transaction as the event.
     pub background: Option<crate::ledger::BackgroundWrite>,
+    pub cache_hit: bool,
 }
 
 /// One metered call: holds the budget reservation and rate ticket until it is settled.
@@ -352,13 +353,17 @@ impl Meter {
         let mut usage = Usage::default();
         usage.input_tokens = self.plan.input_estimate;
         usage.output_tokens = self.plan.max_output_tokens;
-        let catalog = self.state.client.catalog();
         let alternates = self
             .plan
             .mode
             .fallback_models
             .iter()
-            .filter_map(|m| catalog.billable_price(m).cloned());
+            .map(|m| {
+                price_for(&self.state, m).ok_or_else(|| {
+                    GatewayError::Forbidden(format!("unpriced fallback model `{m}`"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(std::iter::once(pricing)
             .chain(alternates)
             .map(|p| {
@@ -401,11 +406,11 @@ impl Meter {
             .take()
             .expect("dispatch reserved ledger capacity");
         match background {
-            Some(write @ (BackgroundWrite::Stream { .. } | BackgroundWrite::Settle(_))) => {
-                slot.settle_then(entry, write, move |written| publish.apply(written))
-            }
+            Some(write) => slot.settle_then(entry, write, move |written, change| {
+                publish.apply(written, change)
+            }),
             other => {
-                publish.apply(Some(&entry));
+                publish.apply(Some(&entry), Default::default());
                 slot.settle(entry, other)
             }
         }
@@ -426,13 +431,13 @@ impl Meter {
                         outcome
                             .response_model
                             .as_deref()
-                            .and_then(|m| state.client.catalog().billable_price(m).cloned())
+                            .and_then(|m| price_for(state, m))
                     })
                     .map(|p| {
                         // A fallback model's iteration at that model's rates.
-                        outcome.usage.estimate_cost_by_model(&p, |m| {
-                            state.client.catalog().billable_price(m).cloned()
-                        })
+                        outcome
+                            .usage
+                            .estimate_cost_by_model(&p, |m| price_for(state, m))
                     })
                     .unwrap_or(0)
             })
@@ -461,7 +466,9 @@ impl Meter {
                 .unwrap_or_else(|| "anonymous".into()),
             ingress_dialect: self.plan.dialect_label.into(),
             usage_source: Some(
-                if self.plan.free {
+                if outcome.cache_hit {
+                    "cache_hit"
+                } else if self.plan.free {
                     "free"
                 } else if outcome.usage.estimated && outcome.status >= 400 {
                     "partial"
@@ -538,12 +545,17 @@ struct Publish {
 impl Publish {
     /// Publishes `entry`. With `None`, no event was written: the reservation is released and
     /// nothing is recorded.
-    fn apply(self, entry: Option<&AuditEntry>) {
+    fn apply(self, entry: Option<&AuditEntry>, change: crate::ledger::HoldChange) {
         let state = &self.state;
-        if let Some((key, reserved)) = &self.budget {
-            state
-                .budgets
-                .commit(key, *reserved, entry.map_or(0, |e| e.cost_microdollars));
+        if let Some((key, reserved)) = &self.budget
+            && let Some(book) = state.budgets.lock().get_mut(key)
+        {
+            book.reserved = book.reserved.saturating_sub(*reserved);
+            book.spent = book
+                .spent
+                .saturating_sub(change.released)
+                .saturating_add(change.retained)
+                .saturating_add(entry.map_or(0, |e| e.cost_microdollars));
         }
         let Some(entry) = entry else {
             return;
@@ -689,6 +701,7 @@ impl StreamMeter {
             },
             error_type: self.error_type.clone(),
             background: self.background.take(),
+            cache_hit: false,
         }
     }
 
@@ -701,6 +714,13 @@ impl StreamMeter {
     /// Settles after the upstream stream ended. `complete` is false when it ended with an error
     /// (set `status` first).
     pub(crate) async fn finish(mut self, complete: bool) {
+        if let Err(err) = self.settle(complete).await {
+            tracing::error!(error=%err,"failed settling streamed call");
+        }
+    }
+
+    /// Take the meter before awaiting the writer so cancellation cannot settle twice.
+    pub(crate) async fn settle(&mut self, complete: bool) -> Result<(), GatewayError> {
         if !complete && (200..300).contains(&self.status) {
             self.status = 502;
         }
@@ -712,11 +732,9 @@ impl StreamMeter {
         );
         let outcome = self.outcome(complete);
         if let Some(meter) = self.meter.take() {
-            let req_id = meter.req_id().to_string();
-            if let Err(err) = meter.settle(outcome).await {
-                tracing::error!(request_id = %req_id, error = %err, "failed settling streamed call");
-            }
+            meter.settle(outcome).await?;
         }
+        Ok(())
     }
 }
 
@@ -1092,7 +1110,7 @@ pub(crate) fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::{AuditLedger, LedgerKey};
+    use crate::ledger::{AuditLedger, BackgroundWrite, LedgerKey};
     use crate::{VirtualKeyConfig, VirtualKeyStore};
 
     fn priced_state(key: &VirtualKeyConfig) -> Arc<GatewayState> {
@@ -1210,6 +1228,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_budget_requires_a_quote_for_every_refusal_fallback() {
+        let mut key = VirtualKeyConfig::from_plaintext("tenant", "fixture");
+        key.max_budget_microdollars = Some(1_000_000);
+        let mut state = priced_state(&key);
+        let make_plan = || {
+            let mut p = plan(RequestedMode::default());
+            p.request_model = "gpt-5.4-mini".into();
+            p.mode.runs = 2;
+            p.mode.fallback_models.push("unlisted-model".into());
+            p
+        };
+        let trace = || TraceContext::from_headers(&http::HeaderMap::new());
+        Arc::get_mut(&mut state).unwrap().fallback_pricing = None;
+        let result = Meter::begin(
+            &state,
+            Some(key.clone()),
+            "unknown".into(),
+            trace(),
+            make_plan(),
+        )
+        .await;
+        assert!(matches!(result, Err(GatewayError::Forbidden(_))));
+        drop(result);
+        Arc::get_mut(&mut state).unwrap().fallback_pricing =
+            Some(ModelPricing::new(10_000_000, 20_000_000));
+        let meter = Meter::begin(&state, Some(key), "known".into(), trace(), make_plan())
+            .await
+            .unwrap();
+        assert_eq!(meter.reserved, 60_000);
+    }
+
+    #[tokio::test]
     async fn holds_price_the_requested_mode_and_settlement_the_reported_one() {
         let mut key = VirtualKeyConfig::from_plaintext("tenant", "fixture");
         key.max_budget_microdollars = Some(1_000_000);
@@ -1253,7 +1303,7 @@ mod tests {
         };
         // Budgets follow the entry once it is published.
         let (entry, publish) = fast.finish(&served(&usage));
-        publish.apply(Some(&entry));
+        publish.apply(Some(&entry), Default::default());
         assert_eq!(entry.cost_microdollars, 1_500);
         fast.done = true;
 
@@ -1268,7 +1318,7 @@ mod tests {
         .unwrap();
         usage.speed = Some("fast".into());
         let (entry, publish) = fast_again.finish(&served(&usage));
-        publish.apply(Some(&entry));
+        publish.apply(Some(&entry), Default::default());
         assert_eq!(entry.cost_microdollars, 9_000);
         fast_again.done = true;
         assert_eq!(state.budgets.lock()[&key.id].reserved, 0);

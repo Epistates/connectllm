@@ -7,6 +7,8 @@ use crate::dialects::{
     openai_chat_value, render_response,
 };
 mod background;
+#[cfg(feature = "response-cache")]
+mod cache;
 use crate::error::{ErrorDialect, ErrorShape, GatewayError};
 use crate::ledger::{AuditLedger, BackgroundWrite, LedgerError, VerifyMode};
 use crate::metering::{
@@ -26,7 +28,6 @@ use bytes::Bytes;
 use connectllm_core::{
     CallContext, CancellationToken, ChatRequest, EmbeddingRequest, ModelPricing, RawHttpRequest,
     RerankRequest, SmartStrategy, StreamEvent, TokenCountRequest, TokenCountResponse, Usage,
-    WireProtocol,
 };
 use connectllm_engine::ewma::parse_virtual_route;
 use connectllm_engine::pii::{PiiKind, PiiPolicy, PiiScanner};
@@ -87,6 +88,11 @@ pub struct GatewayState {
     pub enable_passthrough: bool,
     /// Reject chat requests that cannot be relayed in their native dialect.
     pub require_native_chat: bool,
+    /// Allow per-key exact response reuse for explicitly opted-in, pinned text requests.
+    #[cfg(feature = "response-cache")]
+    pub enable_response_cache: bool,
+    #[cfg(feature = "response-cache")]
+    responses: cache::Cache,
     /// Body size, timeout and concurrency limits. Defaults to [`ServerLimits::default`].
     pub limits: ServerLimits,
     pub(crate) model_cache: ModelCache,
@@ -127,6 +133,10 @@ impl GatewayState {
             pii_policy: PiiPolicy::PinToLocalOrZdr,
             enable_passthrough: true,
             require_native_chat: false,
+            #[cfg(feature = "response-cache")]
+            enable_response_cache: false,
+            #[cfg(feature = "response-cache")]
+            responses: cache::Cache::default(),
             limits: ServerLimits::default(),
             model_cache: Arc::new(RwLock::new(None)),
             model_cache_ttl: Duration::from_secs(30),
@@ -918,6 +928,8 @@ struct Route {
     require_zdr: bool,
     /// Set for a background Responses submission.
     background: Option<BackgroundSubmit>,
+    #[cfg(feature = "response-cache")]
+    cache_key: Option<String>,
 }
 
 /// Applies the key's model and endpoint allowlists and the local/ZDR requirements, and builds
@@ -1039,6 +1051,8 @@ fn resolve_route(
         all_free,
         require_zdr: pii.force_zdr,
         background: None,
+        #[cfg(feature = "response-cache")]
+        cache_key: None,
     })
 }
 
@@ -1823,21 +1837,9 @@ async fn dispatch_chat(
         // A translated request carries the client's betas to an upstream that has them, so
         // fields such as `context_management` keep the beta that enables them.
         let betas = client_betas(&headers, &state.anthropic_beta_allowlist)?;
-        let takes_betas = state
-            .client
-            .endpoints()
-            .get(&route.endpoint_hint)
-            .is_some_and(|ep| {
-                matches!(
-                    ep.protocol,
-                    WireProtocol::AnthropicMessages
-                        | WireProtocol::BedrockInvoke
-                        | WireProtocol::BedrockConverse
-                )
-            });
-        if takes_betas {
-            req.provider_betas = betas;
-        }
+        // The actual target can change during ranking or failover. Its adapter
+        // decides whether the beta can be represented under the degradation policy.
+        req.provider_betas = betas;
     }
     if state.require_native_chat && passthrough_ep.is_none() {
         return Err(GatewayError::BadRequest(
@@ -1875,6 +1877,27 @@ async fn dispatch_chat(
             "multiple choices require unmetered native pass-through".into(),
         ));
     }
+    #[cfg(feature = "response-cache")]
+    let hit = {
+        if passthrough_ep.is_none()
+            && !parsed.stream
+            && dialect == IngressDialect::OpenAiChat
+            && req.provider_betas.is_empty()
+            && headers
+                .get("x-connectllm-cache")
+                .is_some_and(|v| v == "allow")
+        {
+            route.cache_key = cache::identity(&state, &route, key.as_ref(), &raw, &raw_body);
+        }
+        route
+            .cache_key
+            .as_deref()
+            .and_then(|id| state.responses.lookup(id))
+    };
+    #[cfg(feature = "response-cache")]
+    let cached = hit.is_some();
+    #[cfg(not(feature = "response-cache"))]
+    let cached = false;
     let meter = Meter::begin(
         &state,
         key,
@@ -1892,7 +1915,7 @@ async fn dispatch_chat(
                 req.max_output_tokens,
             ),
             all_free: route.all_free,
-            free: false,
+            free: cached,
             passthrough: passthrough_ep.is_some(),
             stream: parsed.stream,
             mode: RequestedMode::of(&req),
@@ -1900,6 +1923,28 @@ async fn dispatch_chat(
     )
     .await?;
 
+    #[cfg(feature = "response-cache")]
+    if let Some(body) = hit {
+        let mut meter = meter;
+        meter.dispatched().await?;
+        meter
+            .settle(Outcome {
+                endpoint: route.endpoint_hint,
+                cost: Some(0),
+                status: 200,
+                cache_hit: true,
+                ..Default::default()
+            })
+            .await?;
+        return Ok((
+            [
+                (http::header::CONTENT_TYPE, "application/json"),
+                (http::HeaderName::from_static("x-connectllm-cache"), "hit"),
+            ],
+            body,
+        )
+            .into_response());
+    }
     if let Some(pt_ep) = passthrough_ep {
         let forces_usage = parsed.stream && dialect == IngressDialect::OpenAiChat;
         // Usage chunks the client did not ask for are metered, then dropped from the relay.
@@ -2315,6 +2360,19 @@ async fn passthrough_stream(
                         remembered = Some(id.clone());
                         background = None;
                     }
+                    // A Responses terminal event can be the last poll by the consumer.
+                    if dialect == IngressDialect::OpenResponses && complete && !failed {
+                        if let Some(id) = remembered.take() && stream_meter.usage_final {
+                            stream_meter.background = Some(BackgroundWrite::Stream { id, r#final: true });
+                        }
+                        if let Err(err) = stream_meter.settle(true).await {
+                            tracing::error!(error = %err, "failed settling Responses stream");
+                            yield Err(std::io::Error::other("stream settlement failed"));
+                            return;
+                        }
+                        yield Ok::<Bytes,std::io::Error>(bytes);
+                        return;
+                    }
                     if !reframe {
                         yield Ok::<Bytes, std::io::Error>(bytes);
                     } else if !relayed.is_empty() {
@@ -2426,14 +2484,14 @@ async fn engine_stream(
                             stream_meter.response_model = Some(model.clone());
                         }
                         StreamEvent::UsageUpdate { usage } => {
-                            stream_meter.usage = usage.clone();
+                            stream_meter.usage.merge_cumulative(usage);
                         }
                         StreamEvent::MessageEnd { usage, meta, finish_reason } => {
                             stream_meter.finish_reasons = vec![finish_reason_name(*finish_reason)];
                             stream_meter.response_id.clone_from(&meta.provider_response_id);
                             stream_meter.endpoint = meta.resolved_endpoint.clone();
                             stream_meter.response_model = Some(meta.resolved_model.clone());
-                            stream_meter.usage = usage.clone();
+                            stream_meter.usage.merge_cumulative(usage);
                             stream_meter.cost = usage.cost_microdollars;
                             stream_meter.usage_final = true;
                             complete = true;
@@ -2442,14 +2500,28 @@ async fn engine_stream(
                     }
                     let frames=renderer.render(&ev);
                     if renderer.failed(){stream_meter.status=502; complete=false;}
+                    if (complete || renderer.failed()) && let Err(err)=stream_meter.settle(complete).await {
+                            tracing::error!(error=%err,"failed settling translated stream");
+                            yield Err(std::io::Error::other("stream settlement failed"));
+                            return;
+                    }
                     for frame in frames {
                         yield Ok::<Bytes, std::io::Error>(Bytes::from(frame));
                     }
-                    if renderer.failed(){break;}
+                    if complete || renderer.failed(){return;}
                 }
                 Err(err) => {
+                    if let Some(usage) = err.provenance().and_then(|p| p.usage.as_ref()) {
+                        stream_meter.usage.merge_cumulative(usage);
+                    }
                     let err = GatewayError::Upstream(err);
                     stream_meter.status = err.status().as_u16();
+                    stream_meter.error_type = Some(err.code().into());
+                    if let Err(err) = stream_meter.settle(false).await {
+                        tracing::error!(error = %err, "failed settling translated stream error");
+                        yield Err(std::io::Error::other("stream settlement failed"));
+                        return;
+                    }
                     for frame in renderer.render_error(&err) {
                         yield Ok::<Bytes, std::io::Error>(Bytes::from(frame));
                     }
@@ -2493,7 +2565,19 @@ async fn engine_unary(
             ..Default::default()
         })
         .await?;
-    Ok((StatusCode::OK, Json(render_response(dialect, &resp))).into_response())
+    let response = render_response(dialect, &resp);
+    #[cfg(feature = "response-cache")]
+    if let Some(id) = route.cache_key
+        && resp.finish_reason == connectllm_core::FinishReason::Stop
+        && resp
+            .message
+            .content
+            .iter()
+            .all(|b| matches!(b, connectllm_core::ContentBlock::Text { .. }))
+    {
+        state.responses.put(id, &response);
+    }
+    Ok((StatusCode::OK, Json(response)).into_response())
 }
 
 /// The engine's finish reason as its snake_case name (`stop`, `length`, `tool_calls`, …).

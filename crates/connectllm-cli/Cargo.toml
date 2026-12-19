@@ -16,6 +16,9 @@ name = "connectllm"
 path = "src/main.rs"
 doc = false
 
+[features]
+response-cache = ["connectllm-gateway/response-cache"]
+
 [dependencies]
 aws-lc-rs.workspace = true
 connectllm-core = { version = "=0.2.1", path = "../connectllm-core" }

@@ -226,6 +226,11 @@ pub struct GatewayConfig {
     /// Reject chat requests that cannot be relayed in their native dialect.
     #[serde(default)]
     pub require_native_chat: bool,
+    /// Allow per-key exact response reuse for explicitly opted-in, pinned text requests.
+    #[cfg(feature = "response-cache")]
+    #[serde(default)]
+    pub enable_response_cache: bool,
+
     /// Largest accepted request body, in bytes. Defaults to 8 MiB.
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: usize,
@@ -384,6 +389,9 @@ impl Default for GatewayConfig {
             require_auth: false,
             enable_passthrough: true,
             require_native_chat: false,
+            #[cfg(feature = "response-cache")]
+            enable_response_cache: false,
+
             max_body_bytes: default_max_body_bytes(),
             body_read_timeout_secs: default_body_read_timeout_secs(),
             header_read_timeout_secs: default_header_read_timeout_secs(),

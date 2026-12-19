@@ -447,6 +447,15 @@ impl Billed {
     }
 }
 
+/// Outstanding background liabilities are counted as committed spend on restart.
+#[derive(Default)]
+pub(crate) struct HoldChange {
+    pub retained: u64,
+    pub released: u64,
+}
+
+const BACKGROUND_HOLD: &str = "background:";
+
 /// A change to a background response written in the same transaction as an audit event.
 ///
 /// For [`Stream`](Self::Stream) and [`Settle`](Self::Settle) the event carries everything the
@@ -507,23 +516,18 @@ impl WriteSlot {
         self.enqueue(move |db| db.append_with(&entry, false, background.as_ref()))
     }
 
-    /// Like [`settle`](Self::settle), then calls `after` on the writer with the event as
-    /// written (the part of a background response's usage left to bill), or `None` when no
-    /// event was written. When the write fails, `after` gets `entry` as it was given.
+    /// Publish only after a successful transaction. A failed write leaves its hold intact.
     pub(crate) fn settle_then(
         self,
         entry: AuditEntry,
         background: BackgroundWrite,
-        after: impl FnOnce(Option<&AuditEntry>) + Send + 'static,
+        after: impl FnOnce(Option<&AuditEntry>, HoldChange) + Send + 'static,
     ) -> oneshot::Receiver<Result<Option<String>, LedgerError>> {
         self.enqueue(move |db| {
-            let result = db.append_billed(&entry, false, Some(&background));
-            match &result {
-                Ok(Some((_, written))) => after(Some(written)),
-                Ok(None) => after(None),
-                Err(_) => after(Some(&entry)),
-            }
-            result.map(|written| written.map(|(hash, _)| hash))
+            let mut change = HoldChange::default();
+            let written = db.append_billed(&entry, false, Some(&background), &mut change)?;
+            after(written.as_ref().map(|(_, e)| e), change);
+            Ok(written.map(|(hash, _)| hash))
         })
     }
 
@@ -1167,7 +1171,7 @@ impl LedgerDb {
         background: Option<&BackgroundWrite>,
     ) -> Result<Option<String>, LedgerError> {
         Ok(self
-            .append_billed(entry, require_hold, background)?
+            .append_billed(entry, require_hold, background, &mut HoldChange::default())?
             .map(|(hash, _)| hash))
     }
 
@@ -1178,6 +1182,7 @@ impl LedgerDb {
         entry: &AuditEntry,
         require_hold: bool,
         background: Option<&BackgroundWrite>,
+        change: &mut HoldChange,
     ) -> Result<Option<(String, AuditEntry)>, LedgerError> {
         let Self {
             conn,
@@ -1187,20 +1192,36 @@ impl LedgerDb {
         } = self;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut entry = entry.clone();
+        let mut next = current_state(&tx, mac_key, state)?;
+        let mut pending_response = None;
         match background {
             Some(BackgroundWrite::Remember(record)) => {
                 let mut record = record.clone();
+                if !record.settled {
+                    pending_response = Some(record.id.clone());
+                }
                 record.billed = Billed::of(&entry);
                 insert_background(&tx, mac_key, &record, BACKGROUND_MAX_RECORDS)?;
             }
             Some(BackgroundWrite::Stream { id, r#final }) => {
                 if let Some(left) = bill_background(&tx, mac_key, id, &entry, *r#final)? {
+                    if !r#final && read_background(&tx, mac_key, id)?.is_some_and(|r| !r.settled) {
+                        pending_response = Some(id.clone());
+                    }
                     left.apply_to(&mut entry);
                 }
             }
             Some(BackgroundWrite::Settle(id)) => {
+                let hold_id = format!("{BACKGROUND_HOLD}{id}");
+                if let Some(amount) = retire_hold(&tx, mac_key, &entry.key_id, &hold_id)? {
+                    next.pending
+                        .remove(mac_key, &entry.key_id, &hold_id, amount);
+                    change.released = amount;
+                }
                 match bill_background(&tx, mac_key, id, &entry, true)? {
-                    Some(left) if !left.is_zero() => left.apply_to(&mut entry),
+                    Some(left) if !left.is_zero() || change.released > 0 => {
+                        left.apply_to(&mut entry)
+                    }
                     Some(_) => {
                         // Settled with nothing left to bill: keep the mark, write no event.
                         tx.commit()?;
@@ -1211,7 +1232,12 @@ impl LedgerDb {
             }
             // A reconciled hold of a stream that submitted a background response.
             None if require_hold => {
-                if let Some(id) = background_of_stream(&tx, &entry.request_id)?
+                if let Some(id) = entry.request_id.strip_prefix(BACKGROUND_HOLD) {
+                    // Offline resolution supplies cumulative provider totals, like retrieval.
+                    if let Some(left) = bill_background(&tx, mac_key, id, &entry, true)? {
+                        left.apply_to(&mut entry);
+                    }
+                } else if let Some(id) = background_of_stream(&tx, &entry.request_id)?
                     && let Some(left) = bill_background(&tx, mac_key, &id, &entry, false)?
                 {
                     left.apply_to(&mut entry);
@@ -1220,7 +1246,6 @@ impl LedgerDb {
             None => {}
         }
         let entry = &entry;
-        let mut next = current_state(&tx, mac_key, state)?;
         let seq = next.seq + 1;
         let entry_hash = entry_mac(mac_key, seq, &next.hash, entry);
         tx.execute(
@@ -1254,6 +1279,17 @@ impl LedgerDb {
             Some(amount) => {
                 next.pending
                     .remove(mac_key, &entry.key_id, &entry.request_id, amount);
+                if let Some(id) = pending_response {
+                    let held = amount.saturating_sub(entry.cost_microdollars);
+                    if held > 0 {
+                        let key = &entry.key_id;
+                        let request = format!("{BACKGROUND_HOLD}{id}");
+                        tx.execute("INSERT INTO pending_spend(key_id,request_id,amount,mac) VALUES(?1,?2,?3,?4)",
+                            params![key,request,signed(held)?,hold_mac(mac_key,key,&request,held)])?;
+                        next.pending.insert(mac_key, key, &request, held);
+                        change.retained = held;
+                    }
+                }
             }
             None if require_hold => return Err(LedgerError::NoReservation),
             None => {}
@@ -1493,6 +1529,15 @@ fn insert_background(
     record: &BackgroundRecord,
     max_records: u64,
 ) -> Result<(), LedgerError> {
+    if conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_spend WHERE request_id='background:' || ?1)",
+        [&record.id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(LedgerError::Schema(
+            "duplicate outstanding response id".into(),
+        ));
+    }
     conn.execute(
         "INSERT OR REPLACE INTO background_responses
             (id, owner, endpoint, model, billed_input, billed_output, billed_cached,
@@ -1516,12 +1561,15 @@ fn insert_background(
     )?;
     let cutoff = record.created_ms.saturating_sub(BACKGROUND_MAX_AGE_MS);
     conn.execute(
-        "DELETE FROM background_responses WHERE created_ms < ?1",
+        "DELETE FROM background_responses WHERE created_ms < ?1 AND NOT EXISTS
+         (SELECT 1 FROM pending_spend WHERE request_id = 'background:' || background_responses.id OR request_id = background_responses.stream_request)",
         [signed(cutoff)?],
     )?;
     conn.execute(
         "DELETE FROM background_responses WHERE id IN (
-            SELECT id FROM background_responses ORDER BY created_ms DESC, rowid DESC
+            SELECT id FROM background_responses WHERE NOT EXISTS
+            (SELECT 1 FROM pending_spend WHERE request_id = 'background:' || background_responses.id OR request_id = background_responses.stream_request)
+            ORDER BY created_ms DESC, rowid DESC
             LIMIT -1 OFFSET ?1)",
         [signed(max_records)?],
     )?;

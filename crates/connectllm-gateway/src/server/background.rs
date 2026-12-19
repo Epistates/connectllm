@@ -21,7 +21,8 @@
 //! final usage is billed nothing more is: the submitting stream then writes a zero event,
 //! which still settles its reservation, and a follow-up writes nothing. An estimate billed for
 //! a stream the client left is topped up to the final usage, never lowered; where it was
-//! higher, the estimate stands. The ledger keeps the newest [`BACKGROUND_MAX_RECORDS`] records, none older than
+//! higher, the estimate stands. Records with pending reservations are protected.
+//! For the rest, the ledger keeps the newest [`BACKGROUND_MAX_RECORDS`] records, none older than
 //! [`BACKGROUND_MAX_AGE_MS`]. A gateway on an in-memory ledger forgets them when it stops.
 
 use super::{
