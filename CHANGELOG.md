@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep outstanding capped background work reserved across restarts. Review older queued submissions before upgrading. Existing ledgers cannot reconstruct those holds automatically.
+- Include response-header time in streaming latency, apply midstream cooldowns, preserve cumulative error usage and settle translated streams before terminal success.
+- Account for fallback model pricing under a cap, pass beta options to the selected adapter and restore isolated engine feature tests.
+
+### Added
+
+- Preview eligible chat targets and compare estimated request cost, first-token or completion latency. Local readiness considers output headroom and probes candidates concurrently.
+- Add explicit user text redaction, an optional per-key gateway response cache, duration histograms, invoice comparison, measured loopback workloads and a tested protocol matrix.
+
+### Changed
+
+- Cache affinity uses rendezvous hashing. Existing affinity mappings may change on upgrade.
+- Stage streaming VCR recordings incrementally and encode file-backed OpenAI and Anthropic batches one row at a time.
+
 ## [0.2.1] - 2026-12-19
 
 ### Added
