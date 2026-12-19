@@ -41,9 +41,11 @@ async fn main() -> Result<(), LlmError> {
 
 ---
 
+[Provider matrix and test evidence](https://github.com/Epistates/connectllm/blob/main/docs/support.md#protocol-coverage-and-evidence) · [Five-minute examples and migrations](https://github.com/Epistates/connectllm/blob/main/docs/adoption.md) · [Measured performance](#loopback-benchmarks)
+
 ## Why ConnectLLM
 
-- **Nothing lost in translation.** The shared message format carries encrypted reasoning,
+- **Preserve provider state.** The shared message format carries encrypted reasoning,
   thinking signatures, redacted thinking, tool-call IDs, cache breakpoints, compaction and
   logprobs, so multi-turn conversations replay correctly on the provider that produced them. When
   a request can't be expressed on the target, it fails under `Strict` instead of silently
@@ -68,7 +70,20 @@ async fn main() -> Result<(), LlmError> {
 - **Pay only for what you build.** Each provider and heavy subsystem is a cargo feature. An
   OpenAI-only build compiles no cloud credential chains, batch or local-runtime code.
 
+### When to use ConnectLLM or Rig
+
+Choose ConnectLLM when your application needs model transport, local and cloud routing,
+provider state and per-attempt accounting. If you need an agent framework for planning,
+retrieval or tool execution, keep that layer in your application or use a framework such as
+Rig. You can compose the two at the model boundary. Assign retries to one layer and check
+that your conversion preserves tool IDs and signed reasoning. See the
+[migration checklist](https://github.com/Epistates/connectllm/blob/main/docs/adoption.md#migration-checklist).
+
 ## Supported Providers
+
+Start with the [tested support matrix](https://github.com/Epistates/connectllm/blob/main/docs/support.md#protocol-coverage-and-evidence).
+It links to fixtures for parallel tool calls, thinking signatures, cache TTLs, batch and
+stream termination. Each row separates offline evidence from opt-in live smoke tests.
 
 | Provider | Feature | Highlights |
 | :--- | :--- | :--- |
@@ -262,6 +277,43 @@ connectllm conformance                                              # offline se
 
 ---
 
+## Loopback benchmarks
+
+Development checkout, 19 December 2026. On a 16-logical-CPU ARM64 Mac running macOS 27.2.1
+and Rust 1.100.1, we sent 1,000 requests per path in each of five rounds at concurrency four.
+The loopback Chat fixture returns one short answer immediately for a 64-byte prompt.
+Both gateway paths use a SQLite ledger. Re-encoding goes through the shared model with
+native relay disabled. All latency columns are in **microseconds**.
+
+| Workload | Path | First p50 | End p50 | Δ p50 | End p95 | End p99 | Req/s | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unary | Direct reqwest | 156 | 156 | +0 | 378 | 521 | 21,653 | 9.11 |
+| Unary | Engine, OpenAI only | 164 | 164 | +8 | 357 | 477 | 20,891 | 10.55 |
+| Unary | Engine, all features | 160 | 160 | +4 | 345 | 468 | 21,506 | 10.73 |
+| Unary | Gateway, native | 271 | 271 | +115 | 457 | 1748 | 13,407 | 18.00 |
+| Unary | Gateway, re-encoded | 277 | 277 | +121 | 580 | 3572 | 10,993 | 18.94 |
+| Stream | Direct reqwest | 167 | 169 | +0 | 436 | 639 | 19,416 | 9.16 |
+| Stream | Engine, OpenAI only | 176 | 179 | +10 | 390 | 510 | 19,135 | 10.66 |
+| Stream | Engine, all features | 175 | 178 | +9 | 390 | 537 | 19,325 | 10.89 |
+| Stream | Gateway, native | 147 | 287 | +118 | 431 | 1785 | 12,364 | 18.08 |
+| Stream | Gateway, re-encoded | 186 | 317 | +148 | 718 | 5699 | 11,654 | 19.14 |
+
+Δ subtracts the direct HTTP median for the same workload. The direct median varied across runs.
+See the raw data for both measurements. First measures content for streams and completion for unary requests.
+Peak RSS covers the client for embedded tests and the server alone for gateway tests.
+The fixture and scheduling affect throughput. These figures describe one workload and
+cannot establish a ranking against other projects.
+
+| Locked release build | Engine archive (.rlib) | Linked benchmark client | Gateway CLI |
+| --- | ---: | ---: | ---: |
+| OpenAI only | 7.35 MiB | 9.11 MiB | — |
+| All engine features | 22.11 MiB | 10.65 MiB | — |
+| Default CLI | — | — | 21.30 MiB |
+
+Run `python3 benchmarks/run.py --concurrency 4` from the checkout.
+[Method, raw samples and delayed 16 KiB workload](https://github.com/Epistates/connectllm/tree/main/benchmarks).
+An engine archive includes Rust metadata and excludes dependencies. Linked sizes depend on which APIs you use.
+
 ## Cargo Features
 
 | Feature | Adds |
@@ -283,6 +335,11 @@ connectllm conformance                                              # offline se
 
 Interceptors, routing, the catalog, PII scanning, schema-aligned parsing, the rerank adapter and
 in-process adapters are always built.
+
+The gateway and CLI separately offer an opt-in
+[response cache](https://github.com/Epistates/connectllm/blob/main/docs/gateway.md#opt-in-exact-response-caching)
+in the development checkout. It requires the `response-cache` feature, operator configuration
+and per-request consent.
 
 ## Crates
 
@@ -310,7 +367,10 @@ All five share one version. The minimum supported Rust version is 1.89 (edition 
 
 ## Status
 
-ConnectLLM is at 0.1. The API may change between minor versions before 1.0, and every change is
+The [proposed 1.0 release criteria](https://github.com/Epistates/connectllm/blob/main/docs/adoption.md#stabilization-criteria-for-10)
+cover API stability, migration, protocol evidence, billing and performance.
+
+ConnectLLM is at 0.2.1. The API may change between minor versions before 1.0, and every change is
 recorded in the changelog. The test suite runs offline against recorded provider fixtures,
 loopback servers and SQLite; live round trips against each provider are opt-in smoke tests
 (`cargo test -p connectllm-engine --all-features --test live_smoke -- --ignored`), each skipped

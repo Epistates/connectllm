@@ -119,3 +119,7 @@ required-features = ["vcr"]
 
 [lints]
 workspace = true
+
+[[example]]
+name = "loopback_bench"
+required-features = ["openai"]
