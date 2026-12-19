@@ -134,6 +134,20 @@ max_budget_microdollars = {3000 * CALLS_PER_KEY if i < TENANTS else 3200}
     assert ledger("verify") == ledger("verify", "restored.db")
     assert ledger("summary") == ledger("summary", "restored.db")
 
+    # Compare synthetic invoice totals to the restored, verified snapshot.
+    with closing(sqlite3.connect(directory / "restored.db")) as db:
+        days = list(db.execute("SELECT date(timestamp_ms/1000,'unixepoch'), count(*) FROM audit_events GROUP BY 1 ORDER BY 1"))
+    invoice = directory / "invoice.csv"
+    invoice.write_text("utc_day,endpoint,model,microdollars\n" +
+                       "".join(f"{day},mock,{MODEL},{n*3000}\n" for day, n in days))
+    command = [sys.executable, Path(__file__).resolve().with_name("reconcile_spend.py"),
+               "restored.db", invoice, days[0][0], days[-1][0], "--binary", binary]
+    assert "match" in subprocess.check_output(command, text=True, cwd=directory, env=env)
+    with invoice.open("a") as extra:
+        extra.write(f"{days[0][0]},mock,{MODEL},1\n")
+    diff = subprocess.run(command, text=True, capture_output=True, cwd=directory, env=env)
+    assert diff.returncode == 1 and "difference" in diff.stdout
+
     # SIGTERM with a call still in flight: after the drain it is cancelled, answered with 503
     # and settled, so no reservation is left behind and the process exits cleanly.
     with gateway() as proc, ThreadPoolExecutor(1) as pool:

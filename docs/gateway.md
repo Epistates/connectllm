@@ -56,6 +56,16 @@ Each `[[virtual_keys]]` block can set:
 
 ---
 
+## Choosing a chat route
+
+Use a real model ID. With no endpoint pin, the gateway applies virtual key and placement
+constraints, checks discovered model membership and ranks candidates local-first by default.
+A model suffix such as `:ttft`, `:completion`, `:estimate` or `:sticky` changes the ranking.
+The gateway strips the suffix before dispatch and needs translation to do so. The
+`x-connectllm-endpoint` header takes precedence over `default_endpoint`. Both pin the
+destination and keep placement constraints in force. Bare `route:*` strategies need an SDK
+chain mapping them to real models. See [routing examples and tradeoffs](adoption.md#five-minute-rust-path).
+
 ## Budgets and Metering
 
 Admission checks settled spend plus outstanding reservations for the key. A request whose
@@ -217,7 +227,7 @@ the shared format cannot carry is a 400 (`invalid_request_error`), never silentl
   `starting_after=N` resumes the event stream; `include` and `include_obfuscation` pass), and
   `POST /v1/responses/{id}/cancel`. Another key gets 404 for the id, and so does any id the
   gateway did not submit or no longer keeps. The records survive a restart, so a response still
-  running at the provider can be fetched, cancelled and billed after one. The ledger keeps the
+  running at the provider can be fetched, cancelled and billed after one. Apart from records protected by outstanding holds, the ledger keeps the
   newest 10,000 records and none older than 30 days (OpenAI's default for a stored response);
   the oldest are dropped as new ones are added. A gateway on an in-memory ledger (an embedder's
   `AuditLedger::open_in_memory`) keeps them only while it runs. Other query parameters are 400s.
@@ -241,8 +251,8 @@ the shared format cannot carry is a 400 (`invalid_request_error`), never silentl
   budget hold). An estimate is topped up to the final usage but never lowered, so where it was
   higher it stands. Budgets count what the ledger billed. A unary submission's record is
   written in the transaction that bills the submission; a streamed one's as soon as the stream
-  shows the response id, before the client sees it. A response never fetched again is billed
-  only at what its submission billed. Completion windows (`background_options`) pass through, but the provider's
+  shows the response id, before the client sees it. A response never fetched again retains the submission charge and any
+  [remaining budget hold](#background-reservations-and-invoice-comparison). Completion windows (`background_options`) pass through, but the provider's
   discount for `2h` and `8h` is not applied to the gateway's price. Retrievals count against
   the concurrency limits, not a key's request or token rates.
 - Mapped request fields include `store`, `service_tier`, `parallel_tool_calls`,
@@ -353,9 +363,8 @@ with an error event, and each call is settled in the ledger with the usage seen 
 (status 503; streams bill the input and the output already relayed, unary calls bill the
 input estimate, because the provider may have started work). Connections that have not closed
 5 seconds later are dropped, which settles their calls the same way. Then the ledger is
-flushed. Only a failed flush is an error, so a cancelled drain still exits 0. A reservation is
-left pending only when the process dies before settling (a crash or `SIGKILL`); that outcome is
-genuinely uncertain and stays reserved until reconciled (see below). Embedders that mount
+flushed. Only a failed flush is an error, so a cancelled drain still exits 0. A crash before settlement leaves an uncertain reservation pending until reconciliation.
+[Background work](#background-reservations-and-invoice-comparison) can also keep a reservation after a clean shutdown. Embedders that mount
 `build_router` call `GatewayState::cancel_in_flight` before flushing the ledger.
 The upstream proxy, CA, connect timeout (10 seconds) and request timeout (120 seconds) apply
 to every endpoint. See [operation policies](support.md) for retry coverage.
@@ -486,3 +495,38 @@ internal deployment. In gateway configuration, local endpoints default to ZDR an
 `zdr = false` overrides that default. Bedrock and Vertex are remote by default. Confirm the
 deployment's logging, storage and retention settings before opting into `zdr = true`. SDK
 cloud batch adapters additionally require `with_batch_zdr(true)` for ZDR-constrained jobs.
+
+## Multiple processes and accounting
+
+A ledger has one active gateway writer. Keep it on durable local storage and attach the matching ledger key to the active instance. During failover, fence the old process, restore a consistent snapshot including committed WAL data if necessary, verify the ledger and inspect pending amounts before readmitting traffic. Rate windows are in memory and restart empty. Do not mount a SQLite file read-write on several replicas.
+
+Independent replicas can own disjoint virtual keys with separate ledgers. Assign each key to one writer and route follow-up requests to that writer. If a tenant spans regions, divide its allocation into explicit per-region caps whose sum fits its allowance. Rebalance only after stopping admissions and checking outstanding work. This arrangement cannot enforce a dynamic global token window or a shared spend pool. That requires an external coordinator with atomic reservation, idempotent settlement, reconciliation and failure handling. No Postgres or Redis backend is bundled.
+
+### Background reservations and invoice comparison
+
+For capped keys, the amount remaining after a queued submission or interrupted stream stays committed under `background:<response-id>`. The transfer shares a transaction with the submission event. The next terminal retrieval or cancellation that supplies usage retires the hold and charges the unbilled delta. A duplicate retrieval adds nothing. The summary includes pending amounts. A record with a matching outstanding reservation is protected from normal age and count eviction.
+
+Track submission IDs and poll outstanding jobs from the owning application. There is no automatic background poller. If the upstream no longer has the response, keep the hold until an operator can establish final usage. With the writer stopped, reconcile a `background:` hold with **cumulative** verified totals. Include the already billed portion. The ledger calculates the delta. Old submissions settled by earlier releases have no retroactive hold. Review them before upgrading.
+
+For offline comparison, export provider charges as CSV with columns `utc_day,endpoint,model,microdollars`. Map the provider deployment to the configured endpoint ID and use the recorded model name. Repeat rows are summed. Use an offline SQLite backup and supply its matching ledger key through normal CLI configuration.
+
+```sh
+python3 scripts/reconcile_spend.py backup.db provider.csv 2026-12-01 2026-12-07 \
+  --binary target/release/connectllm > differences.csv
+```
+
+The script first runs ledger verification. It compares integer microdollars by inclusive UTC settlement day, endpoint and model, and flags unmatched rows. Exit code 1 signals differences or pending holds, including holds outside the date range. Treat the output as a review queue. A provider may invoice by creation day, use different model IDs or include charges beyond token usage. The tool never imports adjustments or changes balances.
+
+### Opt-in exact response caching
+
+Build the CLI with `--features response-cache`, set `enable_response_cache = true` at the top level of the configuration and send `x-connectllm-cache: allow`. All three choices are required. Use a dedicated virtual key per privacy boundary. The process keeps at most 128 completions of up to 64 KiB each. Entries expire for reuse after 60 seconds and are removed during cache operations or shutdown. This is process memory containing model output. The ledger retains no response body.
+
+Only pinned, translated, single-choice, nonstreaming Chat Completions with an authenticated key qualify. Require `temperature: 0`, `store: false` and plain string user or system messages. Apart from those fields and the model, only the stream flag and output limits are accepted for reuse. Native relay, tool calls, beta headers, PII scanner hits and ZDR routes bypass the cache. Identical request bytes, endpoint and key must match. Only successful plain text stop responses qualify. Concurrent misses can make separate calls.
+
+A hit has `x-connectllm-cache: hit`, returns the original response including its usage and ID, consumes a request slot and records a zero-cost `cache_hit` event with no upstream tokens. Ordinary key admission still applies. Do not enable reuse for freshness-sensitive or sensitive data. Pattern matching cannot establish that text is safe to retain.
+
+### Latency and terminal delivery
+
+Use `histogram_quantile(0.95, sum by (le, endpoint, model) (rate(connectllm_request_duration_seconds_bucket[5m])))` for p95 metered latency. The existing latency counters remain available. Correlate structured `connectllm.genai` events by request ID, key ID, endpoint, usage source and spend. Per-key identifiers stay out of histogram labels.
+
+Translated streams wait for settlement before emitting the final success frames. Native Responses also waits at its success terminal event. A failed write can interrupt a response whose HTTP headers were already sent. For other native streams, provider finish reasons can precede usage chunks. Consume them to EOF and monitor ledger health separately.
