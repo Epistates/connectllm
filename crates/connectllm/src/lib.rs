@@ -110,6 +110,8 @@ struct ReadmeDoctests;
 pub use connectllm_core as core;
 /// `connectllm-engine`: the client at its root, and each subsystem in its own module.
 pub use connectllm_engine as engine;
+#[cfg(feature = "openai-native")]
+pub use connectllm_engine::openai;
 
 /// What a typical application needs to configure a client, send and stream chat requests, and
 /// handle errors. Everything else is at its one path under [`core`] or [`engine`].

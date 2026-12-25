@@ -74,6 +74,8 @@ pub mod auth;
 pub mod batch;
 mod cache_policy;
 pub mod catalog;
+#[cfg(feature = "openai-native")]
+pub mod openai;
 pub use cache_policy::{CachePolicy, PromptCache};
 mod client;
 #[cfg(any(feature = "aws-auth", feature = "gcp-auth", feature = "azure-auth"))]

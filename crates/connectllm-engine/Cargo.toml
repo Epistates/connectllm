@@ -22,6 +22,7 @@ default = ["openai", "anthropic", "gemini", "local"]
 # OpenAI Responses and Chat Completions, Azure OpenAI, and the OpenAI-compatible hosted
 # providers in `Provider` (Groq, DeepSeek, Together, Fireworks, xAI).
 openai = []
+openai-native = ["openai", "reqwest/multipart", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "tokio/net", "futures-util/sink"]
 # Anthropic Messages.
 anthropic = ["dep:jiff"]
 # Google Gemini (AI Studio).
@@ -53,6 +54,8 @@ vcr = []
 tower = ["dep:tower"]
 
 [dependencies]
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
 connectllm-core = { version = "=0.3.0", path = "../connectllm-core" }
 async-stream.workspace = true
 aws-lc-rs.workspace = true

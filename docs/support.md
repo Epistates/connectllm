@@ -199,3 +199,32 @@ older than the loaded one. A [read-only invoice comparison](gateway.md#backgroun
 Gateway rate and spend enforcement is process-local; there is no distributed budget
 coordinator. The HTTP surface excludes batch administration, realtime sessions, media
 generation and runtime lifecycle control.
+
+## Native OpenAI resources
+
+Enable `openai-native` on the Rust facade for `connectllm::openai::OpenAi`.
+Construct it with a versioned base URL and a bearer key. The client pins the
+origin, requires TLS outside loopback, refuses redirects and never automatically
+retries submissions. Native operations are direct, outside the routed client's
+accounting, fallback, cache and recording layers. Set spending limits at the
+provider when using them.
+
+- Use `images`, `speech` and `transcribe` for media. Read binary bodies or
+  event streams incrementally with `chunk().await`. Use `upload` for multipart
+  operations such as image edits. Only explicitly supplied file paths are read.
+- Use `file`, `vector_store` and `search` for hosted retrieval. Wait for
+  indexing before using the store with `BuiltinTool::FileSearch`.
+- Use `background` for stored, non-streaming Responses and `batch` for a
+  previously uploaded JSONL file. Retain the IDs from the replies. Use
+  `request` for status, cancellation, result downloads and deletion. Paths
+  are relative to the API prefix, e.g. `responses/resp_123`. Query parameters
+  are passed separately. Use the typed engine batch and background interfaces
+  when accounting is required.
+- Use `connect` with `SocketApi::Realtime(model)`, `Live` or `Responses`.
+  Send and receive JSON events with `Session`. The caller owns the protocol
+  lifecycle, timeouts after connection, audio I/O and tool approval. For Live,
+  wait for `session.started` after `session.start`, then wait for
+  `session.closed` after `session.close` to collect final usage.
+
+The [loopback suite](../crates/connectllm-engine/tests/openai_native.rs)
+exercises the HTTP and WebSocket transports without a cloud account.

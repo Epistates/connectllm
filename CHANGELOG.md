@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Add optional `openai-native` SDK support for media, files, vector stores, background and batch resources, and duplex OpenAI sessions. See [native resources](docs/support.md#native-openai-resources).
+
 ## [0.3.0] - 2026-12-19
 
 ConnectLLM 0.3.0 adds standalone provider development, route previews and optional shared response caching. It also changes how the gateway reserves spend for background work.
