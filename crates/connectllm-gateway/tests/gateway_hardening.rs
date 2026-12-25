@@ -4563,6 +4563,9 @@ async fn sdk_plugin_and_manifest_enforce_declared_models_before_dispatch() {
 #[ignore = "requires a disposable CONNECTLLM_TEST_REDIS_URL"]
 async fn redis_shared_hits_preserve_isolation_accounting_and_expiry() {
     use connectllm_gateway::{RedisCacheConfig, ResponseCacheConfig, Reuse};
+    // Each request opens a new connection. Allow for CI scheduling delays
+    // and keep the entry alive through the second connection's deadline.
+    const TTL_SECONDS: u64 = 3;
     let run = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -4584,7 +4587,7 @@ async fn redis_shared_hits_preserve_isolation_accounting_and_expiry() {
     .enumerate()
     {
         if i == 5 {
-            tokio::time::sleep(Duration::from_millis(1100)).await;
+            tokio::time::sleep(Duration::from_millis(TTL_SECONDS * 1000 + 100)).await;
         }
         let ep = EndpointEntry::new("a", WireProtocol::OpenAiChat).with_chat(mock.clone());
         let client = Client::builder().register_endpoint(ep).build();
@@ -4592,12 +4595,12 @@ async fn redis_shared_hits_preserve_isolation_accounting_and_expiry() {
         state
             .configure_response_cache(ResponseCacheConfig {
                 mode: Reuse::Auto,
-                ttl_seconds: 1,
+                ttl_seconds: TTL_SECONDS,
                 revisions: [("a".into(), rev.into())].into(),
                 redis: Some(RedisCacheConfig {
                     url_env: "CONNECTLLM_TEST_REDIS_URL".into(),
                     namespace: format!("test-{run}-{ns}"),
-                    timeout_ms: 100,
+                    timeout_ms: 1000,
                 }),
                 ..Default::default()
             })
