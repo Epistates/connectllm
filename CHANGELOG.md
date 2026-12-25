@@ -7,19 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.0] - 2026-12-25
+## [0.4.1] - 2026-12-25
 
 The Rust SDK now supports OpenAI media, files, vector stores, background responses,
 batches and WebSocket sessions for Realtime, Live and Responses.
 
+This release updates workspace dependencies, including Tokio 1.55 and quick-xml 0.43.
+The earlier [v0.4.0 source tag](https://github.com/Epistates/connectllm/tree/v0.4.0) was never published to crates.io.
+
 ### Upgrading
 
-- Update all direct ConnectLLM dependencies together to 0.4.0. Default features are unchanged.
+- Update all direct ConnectLLM dependencies together to 0.4.1. Default features are unchanged.
 - Enable `openai-native` on `connectllm` to use `connectllm::openai::OpenAi`.
   Native calls go directly to the configured API and bypass gateway budgets,
   routing, caching and recording. Set spending limits at the provider.
 
-See [Native OpenAI resources](https://github.com/Epistates/connectllm/blob/v0.4.0/docs/support.md#native-openai-resources) for usage and lifecycle details.
+See [Native OpenAI resources](https://github.com/Epistates/connectllm/blob/v0.4.1/docs/support.md#native-openai-resources) for usage and lifecycle details.
 
 ## [0.3.0] - 2026-12-19
 
@@ -613,7 +616,7 @@ MSRV 1.89, edition 2024.
   loopback and requires JSON POSTs. `/metrics` and `/v1/models` require a key when keys exist.
 - `unsafe` code is forbidden in every crate; OpenSSL and `native-tls` are banned.
 
-[0.4.0]: https://github.com/Epistates/connectllm/releases/tag/v0.4.0
+[0.4.1]: https://github.com/Epistates/connectllm/releases/tag/v0.4.1
 [0.3.0]: https://github.com/Epistates/connectllm/releases/tag/v0.3.0
 [0.2.1]: https://github.com/Epistates/connectllm/releases/tag/v0.2.1
 [0.2.0]: https://github.com/Epistates/connectllm/releases/tag/v0.2.0

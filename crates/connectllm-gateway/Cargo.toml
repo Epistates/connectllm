@@ -20,8 +20,8 @@ response-cache = []
 redis-cache = ["response-cache", "dep:fred", "dep:url"]
 
 [dependencies]
-connectllm-core = { version = "=0.4.0", path = "../connectllm-core" }
-connectllm-engine = { version = "=0.4.0", path = "../connectllm-engine", default-features = false, features = [
+connectllm-core = { version = "=0.4.1", path = "../connectllm-core" }
+connectllm-engine = { version = "=0.4.1", path = "../connectllm-engine", default-features = false, features = [
     "anthropic",
     "batch",
     "bedrock",
