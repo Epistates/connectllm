@@ -110,7 +110,7 @@ covers setup for each.
 
 ```toml
 [dependencies]
-connectllm = "0.3"
+connectllm = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"  # for StreamExt when streaming
 ```
@@ -119,7 +119,7 @@ The default features are `openai`, `anthropic`, `gemini` and `local`. To build o
 
 ```toml
 [dependencies]
-connectllm = { version = "0.3", default-features = false, features = ["openai"] }
+connectllm = { version = "0.4", default-features = false, features = ["openai"] }
 ```
 
 ### Chat
@@ -216,7 +216,7 @@ cargo run -p connectllm --example attempt_ledger -- attempts.db
 Install the CLI:
 
 ```sh
-cargo install connectllm-cli --locked --version 0.3.0
+cargo install connectllm-cli --locked --version 0.4.0
 ```
 
 Write a minimal `connectllm.toml`:
@@ -345,7 +345,7 @@ For shared results across gateway instances, build the CLI with `--features redi
 Run `connectllm provider list` to find a compatible protocol. For a compatible endpoint, start with a [sample manifest](https://github.com/Epistates/connectllm/tree/main/providers) and run `connectllm provider check providers/loopback`. For a new protocol, scaffold a Rust plugin and run its offline contract tests.
 
 ```sh
-# With connectllm-cli 0.3.0 installed
+# With connectllm-cli 0.4.0 installed
 connectllm provider init acme
 connectllm provider check acme --test
 ```
@@ -383,7 +383,7 @@ All five share one version. The minimum supported Rust version is 1.89 (edition 
 The [proposed 1.0 release criteria](https://github.com/Epistates/connectllm/blob/main/docs/adoption.md#stabilization-criteria-for-10)
 cover API stability, migration, protocol evidence, billing and performance.
 
-ConnectLLM is at 0.3.0. The API may change between minor versions before 1.0, and every change is
+ConnectLLM is at 0.4.0. The API may change between minor versions before 1.0, and every change is
 recorded in the changelog. The test suite runs offline against recorded provider fixtures,
 loopback servers and SQLite; live round trips against each provider are opt-in smoke tests
 (`cargo test -p connectllm-engine --all-features --test live_smoke -- --ignored`), each skipped

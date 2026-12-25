@@ -9,7 +9,7 @@ rust-version.workspace = true
 description = "Reusable offline provider contract checks and HTTP fixtures for ConnectLLM adapters."
 
 [dependencies]
-connectllm-core = { version = "=0.3.0", path = "../connectllm-core" }
+connectllm-core = { version = "=0.4.0", path = "../connectllm-core" }
 axum.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true

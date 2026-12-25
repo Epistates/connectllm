@@ -1,6 +1,6 @@
 # Adopting ConnectLLM
 
-These instructions target ConnectLLM 0.3.0. Use the matching source tag for workspace examples.
+These instructions target ConnectLLM 0.4.0. Use the matching source tag for workspace examples.
 
 ## Five-minute Rust path
 
