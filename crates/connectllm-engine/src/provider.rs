@@ -10,7 +10,7 @@ use std::borrow::Cow;
 pub(crate) enum ProviderWire {
     /// OpenAI Responses for chat, with Chat Completions for embeddings and batch.
     #[cfg(feature = "openai")]
-    OpenAiResponses,
+    OpenAiResponses { xai: bool },
     /// OpenAI Chat Completions; `rerank` adds a `/rerank` endpoint at the same base URL.
     #[cfg(feature = "openai")]
     OpenAiChat {
@@ -49,8 +49,10 @@ impl Provider {
     /// OpenAI at `https://api.openai.com/v1`: Responses for chat, Chat Completions for
     /// embeddings and batch.
     #[cfg(feature = "openai")]
-    pub const OPENAI: Self =
-        Self::hosted("https://api.openai.com/v1", ProviderWire::OpenAiResponses);
+    pub const OPENAI: Self = Self::hosted(
+        "https://api.openai.com/v1",
+        ProviderWire::OpenAiResponses { xai: false },
+    );
     /// Anthropic Messages at `https://api.anthropic.com`, key sent as `x-api-key`.
     #[cfg(feature = "anthropic")]
     pub const ANTHROPIC: Self =
@@ -104,7 +106,10 @@ impl Provider {
     /// for embeddings and batch. xAI deprecated Chat Completions for chat, and only the
     /// Responses API carries Grok's encrypted reasoning between turns.
     #[cfg(feature = "openai")]
-    pub const XAI: Self = Self::hosted("https://api.x.ai/v1", ProviderWire::OpenAiResponses);
+    pub const XAI: Self = Self::hosted(
+        "https://api.x.ai/v1",
+        ProviderWire::OpenAiResponses { xai: true },
+    );
 
     const fn hosted(base_url: &'static str, wire: ProviderWire) -> Self {
         Self {

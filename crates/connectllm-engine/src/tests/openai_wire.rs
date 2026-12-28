@@ -1678,3 +1678,87 @@ async fn background_responses_on_a_regional_host_bill_its_region() {
     assert_eq!(guard.spent_microdollars(), 770_000);
     assert_eq!(guard.reserved_microdollars(), 0);
 }
+
+#[test]
+fn xai_tools_usage_and_pricing_are_provider_specific() {
+    let adapter = OpenResponsesAdapter::new(
+        "custom",
+        "https://api.x.ai/v1",
+        transport(),
+        signer("api.x.ai"),
+    );
+    let model = "grok-4.7";
+    let req = ChatRequest::new(model, vec![Message::user("Q")]).with_builtin_tools(vec![
+        BuiltinTool::WebSearch {
+            max_uses: None,
+            allowed_domains: vec![],
+            blocked_domains: vec!["example.org".into()],
+            user_location: None,
+        },
+        BuiltinTool::CodeExecution {},
+    ]);
+    let (body, _) = adapter
+        .build_request_body(&strict(model), &req, false)
+        .unwrap();
+    assert_eq!(
+        body["tools"],
+        json!([{"type":"web_search","excluded_domains":["example.org"]},{"type":"code_interpreter"}])
+    );
+    let reply = json!({"id":"r","status":"completed","model":model,"output":[{"type":"web_search_call"}],
+        "usage":{"input_tokens":12,"output_tokens":4,"cost_in_usd_ticks":10001,
+        "server_side_tool_usage_details":{"web_search_calls":2,"code_interpreter_calls":1}}});
+    let parsed = adapter
+        .parse_response_value(reply.clone(), None, 1, vec![])
+        .unwrap();
+    assert_eq!(parsed.usage.cost_microdollars, Some(2));
+    assert_eq!(parsed.usage.server_tool_calls["web_search"], 2);
+    assert_eq!(parsed.usage.server_tool_calls["code_execution"], 1);
+    assert_eq!(
+        responses()
+            .parse_response_value(reply, None, 1, vec![])
+            .unwrap()
+            .usage
+            .cost_microdollars,
+        None
+    );
+    let catalog = crate::catalog::Catalog::builtin();
+    let grok = catalog.resolve("xai-flagship").unwrap();
+    assert_eq!(grok.id, model);
+    assert_eq!(grok.capabilities.context_window, 500_000);
+    let mut usage = connectllm_core::Usage::default();
+    usage.input_tokens = 200_000;
+    assert_eq!(
+        usage.estimate_cost_microdollars(grok.pricing.as_ref().unwrap()),
+        800_000
+    );
+}
+
+#[test]
+fn grok_encrypted_items_stay_with_the_issuing_provider() {
+    let grok = OpenResponsesAdapter::new(
+        "custom",
+        "https://api.x.ai/v1",
+        transport(),
+        signer("api.x.ai"),
+    );
+    let openai = responses();
+    for (source, other) in [(&grok, &openai), (&openai, &grok)] {
+        let reply = json!({"id":"resp","status":"completed","output":[
+            {"type":"reasoning","id":"r1","summary":[],"encrypted_content":"encrypted-reasoning"},
+            {"type":"web_search_call","id":"w1","encrypted_content":"encrypted-tool"},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"visible"}]}
+        ]});
+        let parsed = source.parse_response_value(reply, None, 1, vec![]).unwrap();
+        let req = ChatRequest::new("test", vec![parsed.message, Message::user("continue")]);
+        let (same, _) = source
+            .build_request_body(&strict("test"), &req, false)
+            .unwrap();
+        let (switched, _) = other
+            .build_request_body(&strict("test"), &req, false)
+            .unwrap();
+        assert_eq!(same["input"][0]["encrypted_content"], "encrypted-reasoning");
+        assert_eq!(same["input"][1]["encrypted_content"], "encrypted-tool");
+        assert!(!switched.to_string().contains("encrypted-"));
+        assert!(switched.to_string().contains("visible"));
+    }
+}

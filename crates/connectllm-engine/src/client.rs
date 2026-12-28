@@ -4423,12 +4423,22 @@ impl ClientBuilder {
     /// [`with_provider`](Self::with_provider), which builds a host-restricted bearer signer.
     #[cfg(feature = "openai")]
     pub fn with_openai_responses(
-        mut self,
+        self,
         id: impl Into<String>,
         base_url: impl Into<String>,
         signer: Arc<dyn AuthSigner>,
     ) -> Result<Self, LlmError> {
-        let (id, base_url) = (id.into(), base_url.into());
+        self.responses_endpoint(id.into(), base_url.into(), signer, false)
+    }
+
+    #[cfg(feature = "openai")]
+    fn responses_endpoint(
+        mut self,
+        id: String,
+        base_url: String,
+        signer: Arc<dyn AuthSigner>,
+        xai: bool,
+    ) -> Result<Self, LlmError> {
         let transport = self.http_transport()?;
         let compat = OpenAiChatAdapter::new(
             id.clone(),
@@ -4437,9 +4447,10 @@ impl ClientBuilder {
             signer.clone(),
         );
         let key_supported = base_url.trim_end_matches('/') == "https://api.openai.com/v1";
-        let adapter = OpenResponsesAdapter::new(id.clone(), base_url, transport, signer);
+        let mut adapter = OpenResponsesAdapter::new(id.clone(), base_url, transport, signer);
+        adapter.xai |= xai;
         let mut entry = EndpointEntry::open_responses(id, Arc::new(adapter), Arc::new(compat));
-        if key_supported {
+        if key_supported || xai {
             entry.prompt_cache = crate::PromptCache::Key;
         }
         Ok(self.register_endpoint(entry))
@@ -4578,9 +4589,9 @@ impl ClientBuilder {
         let policy = TrustedHostPolicy::for_base_url(&base_url)?;
         match provider.wire {
             #[cfg(feature = "openai")]
-            ProviderWire::OpenAiResponses => {
+            ProviderWire::OpenAiResponses { xai } => {
                 let signer = Arc::new(BearerAuthSigner::new(api_key, policy));
-                self.with_openai_responses(id, base_url, signer)
+                self.responses_endpoint(id, base_url, signer, xai)
             }
             #[cfg(feature = "openai")]
             ProviderWire::OpenAiChat {

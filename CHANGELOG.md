@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Update the xAI Responses preset for Grok 4.5 through 4.7, provider-specific reasoning and tool replay, hosted tool parameters and provider-reported costs. The `xai-flagship` catalog alias now resolves to `grok-4.7`. Encrypted Grok items stored under the old shared Responses protocol cannot be identified reliably and are skipped on Grok replay.
+
 ## [0.4.1] - 2026-12-25
 
 The Rust SDK now supports OpenAI media, files, vector stores, background responses,

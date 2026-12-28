@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 /// The date the built-in catalog was last reviewed against the providers' pricing and model
 /// pages. A test fails once any current built-in entry was checked more than 120 days before
 /// it, so bump it, with the entries, on each review.
-pub const CATALOG_REVIEWED: &str = "2026-12-13";
+pub const CATALOG_REVIEWED: &str = "2026-12-28";
 
 /// One model in a [`Catalog`]. Field names are the snapshot's JSON format.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,7 +410,8 @@ impl Catalog {
         const DEEPSEEK: &str = "https://api-docs.deepseek.com/quick_start/pricing";
         const BEDROCK: &str =
             "https://platform.claude.com/docs/en/build-with-claude/claude-on-amazon-bedrock-legacy";
-        const REVIEWED: &str = CATALOG_REVIEWED;
+        // The broader review predates the latest Grok update.
+        const REVIEWED: &str = "2026-12-13";
 
         // OpenAI regional processing (data residency) hosts add 10% for models released on or
         // after 2026-03-05. The client reports the host's region (`eu.api.openai.com` is `eu`)
@@ -465,6 +466,10 @@ impl Catalog {
         };
         let flash = |input: u64, output: u64, cached: u64| {
             ModelPricing::new(input, output).with_cache_read(cached)
+        };
+        let grok = |cached: u64| {
+            flash(2_000_000, 6_000_000, cached)
+                .with_long_context(199_999, flash(4_000_000, 12_000_000, cached * 2))
         };
         let utc = |date: &str| ScheduledPricing::parse_utc(date).expect("catalog dates are valid");
         // Gemini API tiers: Flex is half the Standard rate, Priority 1.8x; web search grounding
@@ -786,14 +791,37 @@ impl Catalog {
             .checked(REVIEWED, GEMINI),
             // ---- OpenAI-compatible hosted providers ----
             // Prompts of 200K tokens or more price the whole request at the higher tier.
+            Builtin::new("grok-4.7", "xai", chat(500_000, 0))
+                .aliases(&["xai-flagship", "grok-4.7-latest"])
+                .pricing(grok(500_000))
+                .checked(
+                    CATALOG_REVIEWED,
+                    "https://docs.x.ai/developers/models/grok-4.7",
+                ),
+            Builtin::new("grok-4.6", "xai", chat(500_000, 0))
+                .aliases(&["grok-4.6-latest"])
+                .pricing(grok(500_000))
+                .checked(
+                    CATALOG_REVIEWED,
+                    "https://docs.x.ai/developers/models/grok-4.6",
+                ),
+            Builtin::new("grok-4.5", "xai", chat(500_000, 0))
+                .aliases(&["grok-4.5-latest", "grok-build-latest"])
+                .pricing(grok(300_000))
+                .checked(
+                    CATALOG_REVIEWED,
+                    "https://docs.x.ai/developers/models/grok-4.5",
+                ),
             Builtin::new("grok-4.3", "xai", chat(1_000_000, 0))
-                .caps(|c| c.logprobs = Native)
-                .aliases(&["xai-flagship"])
+                .aliases(&["grok-4.3-latest"])
                 .pricing(
                     flash(1_250_000, 2_500_000, 200_000)
                         .with_long_context(199_999, flash(2_500_000, 5_000_000, 400_000)),
                 )
-                .checked(REVIEWED, "https://docs.grok.com/docs/models"),
+                .checked(
+                    CATALOG_REVIEWED,
+                    "https://docs.x.ai/developers/models/grok-4.3",
+                ),
             // Retired 2026-05-15; requests now go to grok-4.3.
             Builtin::new("grok-3", "xai", chat(131_072, 32_768))
                 .caps(|c| c.logprobs = Native)
@@ -1782,9 +1810,9 @@ mod tests {
         assert!(err.to_string().contains("older"), "{err}");
 
         for fresh in [
-            "2026-12-13T00:00:00Z",
-            "2026-12-13",
-            "2026-12-14T09:30:00.25+02:00",
+            current.generated_at(),
+            CATALOG_REVIEWED,
+            &format!("{CATALOG_REVIEWED}T09:30:00.25+02:00"),
         ] {
             let (envelope, key) = signed(fresh);
             let snapshot = verify_catalog_update(&envelope, &key, &current).unwrap();

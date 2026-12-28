@@ -46,6 +46,7 @@ pub struct OpenResponsesAdapter {
     wire_model: Option<String>,
     /// Map IR cache breakpoints to OpenAI `prompt_cache_breakpoint` content-part fields.
     cache_breakpoints: bool,
+    pub(crate) xai: bool,
 }
 
 impl OpenResponsesAdapter {
@@ -64,6 +65,7 @@ impl OpenResponsesAdapter {
         let base_url = base_url.into();
         Self {
             endpoint_id: endpoint_id.into(),
+            xai: base_url_host(&base_url).is_some_and(|h| h == "api.x.ai"),
             cache_breakpoints: base_url_host(&base_url).is_some_and(|h| is_openai_host(&h)),
             base_url,
             transport,
@@ -313,7 +315,7 @@ impl OpenResponsesAdapter {
                     ContentBlock::Reasoning(rb) => {
                         // Items keep their order relative to the message parts around them.
                         flush_message(&mut input_items, role_str, &mut msg_parts, &msg_item);
-                        if let Some(item) = reasoning_input_item(rb) {
+                        if let Some(item) = reasoning_input_item(rb, self.xai) {
                             input_items.push(item);
                         }
                     }
@@ -357,7 +359,7 @@ impl OpenResponsesAdapter {
                     }
                     ContentBlock::Compaction { token } => {
                         flush_message(&mut input_items, role_str, &mut msg_parts, &msg_item);
-                        if token.protocol != "open_responses" || token.value.is_empty() {
+                        if token.protocol != replay_protocol(self.xai) || token.value.is_empty() {
                             return Err(LlmError::invalid_request(
                                 "invalid Open Responses compaction token",
                             ));
@@ -372,7 +374,7 @@ impl OpenResponsesAdapter {
                         // Server tool calls, MCP listings, approval requests and the
                         // application's `mcp_approval_response` go back as input items.
                         if let Some(item) = crate::protocols::replay_opaque(
-                            "open_responses",
+                            replay_protocol(self.xai),
                             provider,
                             item,
                             &mut warnings,
@@ -525,13 +527,28 @@ impl OpenResponsesAdapter {
         if let Some(reasoning) = &req.reasoning {
             let mut r = Map::new();
             if let Some(eff) = reasoning.effort {
-                let eff = super::openai_reasoning_effort(
-                    ctx,
-                    &self.endpoint_id,
-                    &req.model,
-                    eff,
-                    &mut warnings,
-                )?;
+                let eff = if self.xai {
+                    match eff {
+                        ReasoningEffort::Minimal => "low",
+                        ReasoningEffort::Max => "xhigh",
+                        ReasoningEffort::None
+                            if !matches!(req.model.as_str(), "grok-4.3" | "grok-4.3-latest") =>
+                        {
+                            return Err(LlmError::invalid_request(
+                                "Only grok-4.3 supports disabling reasoning",
+                            ));
+                        }
+                        other => other.as_str(),
+                    }
+                } else {
+                    super::openai_reasoning_effort(
+                        ctx,
+                        &self.endpoint_id,
+                        &req.model,
+                        eff,
+                        &mut warnings,
+                    )?
+                };
                 r.insert("effort".into(), eff.into());
             }
             if reasoning.include_thoughts.unwrap_or(true) {
@@ -547,6 +564,9 @@ impl OpenResponsesAdapter {
         if let Some(lp) = &req.logprobs {
             body.insert("top_logprobs".into(), json!(lp.top_logprobs));
             include.push("message.output_text.logprobs");
+        }
+        if self.xai && req.reasoning.is_none() {
+            include.push("reasoning.encrypted_content");
         }
         if !include.is_empty() {
             body.insert("include".into(), json!(include));
@@ -598,7 +618,18 @@ impl OpenResponsesAdapter {
             SchemaPlan::EmulatedTool { .. } => {}
         }
         if let Some(verbosity) = req.verbosity {
-            text.insert("verbosity".into(), verbosity.as_str().into());
+            if self.xai {
+                degrade(
+                    ctx,
+                    &self.endpoint_id,
+                    &req.model,
+                    "verbosity",
+                    "xAI does not support text.verbosity".into(),
+                    &mut warnings,
+                )?;
+            } else {
+                text.insert("verbosity".into(), verbosity.as_str().into());
+            }
         }
         if !text.is_empty() {
             body.insert("text".into(), Value::Object(text));
@@ -713,7 +744,21 @@ impl OpenResponsesAdapter {
                     user_location,
                 } => {
                     let mut spec = json!({ "type": "web_search" });
-                    if !allowed_domains.is_empty() {
+                    if self.xai {
+                        if (!allowed_domains.is_empty() && !blocked_domains.is_empty())
+                            || allowed_domains.len().max(blocked_domains.len()) > 5
+                        {
+                            return Err(LlmError::invalid_request(
+                                "xAI accepts up to five allowed or excluded web domains",
+                            ));
+                        }
+                        if !allowed_domains.is_empty() {
+                            spec["allowed_domains"] = json!(allowed_domains);
+                        }
+                        if !blocked_domains.is_empty() {
+                            spec["excluded_domains"] = json!(blocked_domains);
+                        }
+                    } else if !allowed_domains.is_empty() {
                         spec["filters"] = json!({ "allowed_domains": allowed_domains });
                     }
                     if let Some(location) = user_location {
@@ -722,11 +767,11 @@ impl OpenResponsesAdapter {
                     if max_uses.is_some() {
                         degrade(
                             "web_search max_uses",
-                            "OpenAI web_search has no per-call search limit; `max_uses` ignored"
+                            "Responses web_search has no per-call search limit; `max_uses` ignored"
                                 .into(),
                         )?;
                     }
-                    if !blocked_domains.is_empty() {
+                    if !self.xai && !blocked_domains.is_empty() {
                         degrade(
                             "web_search blocked_domains",
                             "OpenAI web_search cannot block domains; `blocked_domains` ignored"
@@ -739,6 +784,11 @@ impl OpenResponsesAdapter {
                     vector_store_ids,
                     max_num_results,
                 } => {
+                    if self.xai && vector_store_ids.len() > 10 {
+                        return Err(LlmError::invalid_request(
+                            "xAI file_search accepts at most ten collections",
+                        ));
+                    }
                     if vector_store_ids.is_empty() {
                         return Err(LlmError::invalid_request(
                             "OpenAI file_search needs at least one vector store id",
@@ -750,6 +800,10 @@ impl OpenResponsesAdapter {
                         spec["max_num_results"] = json!(max);
                     }
                     tools.push(spec);
+                }
+                // xAI explicitly rejects OpenAI's container field.
+                BuiltinTool::CodeExecution {} if self.xai => {
+                    tools.push(json!({"type":"code_interpreter"}))
                 }
                 BuiltinTool::CodeExecution {} => {
                     tools.push(
@@ -829,7 +883,7 @@ impl OpenResponsesAdapter {
                                     .to_string()
                             })
                             .collect();
-                        let signature = reasoning_token(item);
+                        let signature = dialect_reasoning_token(item, self.xai);
                         blocks.push(ContentBlock::Reasoning({
                             let mut block = ReasoningBlock::default();
                             block.summary = summary;
@@ -897,13 +951,16 @@ impl OpenResponsesAdapter {
                         });
                     }
                     "compaction" => {
-                        if let Some(token) = compaction_token(item) {
+                        if let Some(token) = dialect_compaction_token(item, self.xai) {
                             blocks.push(ContentBlock::Compaction { token });
                         }
                     }
                     // Hosted tool calls and results, MCP listings, calls and approval requests,
                     // and client calls of kinds the IR does not model: kept verbatim to replay.
-                    _ => blocks.push(ContentBlock::opaque("open_responses", item.clone())),
+                    _ => blocks.push(ContentBlock::opaque(
+                        replay_protocol(self.xai),
+                        item.clone(),
+                    )),
                 }
             }
         }
@@ -920,6 +977,9 @@ impl OpenResponsesAdapter {
         let mut usage = val.get("usage").map(parse_usage).unwrap_or_default();
         usage.service_tier = response_service_tier(&val);
         usage.server_tool_calls = std::mem::take(&mut outcome.server_tool_calls);
+        if self.xai {
+            xai_usage(&val["usage"], &mut usage);
+        }
 
         Ok({
             let mut resp = ChatResponse::new(Message::new(Role::Assistant, blocks), finish_reason);
@@ -1201,12 +1261,22 @@ fn tool_result_item(
 /// The opaque replay token of a `reasoning` output item: its `encrypted_content` (empty when the
 /// response was stored server-side) together with its `rs_…` item id.
 pub fn reasoning_token(item: &Value) -> Option<OpaqueToken> {
+    dialect_reasoning_token(item, false)
+}
+
+// Ciphertext from another Responses service cannot be decrypted and must not
+// cross provider boundaries when a conversation changes models.
+fn replay_protocol(xai: bool) -> &'static str {
+    if xai { "xai_responses" } else { PROTOCOL }
+}
+
+fn dialect_reasoning_token(item: &Value, xai: bool) -> Option<OpaqueToken> {
     let enc = item.get("encrypted_content").and_then(Value::as_str);
     let id = item.get("id").and_then(Value::as_str);
     if enc.is_none() && id.is_none() {
         return None;
     }
-    let token = OpaqueToken::new("open_responses", enc.unwrap_or_default());
+    let token = OpaqueToken::new(replay_protocol(xai), enc.unwrap_or_default());
     Some(match id {
         Some(id) => token.with_item_id(id),
         None => token,
@@ -1215,8 +1285,12 @@ pub fn reasoning_token(item: &Value) -> Option<OpaqueToken> {
 
 /// Opaque replay token and original item ID for a compaction item.
 pub fn compaction_token(item: &Value) -> Option<OpaqueToken> {
+    dialect_compaction_token(item, false)
+}
+
+fn dialect_compaction_token(item: &Value, xai: bool) -> Option<OpaqueToken> {
     let enc = item.get("encrypted_content").and_then(Value::as_str)?;
-    let token = OpaqueToken::new("open_responses", enc);
+    let token = OpaqueToken::new(replay_protocol(xai), enc);
     Some(match item.get("id").and_then(Value::as_str) {
         Some(id) => token.with_item_id(id),
         None => token,
@@ -1226,11 +1300,11 @@ pub fn compaction_token(item: &Value) -> Option<OpaqueToken> {
 /// Rebuilds a `reasoning` input item for replay: `id`, `summary` (always present, `[]` when
 /// empty, one `summary_text` part per stored part) and `encrypted_content` when the original
 /// response carried it.
-fn reasoning_input_item(rb: &ReasoningBlock) -> Option<Value> {
+fn reasoning_input_item(rb: &ReasoningBlock, xai: bool) -> Option<Value> {
     let sig = rb
         .signature
         .as_ref()
-        .filter(|s| s.protocol == "open_responses")?;
+        .filter(|s| s.protocol == replay_protocol(xai))?;
     if sig.value.is_empty() && sig.item_id.is_none() {
         return None;
     }
@@ -1277,6 +1351,33 @@ fn map_status(resp: &Value) -> FinishReason {
     }
 }
 
+// The provider total includes tool charges. Round up once to a whole microdollar.
+// Only trust these fields for the xAI dialect. Counts overlap streamed output items.
+fn xai_usage(raw: &Value, usage: &mut Usage) {
+    usage.cost_microdollars = raw["cost_in_nano_usd"]
+        .as_u64()
+        .map(|v| v.div_ceil(1_000))
+        .or_else(|| {
+            raw["cost_in_usd_ticks"]
+                .as_u64()
+                .map(|v| v.div_ceil(10_000))
+        });
+    if let Some(details) = raw["server_side_tool_usage_details"].as_object() {
+        for (key, count) in details {
+            if let Some(tool) = key.strip_suffix("_calls")
+                && let Some(n) = count.as_u64().filter(|n| *n > 0)
+            {
+                let name = if tool == "code_interpreter" {
+                    "code_execution"
+                } else {
+                    tool
+                };
+                usage.server_tool_calls.insert(name.into(), n);
+            }
+        }
+    }
+}
+
 /// Parses an OpenAI Responses `usage` object, cache writes and their TTL split included.
 pub(crate) fn parse_usage(u: &Value) -> Usage {
     let mut usage = Usage::default();
@@ -1300,6 +1401,7 @@ pub(crate) fn parse_usage(u: &Value) -> Usage {
 
 pub(crate) struct OpenResponsesStreamDecoder {
     meta: StreamMeta,
+    xai: bool,
     outcome: OutputOutcome,
     item_to_block: HashMap<String, usize>,
     /// Blocks that received `function_call_arguments.delta` events.
@@ -1323,6 +1425,7 @@ impl OpenResponsesStreamDecoder {
         warnings: Vec<String>,
     ) -> Self {
         Self {
+            xai: false,
             meta: StreamMeta::new(
                 "open_responses",
                 endpoint_id,
@@ -1678,7 +1781,7 @@ impl OpenResponsesStreamDecoder {
                         }
                         match item_type {
                             Some("reasoning") => {
-                                if let Some(signature) = reasoning_token(item) {
+                                if let Some(signature) = dialect_reasoning_token(item, self.xai) {
                                     out.push(Ok(StreamEvent::ReasoningSignature {
                                         block_index: idx,
                                         signature,
@@ -1703,7 +1806,7 @@ impl OpenResponsesStreamDecoder {
                                 out.push(Ok(StreamEvent::ToolUseEnd { block_index: idx }));
                             }
                             Some("compaction") => {
-                                if let Some(token) = compaction_token(item) {
+                                if let Some(token) = dialect_compaction_token(item, self.xai) {
                                     out.push(Ok(StreamEvent::Compaction {
                                         block_index: idx,
                                         token,
@@ -1719,7 +1822,7 @@ impl OpenResponsesStreamDecoder {
                             // arrive whole once they are done.
                             Some(_) => out.push(Ok(StreamEvent::OpaqueBlock {
                                 block_index: idx,
-                                provider: "open_responses".into(),
+                                provider: replay_protocol(self.xai).into(),
                                 item: item.clone(),
                             })),
                         }
@@ -1730,6 +1833,9 @@ impl OpenResponsesStreamDecoder {
                     let mut usage = resp.get("usage").map(parse_usage).unwrap_or_default();
                     usage.service_tier = response_service_tier(resp);
                     usage.server_tool_calls = std::mem::take(&mut self.outcome.server_tool_calls);
+                    if self.xai {
+                        xai_usage(&resp["usage"], &mut usage);
+                    }
                     let status_reason = match map_status(resp) {
                         // The event name is authoritative when the payload omits `status`.
                         FinishReason::Unknown if ev_type == "response.completed" => {
@@ -1774,7 +1880,11 @@ impl ChatModel for OpenResponsesAdapter {
                 caps.json_schema = CapabilityLevel::Native;
                 caps.reasoning = CapabilityLevel::Native;
                 caps.prompt_caching = CapabilityLevel::Native;
-                caps.logprobs = CapabilityLevel::Native;
+                caps.logprobs = if self.xai {
+                    CapabilityLevel::Unsupported
+                } else {
+                    CapabilityLevel::Native
+                };
                 caps.vision = CapabilityLevel::Native;
                 caps
             })
@@ -1861,6 +1971,7 @@ impl ChatModel for OpenResponsesAdapter {
                 warnings,
             )
             .with_rate_limits(extract_rate_limits(&headers));
+            decoder.xai = self.xai;
             decoder.meta.started = dispatch_started;
             let stream = async_stream::stream! {
                 while let Some(chunk_res) = byte_stream.next().await {
@@ -2089,6 +2200,7 @@ impl BackgroundModel for OpenResponsesAdapter {
                 extract_request_id(&headers),
                 warnings,
             );
+            decoder.xai = self.xai;
             decoder.meta.started = dispatch_started;
             // Read until `response.created` names the response, so the caller can poll,
             // cancel or resume it whatever happens to this connection.
@@ -2172,6 +2284,7 @@ impl BackgroundModel for OpenResponsesAdapter {
                 extract_request_id(&headers),
                 Vec::new(),
             );
+            decoder.xai = self.xai;
             decoder.meta.started = dispatch_started;
             decoder.meta.provider_response_id = Some(id.to_string());
             let first = if starting_after.is_some() {
