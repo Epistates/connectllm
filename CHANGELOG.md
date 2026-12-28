@@ -7,7 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Update the xAI Responses preset for Grok 4.5 through 4.7, provider-specific reasoning and tool replay, hosted tool parameters and provider-reported costs. The `xai-flagship` catalog alias now resolves to `grok-4.7`. Encrypted Grok items stored under the old shared Responses protocol cannot be identified reliably and are skipped on Grok replay.
+## [0.4.2] - 2026-12-28
+
+ConnectLLM now supports Grok 4.5, 4.6 and 4.7 in its model catalog. The `xai-flagship` alias resolves to `grok-4.7`.
+
+- The xAI Responses preset uses Grok's web search filters and code interpreter options.
+- Encrypted reasoning and hosted tool results stay with the issuing provider when switching between xAI and OpenAI.
+- Usage includes provider-reported costs and hosted tool counts when available.
+
+### Upgrading
+
+Update all direct ConnectLLM dependencies together to 0.4.2. Default features are unchanged.
+Older Grok items tagged with the shared Responses protocol are skipped on Grok replay because their origin cannot be verified. Start a fresh session if you need to rebuild that context.
+
+See [provider configuration](https://github.com/Epistates/connectllm/blob/v0.4.2/docs/providers-and-auth.md) for details.
 
 ## [0.4.1] - 2026-12-25
 
@@ -618,6 +631,7 @@ MSRV 1.89, edition 2024.
   loopback and requires JSON POSTs. `/metrics` and `/v1/models` require a key when keys exist.
 - `unsafe` code is forbidden in every crate; OpenSSL and `native-tls` are banned.
 
+[0.4.2]: https://github.com/Epistates/connectllm/releases/tag/v0.4.2
 [0.4.1]: https://github.com/Epistates/connectllm/releases/tag/v0.4.1
 [0.3.0]: https://github.com/Epistates/connectllm/releases/tag/v0.3.0
 [0.2.1]: https://github.com/Epistates/connectllm/releases/tag/v0.2.1

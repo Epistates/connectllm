@@ -334,7 +334,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "connectllm"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "connectllm-core",
  "connectllm-engine",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-cli"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aws-lc-rs",
  "clap",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-conformance"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "axum",
  "connectllm-core",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "bytes",
@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-engine"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-stream",
  "aws-lc-rs",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-gateway"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-stream",
  "aws-lc-rs",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "connectllm-provider-kit"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "connectllm-core",
  "connectllm-engine",
